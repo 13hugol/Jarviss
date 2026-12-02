@@ -275,4 +275,76 @@ const audio = (data) => ({ serverContent: { modelTurn: { parts: [{ inlineData: {
   assert.match(errs[0].message, /403/);
 }
 
+{ // Legacy gemini-3.8-live omits thinkingConfig, while default gemini-3.8-live-extended-thinking sends thinkingConfig,
+  // affective dialog, and proactive audio (and rejects MINIMAL back to HIGH).
+  const legacy = setup();
+  await legacy.live.start();
+  assert.equal(legacy.t.calls[0].params.config.thinkingConfig, undefined, 'never send thinkingConfig on legacy gemini-3.8-live');
+
+  const t = fakeTransport();
+  const out = [];
+  let level = 'MEDIUM';
+  const live = createLive({ connect: t.connect, emit: (e) => out.push(e), key: 'k', voice: 'Charon', systemInstruction: 'You are Jarvis.', thinkingLevel: () => level });
+  await live.start();
+  const { model, config } = t.calls[0].params;
+  assert.equal(model, 'gemini-3.8-live-extended-thinking');
+  assert.deepEqual(config.thinkingConfig, { thinkingLevel: 'MEDIUM', includeThoughts: true });
+  assert.equal(config.enableAffectiveDialog, true);
+  assert.deepEqual(config.proactivity, { proactiveAudio: true });
+  live.stop();
+
+  // MINIMAL falls back to HIGH; affectiveDialog/proactiveAudio can be disabled explicitly.
+  level = 'MINIMAL';
+  const live2 = createLive({ connect: t.connect, emit: () => {}, key: 'k', thinkingLevel: () => level, affectiveDialog: false, proactiveAudio: false });
+  await live2.start();
+  const cfg2 = t.calls[1].params.config;
+  assert.deepEqual(cfg2.thinkingConfig, { thinkingLevel: 'HIGH', includeThoughts: true });
+  assert.equal(cfg2.enableAffectiveDialog, undefined);
+  assert.equal(cfg2.proactivity, undefined);
+  live2.stop();
+}
+
+{ // interactionStatus IN_PROGRESS keeps state at thinking across intermediate spoken fillers until IDLE;
+  // part.thought emits thought events without leaking into spoken captions; interimInputTranscription, usage & grounding emit cleanly.
+  const t = fakeTransport();
+  const out = [];
+  const live = createLive({ connect: t.connect, emit: (e) => out.push(e), key: 'k' });
+  await live.start();
+  const s = t.calls[0];
+
+  // Interim input transcription marks interim: true and never corrupts committed inputTranscription.
+  s.server({ serverContent: { interimInputTranscription: { text: 'plan my' } } });
+  s.server({ serverContent: { inputTranscription: { text: 'Plan my trip.' } } });
+  const caps1 = out.filter((e) => e.type === 'caption');
+  assert.deepEqual(caps1, [
+    { type: 'caption', who: 'user', text: 'plan my', done: false, interim: true },
+    { type: 'caption', who: 'user', text: 'Plan my trip.', done: false },
+  ]);
+
+  // Model begins extended thinking with IN_PROGRESS, emits thought part + filler audio + turnComplete: true.
+  s.server({ serverContent: { interactionStatus: 'IN_PROGRESS', modelTurn: { parts: [{ thought: true, text: 'Checking flights and hotels' }] } } });
+  assert.equal(live.inProgress, true);
+  assert.equal(live.state, 'thinking');
+  assert.deepEqual(out.find((e) => e.type === 'thought'), { type: 'thought', text: 'Checking flights and hotels' });
+  assert.ok(!out.some((e) => e.type === 'caption' && e.who === 'jarvis'), 'thoughts never leak into jarvis captions');
+
+  s.server({ serverContent: { interactionStatus: 'IN_PROGRESS', modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: 'AQID' } }] }, outputTranscription: { text: 'Let me look into that.' } } });
+  assert.equal(live.state, 'speaking');
+  s.server({ serverContent: { turnComplete: true, interactionStatus: 'IN_PROGRESS' } });
+  assert.equal(live.state, 'thinking', 'intermediate filler turnComplete keeps thinking while IN_PROGRESS');
+  assert.equal(live.inProgress, true);
+
+  // Usage metadata & grounding metadata are surfaced.
+  s.server({ usageMetadata: { promptTokenCount: 100, responseTokenCount: 40, thoughtsTokenCount: 320, totalTokenCount: 460 }, serverContent: { groundingMetadata: { webSearchQueries: ['flights'] } } });
+  assert.deepEqual(out.find((e) => e.type === 'usage'), { type: 'usage', usage: { promptTokenCount: 100, responseTokenCount: 40, thoughtsTokenCount: 320, totalTokenCount: 460 } });
+  assert.deepEqual(out.find((e) => e.type === 'grounding'), { type: 'grounding', metadata: { webSearchQueries: ['flights'] } });
+
+  // Final answer arrives with interactionStatus IDLE.
+  s.server({ serverContent: { outputTranscription: { text: 'Found three direct flights.' }, turnComplete: true, interactionStatus: 'IDLE' } });
+  assert.equal(live.inProgress, false);
+  assert.equal(live.state, 'listening');
+  assert.deepEqual(out.filter((e) => e.type === 'interactionStatus').map((e) => e.status), ['IN_PROGRESS', 'IDLE']);
+  live.stop();
+}
+
 console.log('live ok');

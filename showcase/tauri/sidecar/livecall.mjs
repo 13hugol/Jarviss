@@ -17,7 +17,13 @@ const ERRORS = {
   mic: "I can't use the microphone for the Live call. Switch to Classic?",
   mic_permission: "macOS isn't letting me use the microphone for the Live call. Turn on Jarvis in the Privacy settings I just opened, or switch to Classic.",
 };
-export const liveErrorText = (reason) => ERRORS[reason] ?? ERRORS.dropped;
+export const liveErrorText = (reason, platform = process.platform) => {
+  if (reason === 'mic_permission') {
+    if (platform === 'win32') return "Windows isn't letting me use the microphone for the Live call. Turn on microphone access for desktop apps in the Privacy settings I just opened, or switch to Classic.";
+    if (platform !== 'darwin') return "The system isn't letting me use the microphone for the Live call. Check your microphone Privacy settings, or switch to Classic.";
+  }
+  return ERRORS[reason] ?? ERRORS.dropped;
+};
 export const SWITCH_TO_CLASSIC = 'Switch to Classic';
 // ponytail: how long held draw marks wait for her voice before drawing anyway (a walkthrough step waiting for a click
 // gets no voice until after it). A guess: needs a calibration pass on a real call, with a real mic and speakers.
@@ -49,7 +55,7 @@ const frameLevel = (data) => {
  * the tools and what they returned), for the memory pass Classic runs when a conversation ends; only when he said
  * enough (MIN_LEARN_CHARS), and never when the app quits.
  */
-export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () => null, hangUpHint = '', newTurn = () => {}, log = () => {}, inkStarted = () => {}, onEnd = () => {}, holdMs = DRAW_HOLD_MS, cutIn = CUT_IN, now = Date.now }) {
+export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () => null, hangUpHint = '', newTurn = () => {}, log = () => {}, inkStarted = () => {}, onEnd = () => {}, onUsage = () => {}, holdMs = DRAW_HOLD_MS, cutIn = CUT_IN, now = Date.now }) {
   let brain = null, call = 0, capturing = false, opening = false;
   let ready = false, pending = []; // ready: the call is up; pending: crops waiting for it
   let turn = null; // her reply on screen: { shown, speech }
@@ -112,8 +118,30 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
         if (e.state === 'closed') return; // closed() runs once, from hangUp or the error
         if (e.state !== 'connecting') { ready = true; for (const [d, m] of pending.splice(0)) brain?.pushImage(d, m); }
         if (e.state === 'listening') { capture(true); flushDraws(); if (turn && !speechId) endTurn(); }
-        if (e.state !== 'speaking') ui({ kind: 'live', state: e.state, hint: e.state === 'listening' ? `Live · Listening… ${typeof hangUpHint === 'function' ? hangUpHint() : hangUpHint}`.trim() : undefined });
+        if (e.state !== 'speaking') {
+          const hint = e.state === 'listening'
+            ? `Live · Listening… ${typeof hangUpHint === 'function' ? hangUpHint() : hangUpHint}`.trim()
+            : e.state === 'thinking' ? 'Live · Thinking…' : undefined;
+          ui({ kind: 'live', state: e.state, hint });
+        }
         return;
+      case 'thought':
+        // Extended-thinking traces stay out of spoken bubbles and memory transcripts; only update stats and thinking hint.
+        stats.thoughts += String(e.text ?? '').length;
+        if (!speechId) ui({ kind: 'live', state: 'thinking', hint: 'Live · Thinking deeply…' });
+        return;
+      case 'interactionStatus':
+        if (e.status === 'IDLE') { flushDraws(); if (turn && !speechId) endTurn(); }
+        return;
+      case 'usage': {
+        const u = e.usage ?? {};
+        const total = Number(u.totalTokenCount ?? 0), thought = Number(u.thoughtsTokenCount ?? 0);
+        const delta = total > stats.tokens ? total - stats.tokens : 0;
+        stats.tokens = Math.max(stats.tokens, total);
+        stats.thoughtTokens = Math.max(stats.thoughtTokens, thought);
+        if (delta > 0) onUsage({ ...u, deltaTokens: delta });
+        return;
+      }
       case 'audio':
         stats.voice++;
         if (e.id === cutId) return;
@@ -136,6 +164,7 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
         endTurn();
         return;
       case 'caption':
+        if (e.who === 'user' && e.interim) { ui({ kind: 'live', heard: e.text }); return; }
         words[e.who === 'user' ? 'user' : 'jarvis'].text = e.text;
         if (e.done) turnDone(e.who === 'user' ? 'user' : 'jarvis');
         if (e.who === 'user') stats.heard = Math.max(stats.heard, e.text.length);
@@ -169,11 +198,16 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
   const dropOpening = () => { opening = false; call++; pending = []; ui({ kind: 'live', state: 'closed' }); };
 
   // What each call heard, for the log (no words, only counts and levels): mic seconds and level, Gemini's turns,
-  // how many characters it transcribed from him, and how many chunks of her voice came back.
-  const newStats = () => ({ ms: 0, sq: 0, peak: 0, turns: 0, heard: 0, voice: 0 });
+  // how many characters it transcribed from him, how many chunks of her voice came back, and extended-thinking totals.
+  const newStats = () => ({ ms: 0, sq: 0, peak: 0, turns: 0, heard: 0, voice: 0, thoughts: 0, tokens: 0, thoughtTokens: 0 });
   let stats = newStats();
-  const callStats = () => ({ micSecs: +(stats.ms / 1000).toFixed(1), micRms: +(stats.ms ? Math.sqrt(stats.sq / stats.ms) : 0).toFixed(4),
-    micPeak: +stats.peak.toFixed(4), turns: stats.turns, heardChars: stats.heard, voiceChunks: stats.voice });
+  const callStats = () => ({
+    micSecs: +(stats.ms / 1000).toFixed(1), micRms: +(stats.ms ? Math.sqrt(stats.sq / stats.ms) : 0).toFixed(4),
+    micPeak: +stats.peak.toFixed(4), turns: stats.turns, heardChars: stats.heard, voiceChunks: stats.voice,
+    ...(stats.thoughts ? { thoughtChars: stats.thoughts } : {}),
+    ...(stats.tokens ? { tokens: stats.tokens } : {}),
+    ...(stats.thoughtTokens ? { thoughtTokens: stats.thoughtTokens } : {}),
+  });
 
   function hangUp(why = 'tap') {
     if (opening) { dropOpening(); return true; }

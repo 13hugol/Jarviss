@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
 import { createTools } from '../tools.mjs';
-import { createLiveBrain, liveDeclarations } from '../livebrain.mjs';
+import { createLiveBrain, liveDeclarations, schedulingFor } from '../livebrain.mjs';
 import { SLOW_TOOLS } from '../tools.mjs';
 
 const noop = async () => {};
@@ -44,7 +44,8 @@ const setup = ({ tools, system = () => 'You are Jarvis.', ...more } = {}) => {
 };
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'livebrain-'));
 
-{ // Every tool becomes one Live function declaration (JSON Schema, no zod), and the slow ones don't block the call.
+{ // Every tool becomes one Live function declaration (JSON Schema, no zod); on gemini-3.8-live-extended-thinking
+  // EVERY tool is NON_BLOCKING (required by the API), while legacy mode ({ allNonBlocking: false }) marks only slow tools.
   const { tools } = createTools({ ...base, ask: async () => null });
   const [{ functionDeclarations: decls }] = liveDeclarations(tools);
   assert.deepEqual(decls.map((d) => d.name), tools.map((t) => t.name));
@@ -53,7 +54,15 @@ const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'livebrain-'));
   assert.deepEqual(read.parametersJsonSchema.required, ['path']);
   assert.ok(read.description.startsWith('Read a text file.'));
   assert.equal(decls.find((d) => d.name === 'web_search').behavior, 'NON_BLOCKING');
-  assert.equal(decls.find((d) => d.name === 'read_file').behavior, undefined);
+  assert.equal(decls.find((d) => d.name === 'read_file').behavior, 'NON_BLOCKING');
+  assert.ok(decls.every((d) => d.behavior === 'NON_BLOCKING'), 'every tool is NON_BLOCKING by default');
+  const [{ functionDeclarations: legacy }] = liveDeclarations(tools, { allNonBlocking: false });
+  assert.equal(legacy.find((d) => d.name === 'web_search').behavior, 'NON_BLOCKING');
+  assert.equal(legacy.find((d) => d.name === 'read_file').behavior, undefined);
+  assert.equal(schedulingFor('draw'), 'INTERRUPT');
+  assert.equal(schedulingFor('take_screenshot'), 'INTERRUPT');
+  assert.equal(schedulingFor('read_file'), 'WHEN_IDLE');
+  assert.equal(schedulingFor('save_note', { silent: new Set(['save_note']) }), 'SILENT');
   JSON.stringify(decls); // plain data, sendable as is
   assert.ok(SLOW_TOOLS.has('take_screenshot'));
 }
@@ -112,7 +121,7 @@ const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'livebrain-'));
   const s = t.calls[0];
   callTool(s, 'c1', 'read_file', { path: path.join(dir, 'note.txt') });
   await until(() => responses(s).length);
-  assert.deepEqual(responses(s), [{ id: 'c1', name: 'read_file', response: { output: 'buy milk' } }]);
+  assert.deepEqual(responses(s), [{ id: 'c1', name: 'read_file', response: { output: 'buy milk' }, scheduling: 'WHEN_IDLE' }]);
   callTool(s, 'c2', 'nope', {});
   await until(() => responses(s).length === 2);
   assert.equal(responses(s)[1].id, 'c2');
@@ -173,7 +182,7 @@ for (const { skipAllow, answer, runs, asks } of [
   callTool(s, 's1', 'take_screenshot', {});
   await until(() => responses(s).length);
   assert.deepEqual(s.sent.filter((m) => m.realtime?.video), [{ realtime: { video: { data: 'SlBH', mimeType: 'image/jpeg' } } }]);
-  assert.deepEqual(responses(s), [{ id: 's1', name: 'take_screenshot', response: { output: 'Screenshot of the main display.' } }]);
+  assert.deepEqual(responses(s), [{ id: 's1', name: 'take_screenshot', response: { output: 'Screenshot of the main display.' }, scheduling: 'INTERRUPT' }]);
   brain.stop();
 }
 
@@ -256,6 +265,24 @@ for (const { skipAllow, answer, runs, asks } of [
   await until(() => answered().includes('r1'));
   assert.ok(!answered().includes('r2'), 'the cancelled call gets no answer');
   assert.equal(out.find((e) => e.type === 'toolEnd' && e.id === 'r2')?.ok, false);
+  brain.stop();
+}
+
+{ // Extended thinking: while interactionStatus is IN_PROGRESS, brain.quiet() stays false and agent news waits until IDLE.
+  const { t, brain } = setup({ tools: [] });
+  await brain.start();
+  const s = t.calls[0];
+  const notes = () => s.sent.filter((m) => m.realtime?.text).map((m) => m.realtime.text);
+  s.server({ serverContent: { interactionStatus: 'IN_PROGRESS', modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: 'AQID' } }] } } });
+  s.server({ serverContent: { turnComplete: true, interactionStatus: 'IN_PROGRESS' } });
+  assert.equal(brain.inProgress, true);
+  assert.equal(brain.quiet(), false, 'not quiet during extended thinking even after a filler turnComplete');
+  brain.news('Agent "scout" finished.');
+  assert.deepEqual(notes(), [], 'news held while IN_PROGRESS');
+  s.server({ serverContent: { interactionStatus: 'IDLE' } });
+  assert.equal(brain.inProgress, false);
+  assert.equal(brain.quiet(), true);
+  assert.deepEqual(notes(), ['Agent "scout" finished.'], 'news flushed once IDLE');
   brain.stop();
 }
 

@@ -188,6 +188,8 @@ pub struct Ink {
     snapped: bool,
     loops: Vec<(Vec<Pt>, usize)>,
     area: Option<Value>,
+    #[cfg(test)]
+    test_area: Option<Value>,
 }
 
 impl Ink {
@@ -270,6 +272,11 @@ impl Ink {
     pub fn capture(&mut self, now: f64) {
         self.set_armed(false, now);
         self.discard();
+        #[cfg(test)]
+        if let Some(area) = self.test_area.take() {
+            self.area = Some(area);
+            return;
+        }
         let Some(&(_, mon)) = self.loops.last() else { return };
         let loops: Vec<Vec<Pt>> = self.loops.drain(..).filter(|l| l.1 == mon).map(|l| l.0).collect();
         self.area = imp::capture(&loops, mon);
@@ -280,6 +287,11 @@ impl Ink {
     /// What was captured (None: nothing was circled, or the capture failed).
     pub fn take(&mut self) -> Option<Value> {
         self.area.take()
+    }
+
+    #[cfg(test)]
+    pub fn set_test_area(&mut self, area: Value) {
+        self.test_area = Some(area);
     }
 
     fn discard(&mut self) {

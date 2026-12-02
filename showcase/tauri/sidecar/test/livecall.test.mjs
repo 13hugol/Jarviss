@@ -183,6 +183,9 @@ const setup = ({ tools = [], key = 'k', answer = null, newTurn, now } = {}) => {
 { // The mic card names the cause: a refused permission points to the Privacy settings, any other mic trouble stays general.
   assert.match(liveErrorText('mic_permission'), /Privacy settings/);
   assert.match(liveErrorText('mic_permission'), /Classic/);
+  assert.match(liveErrorText('mic_permission', 'darwin'), /macOS/);
+  assert.match(liveErrorText('mic_permission', 'win32'), /Windows.*desktop apps.*Privacy settings/);
+  assert.match(liveErrorText('mic_permission', 'linux'), /Privacy settings/);
   assert.doesNotMatch(liveErrorText('mic'), /Privacy/);
 }
 
@@ -383,9 +386,21 @@ const setup = ({ tools = [], key = 'k', answer = null, newTurn, now } = {}) => {
   assert.match(voiceRs, /Some\("live_wake"\) => Some\(json!\(\{ "type": "live_wake" \}\)\)/, 'Rust passes live_wake on to the sidecar');
   assert.match(src, /m\.type === 'live_hangup'\) \{ if \(!liveCall\.hangUp\(m\.via === 'esc' \? 'esc' : 'tap'\)\) ui\(\{ kind: 'live', state: 'closed' \}\); \}/,
     "the overlay's Esc hangs up through the same path, and with no call left (a respawned sidecar) it still tells the overlay the call is closed so Esc is let go");
-  // Live mode starts the helper even with Classic talking off (macOS: the only helper with a Live mic).
-  assert.match(src, /const liveTalk = \(\) => MAC && voiceModeOf\(config\) === 'live';/);
+  // Live mode starts the helper even with Classic talking off (macOS, Windows, and Linux: without needing Parakeet).
+  assert.match(src, /const liveTalk = \(\) => voiceModeOf\(config\) === 'live';/);
   assert.match(src, /type: 'voice_config', enabled: VOICE_OK && \(liveTalk\(\) \|\| \(config\.voice && voiceReady\(\)\)\),/);
+  assert.match(src, /else if \(process\.platform === 'win32'\) openUrl\('ms-settings:privacy-microphone'\);/, 'Windows live_mic permission opens Windows microphone settings');
+  // Windows/Linux voice helper (voice-win) mirrors the macOS helper's Live commands and events.
+  const winVoice = fs.readFileSync(new URL('../../src-tauri/voice-win/src/main.rs', import.meta.url), 'utf8');
+  assert.match(winVoice, /Some\("live_mode"\) => self\.set_live_mode/, 'voice-win handles live_mode');
+  assert.match(winVoice, /Some\("live_capture"\) => self\.set_live_capture/, 'voice-win handles live_capture');
+  assert.match(winVoice, /emit\(json!\(\{ "type": "live_toggle" \}\)\)/, 'voice-win emits live_toggle');
+  assert.match(winVoice, /emit\(json!\(\{ "type": "live_wake" \}\)\)/, 'voice-win emits live_wake');
+  assert.match(winVoice, /emit\(json!\(\{ "type": "live_open" \}\)\)/, 'voice-win emits live_open');
+  assert.match(winVoice, /emit\(json!\(\{ "type": "live_cancel" \}\)\)/, 'voice-win emits live_cancel');
+  assert.match(winVoice, /emit\(json!\(\{ "type": "live_look", "area": area \}\)\)/, 'voice-win emits live_look');
+  assert.match(winVoice, /emit\(json!\(\{ "type": "pcm", "data": data \}\)\)/, 'voice-win emits pcm frames');
+  assert.match(winVoice, /\(self\.live_mode && self\.live_wanted\)/, 'voice-win pauses wake listening while live_capture is active');
   // One source for the helper's live mode: voice_config. A restarted helper is sent the whole config again.
   assert.match(src, /m\.type === 'voice_ready'\) \{[^\n]*voiceConfig\(\);/);
   assert.doesNotMatch(src, /type: 'live_mode'/);
@@ -471,6 +486,41 @@ const setup = ({ tools = [], key = 'k', answer = null, newTurn, now } = {}) => {
   assert.match(src, /m\.type === 'live_cancel'\) cancelHighlightOpen\(liveCall\)/);
   const rust = fs.readFileSync(new URL('../../src-tauri/src/voice.rs', import.meta.url), 'utf8');
   assert.match(rust, /Some\("live_cancel"\) => Some\(json!\(\{ "type": "live_cancel" \}\)\)/, 'the shell passes live_cancel straight to the sidecar');
+}
+
+{ // Extended thinking in liveCall: thought parts update thinking hint without polluting bubbles or memory,
+  // interim input captions never corrupt committed transcript, and usageMetadata reports tokens + thoughtTokens.
+  const t = fakeTransport();
+  const uis = [], logs = [], usages = [], memories = [];
+  const call = createLiveCall({
+    makeBrain: async (emit) => createLiveBrain({ emit, connect: t.connect, key: 'k', tools: [], system: () => 'You are Jarvis.' }),
+    ui: (m) => uis.push(m), send: () => {}, ask: async () => null, toClassic: () => {},
+    log: (ev, data) => logs.push([ev, data]),
+    onUsage: (u) => usages.push(u),
+    onEnd: (msgs) => memories.push(msgs),
+  });
+  await call.toggle();
+  await until(() => t.calls.length === 1);
+  const s = t.calls[0];
+  s.server({ serverContent: { interimInputTranscription: { text: 'compare' } } });
+  s.server({ serverContent: { inputTranscription: { text: 'Compare these two plans.' } } });
+  s.server({ serverContent: { interactionStatus: 'IN_PROGRESS', modelTurn: { parts: [{ thought: true, text: 'Weighing latency vs cost carefully.' }] } } });
+  s.server({ usageMetadata: { promptTokenCount: 50, responseTokenCount: 25, thoughtsTokenCount: 180, totalTokenCount: 255 } });
+  s.server({ serverContent: { outputTranscription: { text: 'Plan B is faster and cheaper.' }, turnComplete: true, interactionStatus: 'IDLE' } });
+
+  assert.ok(uis.some((m) => m.kind === 'live' && m.state === 'thinking' && /Thinking deeply/.test(m.hint)), 'shows deep thinking hint');
+  const shownText = uis.filter((m) => m.kind === 'agent' && m.e.type === 'text').map((m) => m.e.text).join('');
+  assert.equal(shownText, 'Plan B is faster and cheaper.', 'thought text never leaks into spoken reply bubbles');
+  assert.deepEqual(usages, [{ promptTokenCount: 50, responseTokenCount: 25, thoughtsTokenCount: 180, totalTokenCount: 255, deltaTokens: 255 }]);
+  call.hangUp('tap');
+  const end = logs.find(([k]) => k === 'live_end')[1];
+  assert.equal(end.tokens, 255);
+  assert.equal(end.thoughtTokens, 180);
+  assert.ok(end.thoughtChars > 0);
+  assert.deepEqual(memories[0], [
+    { role: 'user', content: 'Compare these two plans.' },
+    { role: 'assistant', content: [{ type: 'text', text: 'Plan B is faster and cheaper.' }] },
+  ], 'memory stores committed transcript without interim duplicates or internal thoughts');
 }
 
 console.log('livecall tests passed');

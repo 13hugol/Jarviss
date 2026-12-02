@@ -1,0 +1,12 @@
+{
+  "name": "jarvis-preview",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node server.mjs",
+    "start": "node server.mjs",
+    "build": "bash showcase/tauri/sidecar/bundle.sh",
+    "lint": "node --check server.mjs && node .github/scripts/check-inline-node.mjs",
+    "test": "npm --prefix showcase/tauri/sidecar test"
+  }
+}

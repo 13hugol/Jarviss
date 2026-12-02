@@ -168,7 +168,9 @@ function startSidekick(home) {
 
   // Live picked in setup: the helper is told, and a restarted helper (voice_ready) gets the settings again.
   sk.send({ type: 'ob_voicemode', mode: 'live' });
-  assert.equal((await sk.next((m) => m.type === 'voice_config' && m.live === true)).live, true, 'CP-14 voice mode reaches the helper');
+  const liveCfg = await sk.next((m) => m.type === 'voice_config' && m.live === true);
+  assert.equal(liveCfg.live, true, 'CP-14 voice mode reaches the helper');
+  assert.equal(liveCfg.enabled, true, 'CP-14 Live mode enables the voice helper without the local speech model');
   if (process.platform === 'darwin') {
     sk.send({ type: 'ob_wake', on: true });
     assert.equal((await sk.next((m) => m.type === 'voice_config' && m.wake === true)).live, true, 'CP-14 wake word reaches the helper');

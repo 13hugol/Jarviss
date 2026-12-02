@@ -55,7 +55,7 @@ const isPanel = (m) => m.type === 'panel' && m.msg?.kind === 'state';
   assert.match(how, /while holding the talk keys/, 'Windows still circles with its talk keys');
   assert.match(src, /\$\{CIRCLE_OK \? `; \$\{circleHow\(\)\}` : ''\}/, 'the Shortcuts line uses it');
   assert.match(src, /marked by circling it with the \$\{MAC \? 'highlight' : 'talk'\} keys while talking \(teal pen strokes\)/);
-  assert.match(src.slice(src.indexOf('const LIVE_VOICE_LINE = ')), /^[^\n]*\$\{MAC && keys\(\)\.highlight \? `; holding \$\{highlightWords\(\)\} and circling something shows it to you` : ''\}/);
+  assert.match(src.slice(src.indexOf('const LIVE_VOICE_LINE = ')), /^[^\n]*\$\{MAC && keys\(\)\.highlight \? `; holding \$\{highlightWords\(\)\} and circling something shows it to you` : process\.platform === 'win32' && HOTKEYS_OK \? `; holding \$\{talkWords\(\)\} and circling something shows it to you` : ''\}/);
   assert.doesNotMatch(src, /while holding the talk keys, moving the cursor round something circles it[^\n]*" : ''\}/, 'no fixed talk-keys line left');
 }
 

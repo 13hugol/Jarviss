@@ -2,7 +2,11 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_VOICE_MODE, DEFAULT_LIVE_MODEL, voiceModeOf, setVoiceMode, liveVoiceOf, setLiveVoice } from '../voicemode.mjs';
+import {
+  DEFAULT_VOICE_MODE, DEFAULT_LIVE_MODEL, DEFAULT_LIVE_THINKING_LEVEL, LIVE_THINKING_LEVELS,
+  isExtendedThinkingLiveModel, normalizeLiveThinking, liveThinkingOf, setLiveThinking,
+  liveAffectiveOf, liveProactiveOf, voiceModeOf, setVoiceMode, liveVoiceOf, setLiveVoice,
+} from '../voicemode.mjs';
 import { GEMINI_VOICES } from '../gemini.mjs';
 
 const src = (p) => readFileSync(fileURLToPath(new URL(p, import.meta.url)), 'utf8');
@@ -12,7 +16,27 @@ assert.equal(DEFAULT_VOICE_MODE, 'classic');
 assert.equal(voiceModeOf({}), 'classic');
 assert.equal(voiceModeOf({ voiceMode: 'banana' }), 'classic');
 assert.equal(voiceModeOf({ voiceMode: 'live' }), 'live');
-assert.equal(DEFAULT_LIVE_MODEL, 'gemini-3.8-live');
+assert.equal(DEFAULT_LIVE_MODEL, 'gemini-3.8-live-extended-thinking');
+assert.equal(isExtendedThinkingLiveModel(DEFAULT_LIVE_MODEL), true);
+assert.equal(isExtendedThinkingLiveModel('gemini-3.8-live'), false);
+
+// Extended thinking depth: LOW | MEDIUM | HIGH (MINIMAL is unsupported and rejected); affective & proactive default on.
+assert.deepEqual(LIVE_THINKING_LEVELS, ['LOW', 'MEDIUM', 'HIGH']);
+assert.equal(DEFAULT_LIVE_THINKING_LEVEL, 'HIGH');
+assert.equal(normalizeLiveThinking('medium'), 'MEDIUM');
+assert.equal(normalizeLiveThinking('MINIMAL'), 'HIGH');
+assert.equal(liveThinkingOf({}), 'HIGH');
+assert.equal(liveThinkingOf({ liveThinking: 'low' }), 'LOW');
+assert.equal(liveThinkingOf({ liveThinking: 'MINIMAL' }), 'HIGH');
+const th = {};
+assert.equal(setLiveThinking(th, 'medium'), true);
+assert.equal(th.liveThinking, 'MEDIUM');
+assert.equal(setLiveThinking(th, 'MINIMAL'), false);
+assert.equal(th.liveThinking, 'MEDIUM', 'MINIMAL is rejected without mutating config');
+assert.equal(liveAffectiveOf({}), true);
+assert.equal(liveAffectiveOf({ liveAffective: false }), false);
+assert.equal(liveProactiveOf({}), true);
+assert.equal(liveProactiveOf({ liveProactive: false }), false);
 
 // Picking a mode sets it; a bad pick changes nothing and says so.
 const c = {};
@@ -39,15 +63,27 @@ const side = src('../sidekick.mjs'), panel = src('../../../panel/panel.js');
 assert.match(side, /voiceMode: DEFAULT_VOICE_MODE/);
 assert.match(side, /liveVoice: null/);
 assert.match(side, /liveModel: DEFAULT_LIVE_MODEL/);
+assert.match(side, /liveThinking: DEFAULT_LIVE_THINKING_LEVEL/);
+assert.match(side, /liveAffective: true/);
+assert.match(side, /liveProactive: true/);
 const branch = side.match(/\/\^voicemode_\(classic\|live\)\$\/\.test\(id\)\)[^\n]*/)?.[0] ?? '';
 assert.match(branch, /switchVoiceMode\(id\.slice\(10\)\)/, 'the menu pick goes through switchVoiceMode');
+assert.match(side, /id\.startsWith\('livethinking:'\)\) \{ if \(setLiveThinking\(config, id\.slice\(13\)\)\)/);
+assert.match(side, /id === 'liveaffective'\) \{ config\.liveAffective = !liveAffectiveOf\(config\);/);
+assert.match(side, /id === 'liveproactive'\) \{ config\.liveProactive = !liveProactiveOf\(config\);/);
 const sw = side.slice(side.indexOf('function switchVoiceMode(mode)'), side.indexOf('\n}\n', side.indexOf('function switchVoiceMode(mode)')));
 assert.match(sw, /setVoiceMode\(config, mode\)/);
 assert.match(sw, /saveConfig\(\)/);
 assert.match(sw, /menu\(\)/);
 assert.match(side, /voiceMode: voiceModeOf\(config\)/, 'panelState reports the active mode');
+assert.match(side, /liveThinking: liveThinkingOf\(config\)/, 'panelState reports Live thinking depth');
+assert.match(side, /liveAffective: liveAffectiveOf\(config\)/, 'panelState reports Live affective dialog');
+assert.match(side, /liveProactive: liveProactiveOf\(config\)/, 'panelState reports Live proactive audio');
 assert.match(panel, /picks\('Voice mode', \[\['classic', 'Classic'\], \['live', 'Live'\]\], state\.voiceMode/);
 assert.match(panel, /act\(`voicemode_\$\{x\}`\)/);
+assert.match(panel, /picks\('Thinking depth', \[\['LOW', 'Low'\], \['MEDIUM', 'Medium'\], \['HIGH', 'High'\]\]/);
+assert.match(panel, /toggle\('Affective dialog'/);
+assert.match(panel, /toggle\('Proactive audio'/);
 // Setup's "Give me a brain" step asks Classic or Live first: the pick goes through switchVoiceMode, obState reports it,
 // Live opens the Gemini key field (and Continue needs that key), and Classic's sign-in row has a Gemini card.
 const guide = src('../../../onboarding/onboarding.js'), page = src('../../../onboarding/index.html');

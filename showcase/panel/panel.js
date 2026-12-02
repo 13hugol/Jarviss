@@ -785,7 +785,15 @@
     return [
       group('Voice mode', 'How I talk with you.', null,
         picks('Voice mode', [['classic', 'Classic'], ['live', 'Live']], state.voiceMode ?? 'classic', (x) => act(`voicemode_${x}`), 'voicemode',
-          { classic: 'I listen, think, then speak, one sentence at a time.', live: 'A hands-free Gemini Live call: talk over me any time.' })),
+          { classic: 'I listen, think, then speak, one sentence at a time.', live: 'A hands-free Gemini Live call with extended thinking: talk over me any time.' }),
+        state.voiceMode === 'live' ? el('div', { className: 'reveal', 'data-anim': 'live-opts' },
+          el('p', { className: 'sub', textContent: 'Thinking depth' }),
+          picks('Thinking depth', [['LOW', 'Low'], ['MEDIUM', 'Medium'], ['HIGH', 'High']], state.liveThinking ?? 'HIGH', (x) => act(`livethinking:${x}`), 'livethinking',
+            { LOW: 'Fast replies with light reasoning.', MEDIUM: 'Balanced reasoning speed and depth.', HIGH: 'Deepest extended thinking with spoken updates while working.' }),
+          toggle('Affective dialog', 'Adapt tone and expression to the emotion in your voice.', state.liveAffective !== false, () => act('liveaffective'), 'liveaffective'),
+          toggle('Proactive audio', 'Stay silent on irrelevant background chatter until you speak to me.', state.liveProactive !== false, () => act('liveproactive'), 'liveproactive'),
+          el('p', { className: 'why', textContent: `Using ${state.liveModel || 'gemini-3.8-live-extended-thinking'} · non-blocking tools` }),
+        ) : null),
       group('Spoken replies', 'Hear me as well as read me.', null,
         picks('Replies', [['text', 'Text only'], ['voice', 'Voice and text']], state.replies, (x) => {
           if (x === 'voice' && !hasKey) { ui.key = tts; render(`key-${tts}`); note(`Add a ${T} key to hear me talk.`); return; }
@@ -1370,6 +1378,7 @@
         { name: 'files', remote: false, where: 'npx -y @modelcontextprotocol/server-filesystem ~/Desktop', enabled: false, state: 'off', toolCount: 0, error: null }],
       name: 'JARVIS', look: 'jarvis', looks: [['jarvis', 'JARVIS'], ['glayos', 'GlayOS'], ['ultren', 'Ultren'], ['sarah', 'Sarah'], ['adrian', 'Adrian'], ['rita', 'Rita X']],
       size: 'default', sizes: [['default', 'Default'], ['small', 'Small'], ['cursor', 'Cursor']],
+      voiceMode: q.get('voicemode') === 'live' ? 'live' : 'classic', liveModel: 'gemini-3.8-live-extended-thinking', liveThinking: 'HIGH', liveAffective: true, liveProactive: true,
       replies: 'voice', fishKey: true, fishModel: 'drama-3', fishFree: false,
       // ?tts=gemini: Gemini as the voice, its key saved.
       tts: new URLSearchParams(location.search).get('tts') === 'gemini' ? 'gemini' : 'fish', geminiKey: new URLSearchParams(location.search).get('tts') === 'gemini', geminiVoice: 'Kore',
@@ -1435,6 +1444,10 @@
       if (args.msg?.type === 'copy_problem') setTimeout(() => window.__panel({ kind: 'copied', which: 'problem', ok: q.get('copy') !== 'fail' }), 150);
       const id = args.msg?.id ?? '';
       if (id.startsWith('size:')) { s.size = id.slice(5); setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
+      if (/^voicemode_(classic|live)$/.test(id)) { s.voiceMode = id.slice(10); setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
+      if (id.startsWith('livethinking:')) { s.liveThinking = id.slice(13); setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
+      if (id === 'liveaffective') { s.liveAffective = !s.liveAffective; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
+      if (id === 'liveproactive') { s.liveProactive = !s.liveProactive; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id.startsWith('tts:')) { s.tts = id.slice(4); s.studio = s.tts === 'voicestudio' ? STUDIO[q.get('studio')] ?? STUDIO.on : null; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id.startsWith('studiovoice:') && s.studio) { s.studio.voice = id.slice(12) === 'default' ? null : id.slice(12); setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id === 'secondbrainclear') { s.secondBrain = { saved: null, using: null, missing: false, found: [] }; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }

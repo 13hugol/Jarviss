@@ -1,6 +1,9 @@
 {
   "voiceMode": "live",
-  "liveModel": "gemini-3.8-live",
+  "liveModel": "gemini-3.8-live-extended-thinking",
+  "liveThinking": "HIGH",
+  "liveAffective": true,
+  "liveProactive": true,
   "liveVoice": "Charon",
   "allowActions": false,
   "secondBrain": { "root": "~/Notes" }

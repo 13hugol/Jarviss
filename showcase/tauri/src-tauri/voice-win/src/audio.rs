@@ -46,9 +46,41 @@ impl Resampler {
     }
 }
 
-/// Where captured audio goes: the take buffer (16 kHz mono) and level events.
+/// 512 samples at 16 kHz = 32 ms per frame (1,024 bytes s16le, ~31 frames/sec), matching macOS LivePCM framing.
+pub const LIVE_FRAME_SAMPLES: usize = 512;
+
+/// Converts a mono f32 sample in [-1.0, 1.0] to 16-bit signed little-endian PCM.
+pub fn f32_to_i16(s: f32) -> i16 {
+    let clamped = if s.is_nan() { 0.0 } else { s.clamp(-1.0, 1.0) };
+    (clamped * 32767.0).round() as i16
+}
+
+/// Standard RFC 4648 base64 encoder (zero extra dependencies, keeps Cargo.lock unchanged).
+pub fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((bytes.len() + 2) / 3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 0x3F) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 0x3F) as usize] as char } else { '=' });
+    }
+    out
+}
+
+enum Mode {
+    Buffer(Arc<Mutex<Vec<f32>>>),
+    Live { pcm: Vec<u8> },
+}
+
+/// Where captured audio goes: either the Classic/wake take buffer (16 kHz mono f32 + level events),
+/// or a Gemini Live call stream (16 kHz 16-bit little-endian mono PCM chunks, base64-encoded).
 pub struct Sink {
-    buf: Arc<Mutex<Vec<f32>>>,
+    mode: Mode,
     tx: Sender<Ev>,
     resampler: Option<Resampler>,
     channels: usize,
@@ -58,7 +90,16 @@ pub struct Sink {
 
 impl Sink {
     pub fn new(buf: Arc<Mutex<Vec<f32>>>, tx: Sender<Ev>) -> Self {
-        Sink { buf, tx, resampler: None, channels: 1, mono: Vec::new(), out: Vec::new() }
+        Sink { mode: Mode::Buffer(buf), tx, resampler: None, channels: 1, mono: Vec::new(), out: Vec::new() }
+    }
+
+    pub fn live(tx: Sender<Ev>) -> Self {
+        Sink { mode: Mode::Live { pcm: Vec::with_capacity(LIVE_FRAME_SAMPLES * 2) }, tx, resampler: None, channels: 1, mono: Vec::new(), out: Vec::new() }
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    fn is_live(&self) -> bool {
+        matches!(self.mode, Mode::Live { .. })
     }
 
     fn start(&mut self, rate: u32, channels: usize) {
@@ -74,15 +115,30 @@ impl Sink {
         if self.mono.is_empty() {
             return;
         }
-        let rms = (self.mono.iter().map(|s| s * s).sum::<f32>() / self.mono.len() as f32).sqrt();
-        // Same scale as the Mac helper: about -55 dB is silence, -15 dB is loud speech.
-        let level = ((20.0 * rms.max(1e-7).log10() as f64 + 55.0) / 40.0).clamp(0.0, 1.0);
         self.out.clear();
         if let Some(r) = self.resampler.as_mut() {
             r.push(&self.mono, &mut self.out);
         }
-        self.buf.lock().unwrap().extend_from_slice(&self.out);
-        let _ = self.tx.send(Ev::Level(level));
+        match &mut self.mode {
+            Mode::Buffer(buf) => {
+                let rms = (self.mono.iter().map(|s| s * s).sum::<f32>() / self.mono.len() as f32).sqrt();
+                // Same scale as the Mac helper: about -55 dB is silence, -15 dB is loud speech.
+                let level = ((20.0 * rms.max(1e-7).log10() as f64 + 55.0) / 40.0).clamp(0.0, 1.0);
+                buf.lock().unwrap().extend_from_slice(&self.out);
+                let _ = self.tx.send(Ev::Level(level));
+            }
+            Mode::Live { pcm } => {
+                for &s in &self.out {
+                    pcm.extend_from_slice(&f32_to_i16(s).to_le_bytes());
+                }
+                let frame_bytes = LIVE_FRAME_SAMPLES * 2;
+                while pcm.len() >= frame_bytes {
+                    let encoded = base64_encode(&pcm[..frame_bytes]);
+                    pcm.drain(..frame_bytes);
+                    let _ = self.tx.send(Ev::LivePcm(encoded));
+                }
+            }
+        }
     }
 }
 
@@ -259,7 +315,7 @@ pub fn open_mic(mut sink: Sink) -> Result<Source, MicError> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use cpal::{FromSample, SampleFormat, SizedSample, I24, U24};
 
-    fn build<T>(dev: &cpal::Device, cfg: cpal::StreamConfig, mut sink: Sink, err_tx: Sender<Ev>) -> Result<cpal::Stream, cpal::Error>
+    fn build<T>(dev: &cpal::Device, cfg: cpal::StreamConfig, mut sink: Sink, err_tx: Sender<Ev>, is_live: bool) -> Result<cpal::Stream, cpal::Error>
     where
         T: SizedSample,
         f32: FromSample<T>,
@@ -274,7 +330,7 @@ pub fn open_mic(mut sink: Sink) -> Result<Source, MicError> {
             },
             move |e| {
                 if let Some(p) = mic_problem(&e, false) {
-                    let _ = err_tx.send(Ev::AudioFailed(p));
+                    let _ = err_tx.send(if is_live { Ev::LiveAudioFailed(p) } else { Ev::AudioFailed(p) });
                 }
             },
             None,
@@ -289,21 +345,22 @@ pub fn open_mic(mut sink: Sink) -> Result<Source, MicError> {
     let supported = dev.default_input_config().map_err(open_failed)?;
     sink.start(supported.sample_rate(), supported.channels() as usize);
     let err_tx = sink.tx.clone();
+    let is_live = sink.is_live();
     let format = supported.sample_format();
     let cfg: cpal::StreamConfig = supported.into();
     let stream = match format {
-        SampleFormat::F32 => build::<f32>(&dev, cfg, sink, err_tx),
-        SampleFormat::F64 => build::<f64>(&dev, cfg, sink, err_tx),
-        SampleFormat::I8 => build::<i8>(&dev, cfg, sink, err_tx),
-        SampleFormat::I16 => build::<i16>(&dev, cfg, sink, err_tx),
+        SampleFormat::F32 => build::<f32>(&dev, cfg, sink, err_tx, is_live),
+        SampleFormat::F64 => build::<f64>(&dev, cfg, sink, err_tx, is_live),
+        SampleFormat::I8 => build::<i8>(&dev, cfg, sink, err_tx, is_live),
+        SampleFormat::I16 => build::<i16>(&dev, cfg, sink, err_tx, is_live),
         // 24-bit mics (some USB and studio interfaces) come through as I24.
-        SampleFormat::I24 => build::<I24>(&dev, cfg, sink, err_tx),
-        SampleFormat::I32 => build::<i32>(&dev, cfg, sink, err_tx),
-        SampleFormat::I64 => build::<i64>(&dev, cfg, sink, err_tx),
-        SampleFormat::U8 => build::<u8>(&dev, cfg, sink, err_tx),
-        SampleFormat::U16 => build::<u16>(&dev, cfg, sink, err_tx),
-        SampleFormat::U24 => build::<U24>(&dev, cfg, sink, err_tx),
-        SampleFormat::U32 => build::<u32>(&dev, cfg, sink, err_tx),
+        SampleFormat::I24 => build::<I24>(&dev, cfg, sink, err_tx, is_live),
+        SampleFormat::I32 => build::<i32>(&dev, cfg, sink, err_tx, is_live),
+        SampleFormat::I64 => build::<i64>(&dev, cfg, sink, err_tx, is_live),
+        SampleFormat::U8 => build::<u8>(&dev, cfg, sink, err_tx, is_live),
+        SampleFormat::U16 => build::<u16>(&dev, cfg, sink, err_tx, is_live),
+        SampleFormat::U24 => build::<U24>(&dev, cfg, sink, err_tx, is_live),
+        SampleFormat::U32 => build::<u32>(&dev, cfg, sink, err_tx, is_live),
         other => return Err(MicError::new("failed", format!("unsupported sample format {other:?}"))),
     }
     .map_err(open_failed)?;
@@ -368,5 +425,45 @@ mod tests {
         let other = mic_problem(&Error::with_message(ErrorKind::BackendError, "boom"), true).expect("a failure");
         assert_eq!((other.reason, other.detail.as_str()), ("failed", "boom"));
         assert_eq!(open_failed(ErrorKind::Xrun.into()).reason, "failed", "nothing that stops opening is ignored");
+    }
+
+    #[test]
+    fn base64_encodes_pcm_bytes_per_rfc4648() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(&[1, 0, 2, 0]), "AQACAA==");
+    }
+
+    #[test]
+    fn live_sink_converts_stereo_48k_to_16k_s16le_base64_frames() {
+        assert_eq!(f32_to_i16(0.0), 0);
+        assert_eq!(f32_to_i16(1.0), 32767);
+        assert_eq!(f32_to_i16(-1.0), -32767);
+        assert_eq!(f32_to_i16(2.5), 32767);
+        assert_eq!(f32_to_i16(-2.5), -32767);
+        assert_eq!(f32_to_i16(f32::NAN), 0);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut sink = Sink::live(tx);
+        sink.start(48_000, 2);
+        // 3072 stereo frames at 48 kHz -> 1024 mono samples at 16 kHz -> 2 exact 512-sample frames.
+        let mut stereo = Vec::with_capacity(3072 * 2);
+        for _ in 0..3072 {
+            stereo.push(0.5);
+            stereo.push(0.5);
+        }
+        sink.feed(&stereo);
+        let frames: Vec<String> = rx
+            .try_iter()
+            .filter_map(|ev| match ev {
+                Ev::LivePcm(data) => Some(data),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(frames.len(), 2, "two 512-sample (32 ms) frames emitted");
+        let expected_bytes: Vec<u8> = std::iter::repeat(f32_to_i16(0.5).to_le_bytes()).take(LIVE_FRAME_SAMPLES).flatten().collect();
+        assert_eq!(frames[0], base64_encode(&expected_bytes));
     }
 }
