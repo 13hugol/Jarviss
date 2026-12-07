@@ -71,7 +71,9 @@ await cp('CP-1 Live call opens, answers a text turn with text and voice, and han
   assert.deepEqual(uis[0], { kind: 'live', state: 'connecting', hint: 'Live · Connecting…' });
   assert.deepEqual(uis.find((m) => m.state === 'listening'), { kind: 'live', state: 'listening', hint: 'Live · Listening… Tap to hang up' });
   assert.deepEqual(sends, [{ type: 'live_capture', on: true }], 'the mic starts once the call is listening');
-  assert.equal(s.params.config.systemInstruction.startsWith('You are Jarvis.'), true, 'her prompt is Jarvis\'s');
+  assert.equal(s.params.config.systemInstruction.startsWith('You are Jarvis.'), true, 'the Live call keeps Jarvis\'s original system prompt first');
+  assert.match(s.params.config.systemInstruction, /Use an available tool whenever it can carry out their request/);
+  assert.equal(s.params.config.systemInstruction.includes('You are Jarvis.'), true, 'her prompt is Jarvis\'s');
   // Their turn (typed as text into the call), then her reply: caption text and a chunk of voice, then turn complete.
   s.server({ serverContent: { inputTranscription: { text: 'what time is it' } } });
   assert.deepEqual(uis.find((m) => m.heard), { kind: 'live', heard: 'what time is it' });
@@ -131,7 +133,7 @@ await cp('CP-5 Live see the screen: a screenshot\'s image goes into the call as 
   await until(() => responses(s).length === 1);
   const vids = s.sent.filter((m) => m.realtime?.video).map((m) => m.realtime.video);
   assert.deepEqual(vids, [{ data: 'iVBORw0K', mimeType: 'image/png' }]);
-  assert.deepEqual(responses(s)[0], { id: 'ss1', name: 'take_screenshot', response: { output: 'Screenshot of the main display.' } });
+  assert.deepEqual(responses(s)[0], { id: 'ss1', name: 'take_screenshot', response: { output: 'Screenshot of the main display.' }, scheduling: 'INTERRUPT' });
   const imgAt = s.sent.findIndex((m) => m.realtime?.video), ansAt = s.sent.findIndex((m) => m.tool);
   assert.ok(imgAt < ansAt, 'the picture is in the call before the answer that describes it');
   callTools(s, [{ id: 'rw1', name: 'read_window', args: {} }]);
@@ -204,7 +206,7 @@ await cp('CP-10 Live mode switch, crop and mic: voiceMode flips, a look opens th
 
 // ---------- live.mjs ----------
 
-{ // geminiConnect loads the SDK lazily, makes a client on the user's key with the v1alpha API (v1 has no Live
+{ // geminiConnect loads the SDK lazily, makes a client on the user's key with the v1beta Live API
   // endpoint), and opens the call with the params it was given.
   const made = [];
   class GoogleGenAI {
@@ -215,7 +217,7 @@ await cp('CP-10 Live mode switch, crop and mic: voiceMode flips, a look opens th
   assert.equal(loads, 0, 'the SDK is not loaded until a call is made');
   const s = await connect({ model: 'm' });
   assert.equal(loads, 1);
-  assert.deepEqual(made, [{ apiKey: 'KEY-1', httpOptions: { apiVersion: 'v1alpha' } }]);
+  assert.deepEqual(made, [{ apiKey: 'KEY-1', httpOptions: { apiVersion: 'v1beta' } }]);
   assert.deepEqual(s, { opened: { model: 'm' } });
 }
 
@@ -276,8 +278,8 @@ await cp('CP-10 Live mode switch, crop and mic: voiceMode flips, a look opens th
   callTools(s, [{ id: 'c2', name: 'act_in_app', args: { app: 'Notes' } }]);
   await until(() => responses(s).length === 2);
   assert.deepEqual(responses(s), [
-    { id: 'c1', name: 'act_in_app', response: { error: 'App not found: Notez' } },
-    { id: 'c2', name: 'act_in_app', response: { output: 'clicked' } },
+    { id: 'c1', name: 'act_in_app', response: { error: 'App not found: Notez' }, scheduling: 'WHEN_IDLE' },
+    { id: 'c2', name: 'act_in_app', response: { output: 'clicked' }, scheduling: 'WHEN_IDLE' },
   ]);
   assert.deepEqual(out.filter((e) => e.type === 'toolEnd').map((e) => e.ok), [false, true]);
   brain.stop();

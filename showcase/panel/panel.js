@@ -16,7 +16,7 @@
   let state = null, tab = 'home', deferred = false;
   // What's open in the panel itself: a key field (provider id, 'fish' or 'gemini'), the row action waiting for its
   // Confirm, each long list's page (pg) and how many rows fit on one (per, measured), Memory's tab and its search.
-  const ui = { key: null, kind: {}, arm: null, add: { label: '', url: '', key: '', images: false }, addSent: null, pg: {}, per: {}, base: {}, rec: null, mtab: 'facts', tabs: {}, q: '', bindShown: new Set() };
+  const ui = { key: null, kind: {}, arm: null, add: { label: '', url: '', key: '', images: false }, addSent: null, pg: {}, per: {}, base: {}, rec: null, mtab: 'facts', tabs: {}, q: '', liveVoiceQ: '', bindShown: new Set() };
   let armTimer = 0;
   const disarm = () => { clearTimeout(armTimer); if (ui.arm) { ui.arm = null; return true; } return false; };
 
@@ -776,6 +776,35 @@
     ];
   }
   const TTS_NAMES = { fish: 'Fish Audio', gemini: 'Gemini', voicestudio: 'VoiceStudio' };
+  function liveVoiceControls() {
+    const translating = state.liveExperience === 'translate';
+    const voices = (state.liveVoices?.length ? state.liveVoices : (state.geminiVoices ?? []).map((v) => ({ id: v.id, name: v.id, type: 'prebuilt', description: v.style })))
+      .filter((v) => !translating || String(v.type).toLowerCase() === 'prebuilt');
+    const picked = translating ? (state.liveVoice ?? 'auto') : (state.liveVoice ?? state.geminiVoice ?? 'Kore');
+    const search = el('input', { type: 'search', value: ui.liveVoiceQ, placeholder: 'Search by name, language or style', 'aria-label': 'Search Live voices', autocomplete: 'off' });
+    const select = el('select', { 'aria-label': 'Gemini Live voice', on: { change: (e) => act(`livevoice:${e.target.value}`) } });
+    const fill = (query = '') => {
+      const q = query.trim().toLowerCase();
+      let rows = voices.filter((v) => !q || `${v.id} ${v.name} ${v.language} ${v.accent} ${v.gender} ${v.description}`.toLowerCase().includes(q));
+      if (translating) rows = [{ id: 'auto', name: 'Match each speaker', type: 'prebuilt' }, ...rows];
+      if (picked && picked !== 'auto' && !rows.some((v) => v.id === picked)) rows.unshift({ id: picked, name: picked, type: 'prebuilt' });
+      select.replaceChildren(...rows.map((v) => el('option', {
+        value: v.id, selected: v.id === picked,
+        textContent: `${v.name || v.id}${v.language ? ` · ${v.language}` : ''}${v.accent ? ` · ${v.accent}` : ''}${v.type === 'replicated' ? ' · your replica' : ''}`,
+      })));
+    };
+    search.addEventListener('input', () => { ui.liveVoiceQ = search.value; fill(search.value); });
+    fill(ui.liveVoiceQ);
+    return [
+      el('p', { className: 'sub', textContent: translating ? 'Translation voice' : 'Live voice' }),
+      el('span', { className: 'px field' }, search),
+      el('span', { className: 'px field select' }, select),
+      el('div', { className: 'setting' },
+        el('span', {}, state.liveVoiceLoading ? 'Loading voices…' : `${voices.length.toLocaleString()} voices available`,
+          el('small', { textContent: state.liveVoiceError || (translating ? 'Translate uses preset voices or can match each speaker. Voice changes apply to the next call.' : 'Includes Google presets and replicated voices already saved to your Gemini project. Changes apply to the next call.') })),
+        link(state.liveVoiceLoading ? 'Loading…' : 'Refresh voice catalog', () => act('livevoices_refresh'), { k: 'livevoices_refresh', disabled: !!state.liveVoiceLoading })),
+    ];
+  }
   function speakingPage() {
     // The service that speaks, each with its own key: Fish Audio's voice is the look's and it has models to pick
     // from; Gemini has a list of voices and two models; VoiceStudio runs on this computer and needs no key.
@@ -786,6 +815,23 @@
       group('Voice mode', 'How I talk with you.', null,
         picks('Voice mode', [['classic', 'Classic'], ['live', 'Live']], state.voiceMode ?? 'classic', (x) => act(`voicemode_${x}`), 'voicemode',
           { classic: 'I listen, think, then speak, one sentence at a time.', live: 'A hands-free Gemini Live call: talk over me any time.' })),
+      group('Gemini Live', 'Settings used when Voice mode is Live.', null,
+        picks('Live experience', [['assistant', 'Assistant'], ['translate', 'Translate']], state.liveExperience ?? 'assistant', (x) => act(`liveexperience:${x}`), 'liveexperience',
+          { assistant: 'A voice assistant with the Jarvis prompt, screen tools and web search.', translate: 'A continuous speech interpreter. It translates ambient speech and does not run tools.' }),
+        state.liveExperience === 'translate' ? [
+          el('p', { className: 'sub', textContent: 'Translate into' }),
+          el('span', { className: 'px field select' },
+            el('select', { 'aria-label': 'Translation target language', on: { change: (e) => act(`livetarget:${e.target.value}`) },
+              }, (state.liveTargetLanguages ?? []).map((l) => el('option', { value: l.id, textContent: l.name, selected: l.id === state.liveTargetLanguage })))),
+          toggle('Echo target-language speech', 'Repeat speech that is already in the selected language.', !!state.liveEchoTargetLanguage, () => act('liveecho'), 'liveecho'),
+          el('p', { className: 'why wrap', textContent: 'Language and echo changes apply to the next call. Live Translate is audio-only and does not use screen sharing or assistant tools.' }),
+        ] : [
+          el('p', { className: 'sub', textContent: 'Reasoning depth' }),
+          picks('Gemini Live reasoning depth', [['minimal', 'Fast · tools enabled']], state.liveThinking ?? 'minimal', (x) => act(`livethinking:${x}`), 'livethinking',
+            { minimal: 'Fast keeps web search and other tools working. Gemini 4 Live currently skips tool calls at higher reasoning depths.' }),
+          toggle('Continuous proactive screen feed', 'Stream screen frames to Gemini at up to 1 per second during an active Live call. With this opt-in, Gemini may speak without the wake word when a meaningful screen change needs attention. Starts next call and uses extra tokens.', !!state.liveProactiveVideo, () => act('liveproactivevideo'), 'liveproactivevideo'),
+        ],
+        ...liveVoiceControls()),
       group('Spoken replies', 'Hear me as well as read me.', null,
         picks('Replies', [['text', 'Text only'], ['voice', 'Voice and text']], state.replies, (x) => {
           if (x === 'voice' && !hasKey) { ui.key = tts; render(`key-${tts}`); note(`Add a ${T} key to hear me talk.`); return; }

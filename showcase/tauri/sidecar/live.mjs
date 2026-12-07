@@ -18,13 +18,37 @@ import { DEFAULT_LIVE_MODEL } from './voicemode.mjs';
 export const LIVE_IN_RATE = 16000;
 export const LIVE_OUT_RATE = 24000;
 const RETRIES = 3; // reconnects in a row with nothing heard back before giving up
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const expiredHandle = (text) => /session (?:was )?(?:not found|expired)|sessionresumption.*(?:invalid|expired)/i.test(String(text ?? ''));
+const anotherClient = (text) => /already connected to an existing client/i.test(String(text ?? ''));
 
 // The real socket, loaded only when a call is made.
 export const geminiConnect = (key, load = () => import('@google/genai')) => async (params) => {
   const { GoogleGenAI } = await load();
-  // v1alpha on purpose: @google/genai 3.0.0 defaults to v1, which has no Live endpoint (websocket handshake 404s).
-  return new GoogleGenAI({ apiKey: key, httpOptions: { apiVersion: 'v1alpha' } }).live.connect(params);
+  return new GoogleGenAI({ apiKey: key, httpOptions: { apiVersion: 'v1beta' } }).live.connect(params);
 };
+
+/** Fetch Google's preset and already-created replicated Live voices, paging through the catalog. */
+export async function listGeminiLiveVoices(key, { types = ['prebuilt', 'replicated'], load = () => import('@google/genai') } = {}) {
+  const { GoogleGenAI } = await load();
+  const ai = new GoogleGenAI({ apiKey: key, httpOptions: { apiVersion: 'v1beta' } });
+  const voices = [], seen = new Set();
+  let pageToken;
+  // Google currently publishes over 2,000 presets. Six pages cover that catalog and leave room for future additions.
+  for (let page = 0; page < 6; page++) {
+    const result = await ai.voices.list({ type: types, page_size: 1000, ...(pageToken ? { page_token: pageToken } : {}) });
+    for (const v of result.voices ?? []) {
+      const id = v.id || v.key;
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      voices.push({ id, name: v.display_name || id, type: String(v.type || 'prebuilt').toLowerCase(), language: v.language_code || '',
+        accent: v.accent || '', gender: v.gender || '', description: v.description || '' });
+    }
+    pageToken = result.next_page_token;
+    if (!pageToken) break;
+  }
+  return voices;
+}
 
 export function reasonFor(text) {
   const s = String(text ?? '');
@@ -41,15 +65,16 @@ export const val = (x) => (typeof x === 'function' ? x() : x);
  * key, systemInstruction and tools may be values or functions (read again on every connect, so a reconnect gets
  * fresh context). connect defaults to the real Gemini socket for the key.
  */
-export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, systemInstruction = '', tools, connect }) {
+export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, systemInstruction = '', tools, connect, thinking = null, proactiveVideo = false, translation = null }) {
   let session = null, gen = 0, handle = null, stopped = true, tries = 0;
   let turn = 0, audioOut = false, heard = '', said = '';
   let userTurn = true; // the next words heard start a new turn of theirs
-  const live = { state: 'closed' };
+  let inProgress = false; // Live can continue reasoning or run async tools after a spoken filler turn ends.
+  const live = { state: 'closed', get inProgress() { return inProgress; } };
   const setState = (s) => { if (live.state !== s) { live.state = s; emit({ type: 'state', state: s }); } };
   // Hangs up: the session is closed and anything still arriving from it is ignored.
   const hangUp = () => {
-    stopped = true; gen++;
+    stopped = true; gen++; inProgress = false;
     try { session?.close(); } catch {}
     session = null;
   };
@@ -58,47 +83,83 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
     emit({ type: 'error', reason, message: String(message || reason) });
     setState('closed');
   };
-  const endTurn = () => {
+  const flushTurn = () => {
     if (heard) emit({ type: 'caption', who: 'user', text: heard, done: true });
     if (said) emit({ type: 'caption', who: 'jarvis', text: said, done: true });
     if (audioOut) emit({ type: 'audioEnd', id: `live-${turn}` });
-    heard = said = ''; audioOut = false; turn++; userTurn = true;
+    heard = said = ''; audioOut = false; turn++;
   };
 
-  const config = () => ({
-    responseModalities: ['AUDIO'],
-    ...(voice ? { speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } } } : {}),
-    systemInstruction: val(systemInstruction),
-    ...(val(tools) ? { tools: val(tools) } : {}),
-    inputAudioTranscription: {},
-    outputAudioTranscription: {},
-    contextWindowCompression: { slidingWindow: {} },
-    sessionResumption: handle ? { handle } : {},
-    realtimeInputConfig: { automaticActivityDetection: { disabled: false } },
-  });
+  let sentSystem, sentTools;
+  const config = () => {
+    const system = val(systemInstruction), declarations = translation ? undefined : val(tools);
+    sentSystem = system; sentTools = declarations;
+    return {
+      responseModalities: ['AUDIO'],
+      ...(voice ? { speechConfig: { voiceConfig: /^voice(?:key)?_/i.test(voice) ? { voice } : { prebuiltVoiceConfig: { voiceName: voice } } } } : {}),
+      ...(system ? { systemInstruction: system } : {}),
+      ...(declarations ? { tools: declarations } : {}),
+      inputAudioTranscription: {},
+      outputAudioTranscription: {},
+      ...(translation ? {
+        translationConfig: { targetLanguageCode: translation.targetLanguageCode, echoTargetLanguage: !!translation.echoTargetLanguage },
+      } : {
+        contextWindowCompression: { slidingWindow: {} },
+        sessionResumption: handle ? { handle } : {},
+        realtimeInputConfig: { automaticActivityDetection: { disabled: false } },
+        ...(thinking ? { thinkingConfig: { thinkingLevel: thinking.level || 'minimal', ...(thinking.summaries ? { includeThoughts: true } : {}) } } : {}),
+        ...(proactiveVideo && model === DEFAULT_LIVE_MODEL ? {
+          // Screen text benefits from the highest Live video detail budget. Frames still stay within Gemini's 1 FPS cap.
+          mediaResolution: 'MEDIA_RESOLUTION_HIGH',
+          proactivity: { proactiveAudio: true, proactiveVideo: true },
+        } : {}),
+      }),
+    };
+  };
 
   function onMessage(m) {
     tries = 0;
+    const c = m.serverContent;
+    const status = m.interactionStatus ?? m.interaction_status ?? c?.interactionStatus ?? c?.interaction_status;
+    if (status === 'IN_PROGRESS' && !inProgress) {
+      inProgress = true;
+      emit({ type: 'interactionStatus', status: 'IN_PROGRESS' });
+    } else if (status === 'IDLE' && inProgress) {
+      inProgress = false;
+      emit({ type: 'interactionStatus', status: 'IDLE' });
+    }
     if (m.sessionResumptionUpdate?.resumable && m.sessionResumptionUpdate.newHandle) handle = m.sessionResumptionUpdate.newHandle;
-    if (m.goAway) { if (handle) open(true); return; }
-    if (userTurn && m.serverContent?.inputTranscription?.text) { userTurn = false; emit({ type: 'turn' }); }
+    if (m.goAway) { open(!!handle); return; }
+    if (userTurn && (c?.inputTranscription?.text || c?.interimInputTranscription?.text)) { userTurn = false; emit({ type: 'turn' }); }
     if (m.toolCall) {
       setState('thinking');
       emit({ type: 'toolCall', calls: (m.toolCall.functionCalls ?? []).map(({ id, name, args }) => ({ id, name, args: args ?? {} })) });
     }
     if (m.toolCallCancellation) emit({ type: 'toolCancel', ids: m.toolCallCancellation.ids ?? [] });
-    const c = m.serverContent;
-    if (!c) return;
+    if (!c) {
+      if (status === 'IDLE') { flushTurn(); userTurn = true; setState('listening'); }
+      return;
+    }
     if (c.interrupted) {
+      inProgress = false;
       emit({ type: 'interrupted' });
       audioOut = false; said = ''; turn++;
       setState('listening');
+    }
+    if (c.interimInputTranscription?.text) {
+      emit({ type: 'caption', who: 'user', text: heard + c.interimInputTranscription.text, done: false, interim: true });
     }
     if (c.inputTranscription?.text) {
       heard += c.inputTranscription.text;
       emit({ type: 'caption', who: 'user', text: heard, done: false });
     }
     for (const p of c.modelTurn?.parts ?? []) {
+      // Thought summaries are insight for the panel, never spoken aloud.
+      if (p.thought) {
+        if (p.text) emit({ type: 'thought', text: p.text });
+        if (live.state === 'listening') setState('thinking');
+        continue;
+      }
       const d = p.inlineData;
       if (!d?.data || !/^audio\//.test(d.mimeType ?? '')) continue;
       audioOut = true;
@@ -106,12 +167,20 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
       emit({ type: 'audio', id: `live-${turn}`, rate: Number(d.mimeType.match(/rate=(\d+)/)?.[1]) || LIVE_OUT_RATE, pcm: d.data });
     }
     // Thinking starts with her first output that isn't already her voice (or a tool call), never while they still talk.
-    if (live.state === 'listening' && (c.modelTurn?.parts?.length || c.outputTranscription?.text)) setState('thinking');
+    if (live.state === 'listening' && (inProgress || c.modelTurn?.parts?.length || c.outputTranscription?.text)) setState('thinking');
     if (c.outputTranscription?.text) {
       said += c.outputTranscription.text;
       emit({ type: 'caption', who: 'jarvis', text: said, done: false });
     }
-    if (c.turnComplete) { endTurn(); setState('listening'); }
+    if (c.turnComplete) {
+      flushTurn();
+      if (inProgress) setState('thinking');
+      else { userTurn = true; setState('listening'); }
+    } else if (status === 'IDLE') {
+      flushTurn();
+      userTurn = true;
+      setState('listening');
+    }
   }
 
   function onClose(e) {
@@ -128,6 +197,11 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
     let ready = false; // until connect() returns, a failure comes back as its error, not as a close
     session = null;
     try { old?.close(); } catch {}
+    // The server can briefly keep the old socket attached to the handle after goAway.
+    if (resuming) {
+      await delay(250 * tries);
+      if (g !== gen || stopped) return;
+    }
     if (!resuming) setState('connecting');
     const k = val(key);
     if (!k) return fail('key', 'No Gemini key: add one on the keys card');
@@ -146,7 +220,15 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
       setState('listening');
     } catch (err) {
       if (g !== gen || stopped) return;
-      fail(reasonFor(err?.message) ?? 'network', err?.message);
+      const message = err?.message ?? String(err);
+      if (resuming && handle && expiredHandle(message)) {
+        // A stale handle must not kill a new call. Start a clean Live session once.
+        handle = null;
+        tries = 0;
+        return open(false);
+      }
+      if (resuming && anotherClient(message) && tries < RETRIES) return open(true);
+      fail(reasonFor(message) ?? 'network', message);
     }
   }
 
@@ -170,5 +252,13 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
     pushNote(text) { send('sendRealtimeInput', { text: String(text) }); },
     /** Tool results: [{id, name, response}] with the ids from toolCall. */
     respond(functionResponses) { send('sendToolResponse', { functionResponses }); },
+    /** Refresh system instructions or tools at a turn boundary when the app context changed. */
+    refreshContext() {
+      if (!session || stopped || translation) return;
+      const system = val(systemInstruction), declarations = val(tools), update = {};
+      if (JSON.stringify(system) !== JSON.stringify(sentSystem)) { update.systemInstruction = system; sentSystem = system; }
+      if (JSON.stringify(declarations) !== JSON.stringify(sentTools)) { update.tools = declarations; sentTools = declarations; }
+      if (Object.keys(update).length) session.sendContextUpdate(update);
+    },
   });
 }

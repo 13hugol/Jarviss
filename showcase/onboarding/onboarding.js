@@ -634,10 +634,18 @@
       for (const id of ['tts-row', 'studio-row', 'fish-form', 'fish-change']) showRow($(id), false);
       $('fish-error').hidden = true;
       showRow($('gvoice-row'), true);
-      const voices = (state?.geminiVoices ?? []).map((v) => ({ id: v.id, label: `${v.id} · ${v.style}` }));
+      const allLiveVoices = state?.liveVoices?.length ? state.liveVoices : (state?.geminiVoices ?? []).map((v) => ({ id: v.id, name: v.id, type: 'prebuilt', description: v.style }));
+      const voices = allLiveVoices.filter((v) => state?.liveExperience !== 'translate' || String(v.type).toLowerCase() === 'prebuilt')
+        .map((v) => ({ id: v.id, label: `${v.name || v.id}${v.language ? ` · ${v.language}` : ''}${v.type === 'replicated' ? ' · your replica' : ''}` }));
+      if (state?.liveExperience === 'translate') voices.unshift({ id: 'auto', label: 'Match each speaker' });
       const list = JSON.stringify(voices);
       if ($('gvoice').dataset.list !== list) { $('gvoice').dataset.list = list; $('gvoice').replaceChildren(...voices.map((v) => el('option', { value: v.id, textContent: v.label }))); }
-      if (state?.liveVoice) $('gvoice').value = state.liveVoice;
+      if (state?.liveExperience === 'translate' && !state?.liveVoice) $('gvoice').value = 'auto';
+      else if (state?.liveVoice) $('gvoice').value = state.liveVoice;
+      showRow($('live-voices-row'), true);
+      $('live-voices-refresh').disabled = !!state?.liveVoiceLoading;
+      $('live-voices-refresh').textContent = state?.liveVoiceLoading ? 'Loading…' : 'Refresh Live voices';
+      $('live-voices-status').textContent = state?.liveVoiceError || (state?.liveVoices?.length ? `${state.liveVoices.length.toLocaleString()} voices loaded` : 'Google presets and saved replicas are available from your Gemini project.');
       $('talk-rows').hidden = true; // Classic's mic options: a Live call keeps the mic open itself
       nav();
     },
@@ -691,6 +699,7 @@
     else if (TTS[replies.tts()].local) { if (state.studio) state.studio.voice = v === 'default' ? null : v; send({ type: 'ob_studiovoice', voice: v }); }
     else { state.geminiVoice = v; send({ type: 'ob_geminivoice', voice: v }); }
   });
+  $('live-voices-refresh').addEventListener('click', () => send({ type: 'ob_livevoices_refresh' }));
   $('find-show').addEventListener('click', () => { invoke('open_settings', { pane: 'taskbar' }); quip('Switch me on under Other system tray icons', 4); });
   $('studio-check').addEventListener('click', () => { if (state?.studio) state.studio = { checking: true, voice: state.studio.voice }; replies.render(); send({ type: 'ob_studiocheck' }); });
   $('fish-form').addEventListener('submit', (e) => {

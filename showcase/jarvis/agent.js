@@ -1004,6 +1004,7 @@
             bb.text = text; bb.sty = null; bb.lines = wrap(text, MAX_COLS); bb.shown = text.length;
             return this;
           },
+          hint(text) { bb.input.placeholder = String(text ?? ''); bb.wait = 0; return this; },
           level(v) { bb.input.target = clamp(v, 0, 1); return this; },
           processing() { bb.input.processing = true; return this; },
           close() { if (b === bb) close(bb); },

@@ -259,15 +259,17 @@ export function brainName({ full, user } = {}) {
   return first ? `${first} OS` : 'Second Brain';
 }
 const SHELL_FOLDERS = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders';
-/** The user's real Desktop folder. Windows: the registry's User Shell Folders value (OneDrive backup moves it),
- *  %USERPROFILE% being `home`. Linux: XDG_DESKTOP_DIR (the environment, then user-dirs.dirs; localised, like
- *  ~/Schreibtisch), $HOME being `home`. macOS, or nothing usable: ~/Desktop. */
+/** The user's real Desktop folder. An explicit JARVIS_DESKTOP_DIR is useful for isolated app runs and tests.
+ *  Windows: otherwise use the registry's User Shell Folders value (OneDrive backup moves it), %USERPROFILE% being
+ *  `home`. Linux: XDG_DESKTOP_DIR (the environment, then user-dirs.dirs; localised, like ~/Schreibtisch), $HOME being
+ *  `home`. macOS, or nothing usable: ~/Desktop. */
 const pathOf = (platform = process.platform) => (platform === 'win32' ? path.win32 : path.posix);
 export function desktopDir(home, { platform = process.platform, env = process.env, run = runText, read = (f) => readFileSync(f, 'utf8') } = {}) {
   const p = pathOf(platform), plain = p.join(home, 'Desktop');
   let dir = '';
   try {
-    if (platform === 'win32') {
+    if (env.JARVIS_DESKTOP_DIR) dir = env.JARVIS_DESKTOP_DIR;
+    else if (platform === 'win32') {
       const raw = String(run('reg', ['query', SHELL_FOLDERS, '/v', 'Desktop']) ?? '').match(/^\s*Desktop\s+REG_(?:EXPAND_)?SZ\s+(.+?)\s*$/m)?.[1] ?? '';
       const envOf = (k) => (k.toUpperCase() === 'USERPROFILE' ? home : Object.entries(env).find(([n]) => n.toUpperCase() === k.toUpperCase())?.[1]);
       dir = raw.replace(/%([^%]+)%/g, (m, k) => envOf(k) ?? m);

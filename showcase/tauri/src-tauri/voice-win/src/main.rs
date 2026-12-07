@@ -54,6 +54,8 @@ pub enum Ev {
     Cmd(Value),
     StdinClosed,
     Level(f64),
+    /// One 16 kHz / s16le / mono mic frame for an open Gemini Live call, base64.
+    LivePcm(String),
     AudioFailed(MicError),
     Text { take: u64, text: String, last: bool, wake: bool },
     EngineFailed(String),
@@ -221,6 +223,12 @@ struct Voice {
     take: u64,
     buf: Arc<Mutex<Vec<f32>>>,
     source: Option<Source>,
+    // Live mode: the talk chord opens/hangs up a call (live_toggle), and the open call's mic streams PCM.
+    live_mode: bool,
+    live_capture: bool,
+    live_stream: Option<Source>,
+    /// This Live hold opened a call; a shortcut/cancel must hang it up (live_cancel).
+    live_opened: bool,
     engine: Option<Sender<Job>>,
     engine_error: Option<String>,
     reading: bool,
@@ -273,6 +281,10 @@ impl Voice {
             take: 0,
             buf: Arc::new(Mutex::new(Vec::new())),
             source: None,
+            live_mode: false,
+            live_capture: false,
+            live_stream: None,
+            live_opened: false,
             engine,
             engine_error: None,
             reading: false,
@@ -305,6 +317,56 @@ impl Voice {
         self.t0.elapsed().as_secs_f64()
     }
 
+    // Live mode (the twin of voice/main.swift): the talk chord reports a tap as live_toggle instead of starting a
+    // Classic take, and the open call's mic streams PCM frames instead of being transcribed here.
+    fn set_live_mode(&mut self, on: bool) {
+        if on == self.live_mode {
+            return;
+        }
+        if self.phase == Phase::Wake {
+            self.stop_wake();
+        } else if self.phase != Phase::Idle {
+            self.cancel();
+        }
+        if !on {
+            self.set_live_capture(false);
+        }
+        self.live_mode = on;
+        if on {
+            self.stop_audio();
+        }
+        log(&format!("live mode {}", if on { "on" } else { "off" }));
+    }
+
+    fn set_live_capture(&mut self, on: bool) {
+        if !on {
+            self.live_capture = false;
+            self.live_stream = None;
+            log("live mic: closed");
+            return;
+        }
+        if !self.live_mode {
+            log("live capture refused: not in live mode");
+            return;
+        }
+        if self.phase == Phase::Wake {
+            self.stop_wake();
+        }
+        self.live_capture = true;
+        match audio::open_mic(audio::Sink::live(self.tx.clone())) {
+            Ok(stream) => {
+                self.live_stream = Some(stream);
+                log("live mic: streaming 16 kHz PCM");
+            }
+            Err(e) => {
+                log(&format!("live mic: {} ({})", e.detail, e.reason));
+                let mut msg = mic_error(&e);
+                msg["code"] = json!("live_mic");
+                emit(msg);
+            }
+        }
+    }
+
     fn set_chord(&mut self, names: &[String]) {
         let Some(m) = keys::mask(names) else { return log(&format!("ignored chord {names:?}")) };
         if self.phase == Phase::Wake {
@@ -323,7 +385,7 @@ impl Voice {
         self.ink.set_armed(matches!(self.phase, Phase::Armed | Phase::Holding), now);
         self.ink.follow(now);
         match self.phase {
-            Phase::Holding | Phase::HandsFree => self.maybe_read(now),
+            Phase::Holding | Phase::HandsFree if !self.live_mode => self.maybe_read(now),
             Phase::Wake => self.tick_wake(now),
             Phase::Finishing => {
                 if self.tail_until.is_some_and(|t| now >= t) {
@@ -341,7 +403,9 @@ impl Voice {
     fn tick_keys(&mut self, now: f64, f: keys::Held) {
         let held = f.mods & self.chord;
         let down = held == self.chord; // once talking, a stray extra modifier doesn't count as letting go
-        let extra = f.mods & !self.chord != 0 || f.altgr;
+        // Right Alt is AltGr on many layouts. Let Ctrl+Right-Alt work when it is just the two-key talk chord,
+        // but keep AltGr text entry safe: the character key makes this a shortcut, not a talk.
+        let extra = f.mods & !self.chord != 0 || (f.altgr && keys::other_key_down());
         let chord = down && !extra;
         let prev = self.prev_chord;
         self.prev_chord = chord;
@@ -358,6 +422,16 @@ impl Voice {
 
         match self.phase {
             Phase::Idle => {
+                if self.live_mode {
+                    // A tap opens/hangs up the call; a hold draws and sends the circle into it. Both start in Armed.
+                    if chord && !prev && !self.blocked {
+                        self.live_opened = false;
+                        self.arm(now); // Live's arm() doesn't open the Classic mic
+                    } else if self.wake_allowed(now) {
+                        self.start_wake(now);
+                    }
+                    return;
+                }
                 if chord && !prev && !self.blocked {
                     self.arm(now);
                 } else if self.wake_allowed(now) {
@@ -365,6 +439,16 @@ impl Voice {
                 }
             }
             Phase::Wake => {
+                if self.live_mode {
+                    if chord && !prev && !self.blocked {
+                        self.stop_wake();
+                        self.live_opened = false;
+                        self.arm(now);
+                    } else if !self.wake_on || self.wake_hold {
+                        self.stop_wake();
+                    }
+                    return;
+                }
                 if chord && !prev && !self.blocked {
                     self.stop_wake();
                     self.arm(now);
@@ -378,7 +462,22 @@ impl Voice {
                     log("not a talk: the chord was part of a shortcut");
                     self.cancel();
                     self.blocked = true;
-                } else if released {
+                    return;
+                }
+                if self.live_mode {
+                    // A release is a tap (open or hang up the call); a hold opens the call now and arms the pen.
+                    if released {
+                        self.phase = Phase::Idle;
+                        self.ink.clear(now);
+                        emit(json!({ "type": "live_toggle" }));
+                    } else if down && now - self.chord_at >= TAP_LIMIT {
+                        self.phase = Phase::Holding;
+                        self.live_opened = true;
+                        emit(json!({ "type": "live_open" }));
+                    }
+                    return;
+                }
+                if released {
                     self.phase = Phase::HandsFree;
                     self.show_listening("handsfree", now);
                 } else if down && now - self.chord_at >= TAP_LIMIT {
@@ -387,6 +486,25 @@ impl Voice {
                 }
             }
             Phase::Holding => {
+                if self.live_mode {
+                    // A shortcut caught during the hold hangs up the call this hold opened.
+                    if down && (extra || keys::other_key_down()) {
+                        self.cancel();
+                        self.blocked = true;
+                        return;
+                    }
+                    if released {
+                        self.phase = Phase::Idle;
+                        // Capture before going idle: tick() only disarms, it doesn't drain the loops.
+                        self.ink.capture(now);
+                        let area = self.ink.take();
+                        self.live_opened = false;
+                        if let Some(a) = area {
+                            emit(json!({ "type": "live_look", "area": a }));
+                        }
+                    }
+                    return;
+                }
                 if released {
                     self.end("released", now);
                     self.finish();
@@ -436,6 +554,10 @@ impl Voice {
         self.reading = false;
         self.read_len = 0;
         self.heard_len = 0;
+        // In Live the call's live_capture owns the mic; opening the recogniser too would fight it.
+        if self.live_mode {
+            return;
+        }
         // Start the mic now so the first word isn't lost (a shortcut cancels it a moment later).
         if self.engine.is_some() && keys::mic_allowed() {
             self.start_audio();
@@ -618,6 +740,10 @@ impl Voice {
     }
 
     fn cancel(&mut self) {
+        if self.live_opened {
+            emit(json!({ "type": "live_cancel" }));
+        }
+        self.live_opened = false;
         self.stop_audio();
         self.buf.lock().unwrap().clear();
         self.tail_until = None;
@@ -636,7 +762,7 @@ impl Voice {
     /// Start listening hands-free without a key press (after an area snap). Ends on a pause or a tap.
     fn listen_now(&mut self, wait: Option<f64>) {
         self.stop_wake();
-        if self.phase != Phase::Idle {
+        if self.live_mode || self.phase != Phase::Idle {
             return;
         }
         let now = self.now();
@@ -698,6 +824,10 @@ impl Voice {
 
     // Never asks for anything: wake listening starts only once the model is there and the mic is allowed.
     fn wake_allowed(&mut self, now: f64) -> bool {
+        // A Live call owns the mic; the Classic wake recogniser must not open a second stream behind it.
+        if self.live_mode && self.live_capture {
+            return false;
+        }
         if !self.wake_on || self.wake_hold || self.engine.is_none() || now < self.wake_cooldown_until || now < self.wake_retry_at {
             return false;
         }
@@ -796,6 +926,13 @@ impl Voice {
         };
         log(&format!("wake: heard the phrase (distance {})", scan.distance.unwrap_or(0)));
         let now = self.now();
+        // Live mode: no Classic take; the sidecar opens a call, whose own mic takes over from here.
+        if self.live_mode {
+            self.stop_wake();
+            self.wake_cooldown_until = now + WAKE_COOLDOWN;
+            emit(json!({ "type": "live_wake" }));
+            return;
+        }
         // Same mic, same buffer from where the phrase began: the rest of the sentence is already the take's start.
         let start = self.utter.take().unwrap_or(0);
         {
@@ -844,11 +981,15 @@ impl Voice {
                     let mods: Vec<String> = msg.get("mods").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
                     self.set_chord(&mods);
                 }
+                // Live mode: the chord taps open the call, and the open call's mic streams raw PCM out.
+                Some("live_mode") => self.set_live_mode(msg.get("on").and_then(Value::as_bool) == Some(true)),
+                Some("live_capture") => self.set_live_capture(msg.get("on").and_then(Value::as_bool) == Some(true)),
                 // Muting the speakers while listening is macOS-only for now.
                 _ => {}
             },
             Ev::StdinClosed => return true,
             Ev::Level(v) => self.on_level(v),
+            Ev::LivePcm(data) => emit(json!({ "type": "pcm", "data": data })),
             Ev::AudioFailed(e) => {
                 log(&format!("audio stream: {} ({})", e.detail, e.reason));
                 if self.phase == Phase::Wake {
@@ -978,6 +1119,39 @@ mod tests {
         let (jobs, jrx) = mpsc::channel();
         let (tx, _events) = mpsc::channel();
         (Voice::new(Some(jobs), Some(wav.clone()), tx), jrx, wav)
+    }
+
+    fn live_voice() -> (Voice, Receiver<Job>, PathBuf) {
+        let (mut v, jobs, wav) = voice();
+        v.handle(Ev::Cmd(json!({ "cmd": "live_mode", "on": true })));
+        (v, jobs, wav)
+    }
+
+    #[test]
+    fn live_hold_arms_the_pen_without_a_classic_mic() {
+        let (mut v, _jobs, wav) = live_voice();
+        let chord = keys::mask(&["control".into(), "option".into()]).unwrap();
+        v.tick_keys(0.0, keys::Held { mods: chord, altgr: false });
+        assert_eq!(v.phase, Phase::Armed);
+        v.tick_keys(0.3, keys::Held { mods: chord, altgr: false }); // past TAP_LIMIT: a hold, arms the pen
+        assert_eq!(v.phase, Phase::Holding);
+        assert!(v.source.is_none(), "Live's call mic must not be a second Classic stream");
+        v.tick_keys(0.4, keys::Held { mods: 0, altgr: false });
+        v.tick_keys(0.6, keys::Held { mods: 0, altgr: false }); // past RELEASE_DEBOUNCE
+        assert_eq!(v.phase, Phase::Idle);
+        std::fs::remove_file(wav).ok();
+    }
+
+    #[test]
+    fn live_tap_never_starts_a_classic_take() {
+        let (mut v, _jobs, wav) = live_voice();
+        let chord = keys::mask(&["control".into(), "option".into()]).unwrap();
+        v.tick_keys(0.0, keys::Held { mods: chord, altgr: false });
+        v.tick_keys(0.1, keys::Held { mods: 0, altgr: false });
+        v.tick_keys(0.3, keys::Held { mods: 0, altgr: false });
+        assert_eq!(v.phase, Phase::Idle);
+        assert!(v.source.is_none());
+        std::fs::remove_file(wav).ok();
     }
 
     #[test]

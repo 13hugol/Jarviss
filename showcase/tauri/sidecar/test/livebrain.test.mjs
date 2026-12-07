@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
 import { createTools } from '../tools.mjs';
-import { createLiveBrain, liveDeclarations } from '../livebrain.mjs';
+import { createLiveBrain, liveDeclarations, schedulingFor, stripClassicVoiceCueGuidance } from '../livebrain.mjs';
 import { SLOW_TOOLS } from '../tools.mjs';
 
 const noop = async () => {};
@@ -42,9 +42,9 @@ const setup = ({ tools, system = () => 'You are Jarvis.', ...more } = {}) => {
   const brain = createLiveBrain({ connect: t.connect, emit: (e) => out.push(e), key: 'k', tools, system, ...more });
   return { t, out, brain };
 };
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'livebrain-'));
+const tmp = () => fs.mkdtempSync(path.join(process.env.USERPROFILE || process.env.HOME || os.tmpdir(), 'livebrain-'));
 
-{ // Every tool becomes one Live function declaration (JSON Schema, no zod), and the slow ones don't block the call.
+{ // Every tool becomes one Live function declaration (JSON Schema, no zod); OG defaults async, legacy mode marks slow tools.
   const { tools } = createTools({ ...base, ask: async () => null });
   const [{ functionDeclarations: decls }] = liveDeclarations(tools);
   assert.deepEqual(decls.map((d) => d.name), tools.map((t) => t.name));
@@ -52,8 +52,10 @@ const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'livebrain-'));
   assert.equal(read.parametersJsonSchema.type, 'object');
   assert.deepEqual(read.parametersJsonSchema.required, ['path']);
   assert.ok(read.description.startsWith('Read a text file.'));
-  assert.equal(decls.find((d) => d.name === 'web_search').behavior, 'NON_BLOCKING');
-  assert.equal(decls.find((d) => d.name === 'read_file').behavior, undefined);
+  assert.ok(decls.every((d) => d.behavior === 'NON_BLOCKING'));
+  const [{ functionDeclarations: legacy }] = liveDeclarations(tools, { allNonBlocking: false });
+  assert.equal(legacy.find((d) => d.name === 'web_search').behavior, 'NON_BLOCKING');
+  assert.equal(legacy.find((d) => d.name === 'read_file').behavior, undefined);
   JSON.stringify(decls); // plain data, sendable as is
   assert.ok(SLOW_TOOLS.has('take_screenshot'));
 }
@@ -64,8 +66,60 @@ const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'livebrain-'));
   await brain.start();
   const { config } = t.calls[0].params;
   assert.ok(config.systemInstruction.startsWith('You are Jarvis. Memory: likes tea.'));
+  assert.ok(config.systemInstruction.includes('You are Jarvis. Memory: likes tea.'));
+  assert.match(config.systemInstruction, /Use an available tool whenever it can carry out their request/);
+  assert.match(config.systemInstruction, /clearly say "Gemini" to address you/);
+  assert.match(config.systemInstruction, /If they say not to talk, don't speak or confirm/);
   assert.match(config.systemInstruction, /out loud/i);
   assert.equal(config.tools[0].functionDeclarations.length, tools.length);
+  brain.stop();
+}
+
+{ // OG Extended Thinking keeps non-blocking tools and schedules each tool result.
+  const tools = [
+    { name: 'lookup', description: 'Look something up.', parameters: z.object({}), execute: async () => 'Found it.' },
+    { name: 'draw', description: 'Draw on screen.', parameters: z.object({}), execute: async () => 'Drawn.' },
+  ];
+  const { t, brain } = setup({ tools, model: 'gemini-3.8-live-extended-thinking' });
+  await brain.start();
+  const s = t.calls[0];
+  const declarations = s.params.config.tools[0].functionDeclarations;
+  assert.ok(declarations.every((d) => d.behavior === 'NON_BLOCKING'));
+  assert.equal(schedulingFor('lookup'), 'WHEN_IDLE');
+  assert.equal(schedulingFor('draw'), 'INTERRUPT');
+  callTool(s, 'lookup-1', 'lookup', {});
+  await until(() => responses(s).length === 1);
+  assert.equal(responses(s)[0].scheduling, 'WHEN_IDLE');
+  callTool(s, 'draw-1', 'draw', {});
+  await until(() => responses(s).length === 2);
+  assert.equal(responses(s)[1].scheduling, 'INTERRUPT');
+  brain.stop();
+}
+
+{ // Gemini 4's default/MINIMAL mode returns tool calls; higher reasoning levels currently only speak as if they acted.
+  const tools = [{ name: 'web_search', description: 'Search the web.', parameters: z.object({ query: z.string() }), execute: async () => 'Found it.' }];
+  const { t, brain } = setup({ tools, thinking: { level: 'high' } });
+  await brain.start();
+  const s = t.calls[0];
+  assert.equal(s.params.config.thinkingConfig, undefined, 'Gemini 4 must stay at its default/MINIMAL tool-capable reasoning mode');
+  assert.ok(s.params.config.tools[0].functionDeclarations.every((d) => d.behavior === 'NON_BLOCKING'));
+  callTool(s, 'web-search-minimal', 'web_search', { query: 'Gemini Live docs' });
+  await until(() => responses(s).length === 1);
+  assert.equal(responses(s)[0].scheduling, 'WHEN_IDLE', 'the default/MINIMAL mode supports tool response scheduling');
+  brain.stop();
+}
+
+{ // Native-audio Live must not inherit Classic TTS's [happy] labels, which Live would speak aloud.
+  const classic = 'You talk out loud.\nYour voice carries feeling: start with [happy]. Moods: happy, sad.\nKeep this rule.';
+  assert.equal(stripClassicVoiceCueGuidance(classic), 'You talk out loud.\nKeep this rule.');
+  const { tools } = createTools({ ...base, ask: async () => null });
+  const { t, brain } = setup({ tools, system: () => classic });
+  await brain.start();
+  const { systemInstruction } = t.calls[0].params.config;
+  assert.match(systemInstruction, /You talk out loud/);
+  assert.match(systemInstruction, /Keep this rule/);
+  assert.doesNotMatch(systemInstruction, /Your voice carries feeling|Moods: happy, sad|start with \[happy\]/);
+  assert.match(systemInstruction, /spoken emotion labels such as "happy" and "sad"/);
   brain.stop();
 }
 
@@ -136,7 +190,7 @@ for (const { skipAllow, answer, runs, asks } of [
   const { t, brain } = setup({ tools });
   await brain.start();
   const s = t.calls[0];
-  callTool(s, 'rm1', 'run_command', { command: 'rm -f x.txt' });
+  callTool(s, 'rm1', 'run_command', { command: process.platform === 'win32' ? 'del /q x.txt' : 'rm -f x.txt' });
   await until(() => responses(s).length);
   const [r] = responses(s);
   assert.equal(r.id, 'rm1');
@@ -173,7 +227,7 @@ for (const { skipAllow, answer, runs, asks } of [
   callTool(s, 's1', 'take_screenshot', {});
   await until(() => responses(s).length);
   assert.deepEqual(s.sent.filter((m) => m.realtime?.video), [{ realtime: { video: { data: 'SlBH', mimeType: 'image/jpeg' } } }]);
-  assert.deepEqual(responses(s), [{ id: 's1', name: 'take_screenshot', response: { output: 'Screenshot of the main display.' } }]);
+  assert.deepEqual(responses(s), [{ id: 's1', name: 'take_screenshot', response: { output: 'Screenshot of the main display.' }, scheduling: 'INTERRUPT' }]);
   brain.stop();
 }
 

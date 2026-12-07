@@ -16,6 +16,8 @@ const K = await import('../skills.mjs');
 const { createTools, resolveAt } = await import('../tools.mjs');
 const { BLOCK, checkRead, checkWrite } = await import('../safety.mjs');
 
+assert.equal(B.desktopDir(HOME, { platform: 'win32', env: { JARVIS_DESKTOP_DIR: path.join(HOME, 'MyDesktop') } }), path.join(HOME, 'MyDesktop'), 'an explicit Desktop override wins over the Windows registry');
+
 const brain = path.join(HOME, 'SecondBrain');
 fs.mkdirSync(path.join(brain, '_context'), { recursive: true });
 fs.mkdirSync(path.join(brain, '_raw'));
@@ -103,7 +105,7 @@ assert.ok(B.secondBrainBlock(brain, { max: 400 }).includes('_raw/: raw evidence'
 
 // The chat's system prompt takes it last, from the folder that's set, and the file tools start there.
 const side = fs.readFileSync(fileURLToPath(new URL('../sidekick.mjs', import.meta.url)), 'utf8');
-assert.match(side, /const system = \(\) => \(config\.lite \? litePrompt\(\) : stablePrompt\(\)\) \+ secondBrainBlock\(brain\(\)\);/);
+assert.match(side, /const system = \(\) => \(config\.lite \? litePrompt\(\) : stablePrompt\(\)\) \+ `\\n\\n\$\{TOOL_USE_GUIDANCE\}` \+ secondBrainBlock\(brain\(\)\);/);
 assert.match(side, /workdir: WORKDIR, fileDir: brainDir,/, 'the chat passes the folder to its file tools');
 assert.match(side, /secondBrain: null,/, 'off by default');
 

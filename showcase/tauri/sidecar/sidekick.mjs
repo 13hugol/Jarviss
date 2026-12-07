@@ -35,6 +35,9 @@ import { CHECK_MS, DEFAULT_DISTRACTIONS, check as focusCheck, parseDistractions,
 import { saveCardImage } from './cardimage.mjs';
 import { cleanWakeName, wakeName } from './wakename.mjs';
 import { DEFAULT_LIVE_MODEL, DEFAULT_VOICE_MODE, liveVoiceOf, setLiveVoice, setVoiceMode, voiceModeOf } from './voicemode.mjs';
+import { listGeminiLiveVoices } from './live.mjs';
+import { isLiveTranslateLanguage, LIVE_TRANSLATE_LANGUAGES, LIVE_TRANSLATE_MODEL } from './livetranslate.mjs';
+import { isSilenceDirective, NoSpeechFilter, NO_SPEECH } from './nospeech.mjs';
 import { cancelHighlightOpen, createLiveCall, lookAtArea, openForHighlight } from './livecall.mjs';
 import { listenThenAsk } from './areaask.mjs';
 import { KEY_NAME as SYNC_KEY, MIN_PASSPHRASE, checkFolder, folderReady, merge as syncMerge, newDevice, prepareFolder, readRemotes, suggestFolders, tooMuchGone, writeOwn } from './sync.mjs';
@@ -75,6 +78,8 @@ import { z } from 'zod';
 
 console.log = console.info = (...a) => console.error(...a);
 const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+// The desktop process may close our pipe while a pending request is unwinding. Treat that as normal shutdown.
+process.stdout.on('error', (err) => { if (err?.code === 'EPIPE') process.exit(0); });
 // While the setup guide is open, Sidekick talks through it instead of the desktop overlay.
 let onboarding = false;
 let focusBlock = null, focusTimer = null; // focus mode (below)
@@ -143,6 +148,11 @@ const DEFAULTS = {
   voiceMode: DEFAULT_VOICE_MODE, // how I talk: 'classic' (speech to text, the brain, text to speech) or 'live' (a Gemini Live call)
   liveVoice: null, // the Gemini Live voice (a prebuilt one); null follows the look's Gemini voice
   liveModel: DEFAULT_LIVE_MODEL, // the Gemini Live model
+  liveThinking: 'minimal', // Gemini 4 Live stays at its verified tool-capable default until higher levels work reliably
+  liveExperience: 'assistant', // assistant uses tools; translate uses Gemini 4 Live Translate as an audio-only interpreter
+  liveTargetLanguage: 'en',
+  liveEchoTargetLanguage: false,
+  liveProactiveVideo: false,
   replies: 'text', // 'voice': spoken (with Fish Audio or Gemini) as well as shown
   speechLang: 'auto', // the language talking is recognised in (macOS): 'auto' follows the Mac's language list, or a locale like 'ar-SA'
   tts: 'fish', // which one speaks: 'fish' (Fish Audio), 'gemini' or 'voicestudio' (the VoiceStudio app on this computer)
@@ -203,6 +213,7 @@ const voiceModel = { status: !NEEDS_MODEL || isReady(MODEL_DIR) ? 'ready' : 'mis
 const voiceReady = () => voiceModel.status === 'ready';
 let config = { ...DEFAULTS };
 let brainMigrated = false; // the old second brain setting was changed to today's shape (saved once saveConfig is there)
+let liveMigrated = false;
 let diagnosing = false; // a diagnostics file is being made (diagnostics.mjs)
 let shellInfo = null; // resolves the shell's reply to it: screens, tray, panel, helpers, permissions, microphones
 {
@@ -218,6 +229,14 @@ let shellInfo = null; // resolves the shell's reply to it: screens, tray, panel,
   }
   // Before the Second brain page: the setting was the root folder alone. Its locations are found in it, once.
   if (typeof config.secondBrain === 'string') { config.secondBrain = migrateBrain(config.secondBrain); brainMigrated = true; }
+  if (config.liveModel === 'gemini-3.8-live' || config.liveModel === 'gemini-3.8-live-extended-thinking') {
+    if (config.liveModel === 'gemini-3.8-live') config.liveThinking = 'minimal';
+    config.liveModel = DEFAULT_LIVE_MODEL; liveMigrated = true;
+  }
+  if (!['assistant', 'translate'].includes(config.liveExperience)) { config.liveExperience = 'assistant'; liveMigrated = true; }
+  if (!isLiveTranslateLanguage(config.liveTargetLanguage)) { config.liveTargetLanguage = 'en'; liveMigrated = true; }
+  if (!['minimal', 'low', 'medium', 'high'].includes(config.liveThinking)) { config.liveThinking = 'minimal'; liveMigrated = true; }
+  if (config.liveThinking !== 'minimal') { config.liveThinking = 'minimal'; liveMigrated = true; }
 }
 // The second brain's locations in use (null when off or its root is gone): the saved ones, and each one left unset
 // found in root again (each new chat looks again; a saved one is never replaced). File tools, prompt and skills follow it.
@@ -232,7 +251,7 @@ brainSkills();
 let routed = null, defaultPick = null;
 let turnWords = ''; // what they said this turn, verbatim: attached to every handoff (route, agents)
 const saveConfig = () => writeJson(CONFIG_PATH, routed && defaultPick ? { ...config, provider: defaultPick.provider, model: defaultPick.model } : config, { backup: true });
-if (brainMigrated) saveConfig();
+if (brainMigrated || liveMigrated) saveConfig();
 
 // ---------- spoken replies (Fish Audio, Gemini or VoiceStudio) ----------
 // The key is the user's own: in the Keychain (macOS), DPAPI-encrypted (Windows) or the desktop's keyring (Linux),
@@ -317,6 +336,25 @@ const voiceKeysLoaded = retryLoad(async () => {
   }
   menu();
 }, { onError: (e) => console.error('voice key', e.message) });
+let liveVoiceCatalog = [], liveVoiceLoading = false, liveVoiceError = '';
+async function refreshLiveVoices() {
+  if (liveVoiceLoading) return;
+  liveVoiceLoading = true; liveVoiceError = '';
+  panel(); if (onboarding) obState();
+  try {
+    await voiceKeysLoaded;
+    const [key] = await voiceKey('gemini');
+    if (!key) throw new Error('Add a Gemini API key to load the Live voice catalog.');
+    liveVoiceCatalog = await listGeminiLiveVoices(key, { types: config.liveExperience === 'translate' ? ['prebuilt'] : ['prebuilt', 'replicated'] });
+    if (!liveVoiceCatalog.length) throw new Error('Google returned no Live voices for this Gemini project.');
+  } catch (err) {
+    liveVoiceError = String(err?.message ?? err).slice(0, 220);
+    logLine('live_voices_error', { error: liveVoiceError });
+  } finally {
+    liveVoiceLoading = false;
+    panel(); if (onboarding) obState();
+  }
+}
 
 // ---------- shortcuts ----------
 const MOD_ORDER = ['control', 'option', 'shift', 'command'];
@@ -705,6 +743,8 @@ const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, nextTurn 
     return c?.accessToken ? { apiKey: c.accessToken, baseUrl: c.baseUrl } : null;
   },
 });
+// Keep a read-only raw capture function for proactive video; do not log every frame as a model tool call.
+const proactiveScreenshot = tools.find((t) => t.name === 'take_screenshot')?.execute;
 // The app's own manual, read when they ask about Jarvis rather than sent with every request.
 tools.push({
   name: 'about_jarvis',
@@ -883,7 +923,8 @@ ${facts.length ? `What you know about ${userName}${total > facts.length ? ` (${f
 // Lite mode (#73, lite.mjs): a lighter agent for small and local models.
 const litePrompt = () => liteSystem({ name: lookName(), body: LOOK_BODY[config.look] ?? LOOK_BODY.jarvis, style: LOOK_STYLE[config.look], user: userName, version: VERSION, panel: PANEL, voice: VOICE_ON() });
 // The second brain's part (its path, how to use it, its AGENTS.md capped) goes last, so the rest stays the same.
-const system = () => (config.lite ? litePrompt() : stablePrompt()) + secondBrainBlock(brain());
+const TOOL_USE_GUIDANCE = `Tool use is required to carry out a request, not an optional way to answer. When they explicitly ask you to search the web, call web_search before answering, even if you think you already know the answer; use its results and web_fetch relevant pages when needed. For current or recent information, use web_search. For requests to inspect the screen, read or change a file, run a command, or act in another app, call the matching available tool instead of only describing the steps. Never say you searched or completed an action until a successful tool result confirms it. If the tool is unavailable or fails, state the actual limitation or returned error briefly; don't replace the call with a generic system-error message.`;
+const system = () => (config.lite ? litePrompt() : stablePrompt()) + `\n\n${TOOL_USE_GUIDANCE}` + secondBrainBlock(brain());
 const LIVE_OPEN = '<live-state>', LIVE_CLOSE = '</live-state>';
 const stripLive = (text) => (typeof text === 'string' && text.startsWith(LIVE_OPEN) ? text.slice(text.indexOf(LIVE_CLOSE) + LIVE_CLOSE.length).replace(/^\n+/, '') : text);
 // Each request's live block is made once and kept on that message from then on, so earlier messages
@@ -1431,23 +1472,76 @@ const stir = desk.stir;
 // Live mode (livecall.mjs): a tap of the talk chord opens a Gemini Live call with this same prompt and these same
 // tools; Classic never makes one. The key is the Gemini voice key (or the Model page's Gemini key).
 const liveSystem = () => { const l = livePrompt('', { live: true }); return `${system()}\n\n${l.turn}\n${l.memory}`; };
+let liveVideoTimer = null, liveVideoBusy = false, liveVideoSession = false, liveTranslateSession = false;
+function stopLiveVideo() {
+  if (liveVideoTimer) clearInterval(liveVideoTimer);
+  liveVideoTimer = null;
+}
+async function captureLiveVideoFrame() {
+  if (!config.liveProactiveVideo || config.liveExperience === 'translate' || !liveCall.open || liveVideoBusy) return;
+  if (!proactiveScreenshot) return;
+  liveVideoBusy = true;
+  try {
+    const result = await proactiveScreenshot({ target: 'screen' }, { proactive: true });
+    const frame = result?.content?.find((part) => part.type === 'image' && part.data);
+    if (!frame) throw new Error('The screen capture did not return an image.');
+    if (config.liveProactiveVideo && config.liveExperience !== 'translate' && liveCall.open) liveCall.pushImage(frame.data, frame.mediaType || frame.mimeType || 'image/jpeg');
+  } catch (err) {
+    stopLiveVideo();
+    const message = String(err?.message ?? err).slice(0, 180);
+    logLine('live_video_error', { error: message });
+    panelNote(`Proactive screen sharing stopped: ${message}`, true);
+  } finally { liveVideoBusy = false; }
+}
+function syncLiveVideo(active = false) {
+  const wanted = !!active && liveVideoSession && !!config.liveProactiveVideo;
+  if (!wanted) return stopLiveVideo();
+  if (!liveVideoTimer) {
+    // Gemini Live's video input is a sequence of image frames (up to 1 FPS), not a raw desktop video codec stream.
+    liveVideoTimer = setInterval(captureLiveVideoFrame, 1000);
+    liveVideoTimer.unref?.();
+    captureLiveVideoFrame();
+  }
+}
 const liveCall = createLiveCall({
   makeBrain: async (emit) => {
     const [key] = await voiceKey('gemini').catch(() => [null]);
-    return createLiveBrain({ emit, key, model: config.liveModel || DEFAULT_LIVE_MODEL, voice: liveVoiceOf(config, geminiVoice()), tools, system: liveSystem, speechLang: speechLangId });
+    const translating = config.liveExperience === 'translate';
+    liveTranslateSession = translating;
+    liveVideoSession = !translating && !!config.liveProactiveVideo;
+    const model = translating ? LIVE_TRANSLATE_MODEL : (config.liveModel || DEFAULT_LIVE_MODEL);
+    const level = ['minimal', 'low', 'medium', 'high'].includes(config.liveThinking) ? config.liveThinking : 'minimal';
+    const thinking = !translating && level !== 'minimal' ? { level, summaries: true } : null;
+    const voice = translating
+      ? (config.liveVoice && !/^voice(?:key)?_/i.test(config.liveVoice) ? config.liveVoice : null)
+      : liveVoiceOf(config, geminiVoice());
+    const translation = translating ? {
+      targetLanguageCode: isLiveTranslateLanguage(config.liveTargetLanguage) ? config.liveTargetLanguage : 'en',
+      languageName: LIVE_TRANSLATE_LANGUAGES.find((l) => l.id === config.liveTargetLanguage)?.name || 'English',
+      echoTargetLanguage: !!config.liveEchoTargetLanguage,
+    } : null;
+    return createLiveBrain({ emit, key, model, thinking, voice, translation, proactiveVideo: config.liveProactiveVideo,
+      tools, system: liveSystem, speechLang: speechLangId, shouldSilence: emit.shouldSilence });
   },
-  ui, send, ask, anim: (name) => anim(name),
+  ui: (m) => { if (m.kind === 'live' && m.state) syncLiveVideo(m.state !== 'closed' && m.state !== 'connecting'); ui(m); },
+  send, ask, anim: (name, args) => anim(name, args), isTranslate: () => liveTranslateSession,
   toClassic: () => switchVoiceMode('classic'),
   hangUpHint: () => (HOTKEYS_OK ? `tap ${talkWords()} or Esc to hang up` : ''),
   newTurn: startRequest,
   log: logLine,
   inkStarted: (id, seg) => ink.started(id, seg),
   // A hung-up call gets the memory pass a Classic conversation gets when it ends (logged as memory, why live_<how>).
-  onEnd: (messages, why) => memoryPass({ id: 'live', messages }, `live_${why}`),
+  onEnd: (messages, why) => { if (!liveTranslateSession) memoryPass({ id: 'live', messages }, `live_${why}`); },
 });
 // news: the agent ids this system turn passes on.
 const snoozeListenOn = () => VOICE_OK && !!config.voice && !!config.snoozeListen && voiceReady() && !intro;
 async function prompt(text, image = null, note = '', byVoice = false, news = null, listenAfter = false) {
+  if (byVoice && isSilenceDirective(text)) {
+    logLine('voice_silence', { reason: 'directive' });
+    lastReply = '';
+    autoTurn = null;
+    return;
+  }
   // What they said, word for word, for the handoffs below (a heavy model, a background agent). System lines aren't theirs.
   turnWords = news || intro || String(text).startsWith('(') ? '' : String(text);
   nextMessageLearn(turnWords);
@@ -1479,6 +1573,8 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
   turnVoice = voice;
   if (voice && intro) guideVoices.add(voice.id);
   const spoken = voice && new SpeechText((t) => voice.say(t), speech.localOpts?.());
+  const noSpeech = byVoice ? new NoSpeechFilter() : null;
+  const voiceProtocol = byVoice ? `\n(VOICE INPUT: Only respond when the speaker clearly says "Gemini" to address you in this turn. If they do not say "Gemini", or this is background speech or a conversation between other people, do not use tools and return exactly ${NO_SPEECH}. The marker is internal; never say it aloud. A held talk key does not override this rule.)` : '';
   let stalled = false, watch = null, learnAfter = false;
   try {
     // Voice: a short first line before a tool ("On it, checking Paris.") is a beat: it's spoken, but not
@@ -1498,6 +1594,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     const cues = voice ? new CueFilter() : null; // voice cues are for the voice only, never shown
     const echo = new EchoFilter(); // tool calls written out as text never reach the screen or the voice
     const thoughts = new ThoughtFilter(); // Gemini's reasoning summary sent as reply text, dropped (reply.mjs)
+    const replyText = (t) => echo.push(noSpeech ? noSpeech.push(t) : t);
     const reply = new ReplyStream((ev) => {
       if (spoken && ev.type === 'emote') spoken.emote(ev.action);
       if (spoken && ev.type === 'text') spoken.push(ev.text);
@@ -1519,7 +1616,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     const onScreen = [takeQuizNote(), ink.listNote()].filter(Boolean).join(' '); // a quiz's score, lists changed on their cards
     // They spoke first: untold news rides along with their message, so it's never announced separately afterwards.
     const along = desk.along(text, { intro: !!intro, news: !!news, agentish });
-    const stamped = `[${stampNow()}] ${text}${onScreen ? `\n(${onScreen})` : ''}${along}`;
+    const stamped = `[${stampNow()}] ${text}${onScreen ? `\n(${onScreen})` : ''}${along}${voiceProtocol}`;
     const nudge = !agentish && !intro && !news && !handoff ? delegateNote(text, crewNow(), config.delegate) : '';
     const toAgent = agentish ? `${stamped}\n(They asked for an agent: call send_agent.)` : nudge ? `${stamped}\n${nudge}` : stamped;
     const asked = handoff ? `${toAgent}\n${handoffNote({ userName, assistant: lookName(), reason: handoff.reason, from: handoff.from, kind: handoff.kind, words: turnWords, untilText: handoff.untilText, because: handoff.because })}` : toAgent;
@@ -1542,7 +1639,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     };
     // A heading ThoughtFilter held to the end of a model turn turned out to be the answer: it goes out as text would.
     const heldThought = () => {
-      const t = echo.push(thoughts.flush());
+      const t = replyText(thoughts.flush());
       if (!t || launched) return;
       if (hold != null) { hold += t; return; }
       reply.push(t); if (fresh) { lastReply = ''; fresh = false; } lastReply += t;
@@ -1552,7 +1649,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     for await (const e of agentEvents(agent.prompt(content))) {
       watch.event(e);
       if (e.type === 'text_delta') {
-        const t = echo.push(thoughts.push(e.text));
+        const t = replyText(thoughts.push(e.text));
         if (launched) continue;
         if (hold != null) { hold += t; continue; }
         reply.push(t); if (fresh) { lastReply = ''; fresh = false; } lastReply += t;
@@ -1562,7 +1659,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
         heldThought();
         if (hold != null) { hold += echo.flush(); if (e.stopReason !== 'tool_use') release(); }
         fresh = true;
-        { const t = echo.flush(); if (!launched) { reply.push(t); lastReply += t; } }
+        { const t = replyText(noSpeech?.finish() ?? '') + echo.flush(); if (!launched) { reply.push(t); lastReply += t; } }
         reply.endTurn();
         spoken?.flush();
         releaseBeat(false);
@@ -1611,7 +1708,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     doneWriting();
     heldThought();
     if (hold != null) { hold += echo.flush(); release(); }
-    { const t = echo.flush(); if (!launched) { reply.push(t); lastReply += t; } }
+    { const t = replyText(noSpeech?.finish() ?? '') + echo.flush(); if (!launched) { reply.push(t); lastReply += t; } }
     reply.finish();
     const held = cues?.flush(); if (held) showText(held);
     releaseBeat(false);
@@ -2338,6 +2435,11 @@ function panelState() {
     voiceMode: voiceModeOf(config), replies: VOICE_ON() ? 'voice' : 'text', tts: tts().id, fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
     fishModel: config.fishModel, fishModels: FISH_CHOICES, fishFree: tts().id === 'fish' && speech.on && speech.model.endsWith('-free'),
     geminiVoice: geminiVoice(), geminiVoices: GEMINI_VOICES, geminiShared: ttsKeys.gemini === 'shared',
+    liveExperience: config.liveExperience, liveThinking: config.liveThinking, liveProactiveVideo: !!config.liveProactiveVideo,
+    liveTargetLanguage: isLiveTranslateLanguage(config.liveTargetLanguage) ? config.liveTargetLanguage : 'en',
+    liveTargetLanguages: LIVE_TRANSLATE_LANGUAGES, liveEchoTargetLanguage: !!config.liveEchoTargetLanguage,
+    liveVoice: config.liveExperience === 'translate' ? (config.liveVoice && !/^voice(?:key)?_/i.test(config.liveVoice) ? config.liveVoice : null) : liveVoiceOf(config, geminiVoice()),
+    liveVoices: liveVoiceCatalog, liveVoiceLoading, liveVoiceError,
     geminiModel: config.geminiModel, geminiModels: GEMINI_CHOICES,
     studio: tts().local ? studioState() : null,
     voice: VOICE_OK ? {
@@ -2596,6 +2698,22 @@ async function onMenu(id, via) {
   else if (id.startsWith('size:') && SIZES.some(([s]) => s === id.slice(5))) { config.size = id.slice(5); saveConfig(); ui({ kind: 'size', size: config.size }); menu(); }
   else if (id.startsWith('look:')) setLook(id.slice(5));
   else if (/^voicemode_(classic|live)$/.test(id)) switchVoiceMode(id.slice(10));
+  else if (/^liveexperience:(assistant|translate)$/.test(id)) {
+    const experience = id.slice(15);
+    if (experience !== config.liveExperience) liveCall.hangUp('switch');
+    config.liveExperience = experience; saveConfig(); menu();
+  }
+  else if (/^livethinking:(minimal|low|medium|high)$/.test(id)) { config.liveThinking = 'minimal'; saveConfig(); menu(); }
+  else if (id.startsWith('livetarget:') && isLiveTranslateLanguage(id.slice(11))) { config.liveTargetLanguage = id.slice(11); saveConfig(); menu(); }
+  else if (id === 'liveecho') { config.liveEchoTargetLanguage = !config.liveEchoTargetLanguage; saveConfig(); menu(); }
+  else if (id === 'liveproactivevideo') { config.liveProactiveVideo = !config.liveProactiveVideo; saveConfig(); syncLiveVideo(liveCall.open); menu(); }
+  else if (id === 'livevoices_refresh') refreshLiveVoices();
+  else if (id.startsWith('livevoice:')) {
+    const voice = id.slice(10);
+    if (voice === 'auto' && config.liveExperience === 'translate') config.liveVoice = null;
+    else if (!setLiveVoice(config, voice, [...liveVoiceCatalog, ...GEMINI_VOICES])) return;
+    saveConfig(); menu();
+  }
   else if (id === 'replies:text') setReplies('text');
   else if (id === 'replies:voice') setReplies('voice');
   else if (id.startsWith('fishmodel:') && FISH_CHOICES.some((c) => c.id === id.slice(10))) {
@@ -2876,7 +2994,13 @@ function obState() {
     replies: VOICE_ON() ? 'voice' : 'text', // voice only when it can really speak: a service picked without its key yet shows as text
     tts: tts().id, fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
     geminiVoice: geminiVoice(), geminiVoices: GEMINI_VOICES, geminiShared: ttsKeys.gemini === 'shared',
-    liveVoice: liveVoiceOf(config, geminiVoice()), // the voice a Live call speaks in (the reply step in Live picks it)
+    liveExperience: config.liveExperience, liveThinking: config.liveThinking, liveProactiveVideo: !!config.liveProactiveVideo,
+    liveTargetLanguage: isLiveTranslateLanguage(config.liveTargetLanguage) ? config.liveTargetLanguage : 'en',
+    liveTargetLanguages: LIVE_TRANSLATE_LANGUAGES, liveEchoTargetLanguage: !!config.liveEchoTargetLanguage,
+    liveVoice: config.liveExperience === 'translate'
+      ? (config.liveVoice && !/^voice(?:key)?_/i.test(config.liveVoice) ? config.liveVoice : null)
+      : liveVoiceOf(config, geminiVoice()), // custom replicas are not supported by Live Translate
+    liveVoices: liveVoiceCatalog, liveVoiceLoading, liveVoiceError,
     studio: tts().local ? studioState() : null,
     // The "Your second brain" step: the one saved (its root, or null) and where the default one goes.
     brain: { root: migrateBrain(config.secondBrain)?.root || null, desktop: desktopBrainDir(HOME, BRAIN_NAME) },
@@ -2921,7 +3045,7 @@ async function filesStatus(request) {
 
 let keysBefore = null;
 async function onGuide(m) {
-  if (m.type === 'ob_hello') { onboarding = true; await refreshAuth(); await voiceKeysLoaded; obState(); }
+  if (m.type === 'ob_hello') { onboarding = true; await refreshAuth(); await voiceKeysLoaded; obState(); if (voiceModeOf(config) === 'live' && !liveVoiceCatalog.length) refreshLiveVoices(); }
   else if (m.type === 'ob_closed') { onboarding = false; endIntro(); stopShowcase(); if (tourPending) setTimeout(playTour, 800); }
   else if (m.type === 'ob_showcase') playShowcase();
   else if (m.type === 'ob_showcase_warm') warmShowcase();
@@ -2937,7 +3061,14 @@ async function onGuide(m) {
   // A service picked in the guide that already has its key: it speaks from now on (voice goes on if it was text).
   else if (m.type === 'ob_tts') { await setTts(m.provider); if (speech.on && tts().id === m.provider) await setReplies('voice'); }
   else if (m.type === 'ob_geminivoice') setGeminiVoice(m.voice);
-  else if (m.type === 'ob_livevoice') { if (setLiveVoice(config, m.voice, GEMINI_VOICES)) saveConfig(); obState(); } // the next Live call speaks in it
+  else if (m.type === 'ob_livevoice') {
+    const changed = m.voice === 'auto' && config.liveExperience === 'translate'
+      ? (config.liveVoice = null, true)
+      : typeof m.voice === 'string' && setLiveVoice(config, m.voice, [...liveVoiceCatalog, ...GEMINI_VOICES]);
+    if (changed) saveConfig();
+    obState();
+  } // the next Live call speaks in it
+  else if (m.type === 'ob_livevoices_refresh') refreshLiveVoices();
   else if (m.type === 'ob_studiovoice' && typeof m.voice === 'string') setStudioVoice(m.voice);
   else if (m.type === 'ob_studiocheck') { await speech.checkLocal(); obState(); }
   else if ((m.type === 'ob_fishkey' || m.type === 'ob_geminikey') && typeof m.key === 'string') {
@@ -2975,7 +3106,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   let m;
   try { m = JSON.parse(line); } catch { return; }
   if (m.type === 'menu') onMenu(m.id, m.via).catch((e) => console.error('menu', e));
-  else if (m.type === 'panel_open') { panelOpen = true; panelAt = Date.now(); logLine('panel_open', {}); if (VOICE_OK) send({ type: 'voice_mics' }); Promise.all([refreshAuth(), signedIn.get('local') && syncLocal(), tts().local && speech.checkLocal()]).catch(() => {}).finally(() => { panel(); refreshCatalogs(); }); refreshCodex(); }
+  else if (m.type === 'panel_open') { panelOpen = true; panelAt = Date.now(); logLine('panel_open', {}); if (VOICE_OK) send({ type: 'voice_mics' }); Promise.all([refreshAuth(), signedIn.get('local') && syncLocal(), tts().local && speech.checkLocal()]).catch(() => {}).finally(() => { panel(); refreshCatalogs(); if (voiceModeOf(config) === 'live' && !liveVoiceCatalog.length) refreshLiveVoices(); }); refreshCodex(); }
   else if (m.type === 'diagnostics') { shellInfo?.(m); shellInfo = null; }
   else if (m.type === 'panel_closed') { panelOpen = false; logLine('panel_closed', { why: String(m.why ?? ''), ms: Date.now() - panelAt }); }
   else if (m.type === 'panel_key' && typeof m.provider === 'string' && typeof m.key === 'string') {
@@ -3006,11 +3137,11 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   else if (m.type === 'live_toggle') { if (voiceModeOf(config) === 'live') { if (!liveCall.open) { interruptQuietly('live'); speech.stop(); } liveCall.toggle().catch((e) => console.error('live', e)); } }
   // The overlay's Esc in a call. No call to hang up (the sidecar respawned mid-call): still say closed, so Esc is let go.
   // Holding the highlight keys in Live: the call opens straight away, so she listens while the circle is drawn.
-  else if (m.type === 'live_open') { if (voiceModeOf(config) === 'live') openForHighlight(liveCall, { quiet: () => { interruptQuietly('live'); speech.stop(); } }).catch((e) => console.error('live', e)); }
+  else if (m.type === 'live_open') { if (voiceModeOf(config) === 'live' && config.liveExperience === 'assistant') openForHighlight(liveCall, { quiet: () => { interruptQuietly('live'); speech.stop(); } }).catch((e) => console.error('live', e)); }
   // That hold was a shortcut after all (⌃⌘Q, a ⌃⌘-click): the call it opened is hung up.
   else if (m.type === 'live_cancel') cancelHighlightOpen(liveCall);
   // A circle drawn with the highlight keys in a call: the circled area goes in as a look (the call stays as it is, or opens).
-  else if (m.type === 'live_look') { if (voiceModeOf(config) === 'live') lookAtArea(liveCall, m.area, { prepare: fitImage, read: (f) => fs.readFile(f), remove: (f) => { fs.unlink(f).catch(() => {}); }, quiet: () => { interruptQuietly('live'); speech.stop(); } }).catch((e) => say(problem('screen', e).text, 'concerned')); else if (typeof m.area?.file === 'string') fs.unlink(m.area.file).catch(() => {}); }
+  else if (m.type === 'live_look') { if (voiceModeOf(config) === 'live' && config.liveExperience === 'assistant') lookAtArea(liveCall, m.area, { prepare: fitImage, read: (f) => fs.readFile(f), remove: (f) => { fs.unlink(f).catch(() => {}); }, quiet: () => { interruptQuietly('live'); speech.stop(); } }).catch((e) => say(problem('screen', e).text, 'concerned')); else if (typeof m.area?.file === 'string') fs.unlink(m.area.file).catch(() => {}); }
   else if (m.type === 'live_hangup') { if (!liveCall.hangUp(m.via === 'esc' ? 'esc' : 'tap')) ui({ kind: 'live', state: 'closed' }); }
   else if (m.type === 'live_pcm' && typeof m.data === 'string') liveCall.pcm(m.data);
   else if (m.type === 'system_sleep') liveCall.hangUp('sleep');

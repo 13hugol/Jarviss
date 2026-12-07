@@ -11,20 +11,20 @@ const base = { allowActions: () => true, ui: () => {}, openUrl: noop, onCommitme
 
 // run_command with `rm -f` is ASK (it deletes), so it goes through confirm.
 function runCommandWith({ skipAllow, answer }) {
-  const workdir = fs.mkdtempSync(path.join(os.tmpdir(), 'skipallow-'));
+  const workdir = fs.mkdtempSync(path.join(process.env.USERPROFILE || process.env.HOME || os.tmpdir(), 'skipallow-'));
   const file = path.join(workdir, 'x.txt');
   fs.writeFileSync(file, 'hi');
   const asked = [];
   const ask = async (opts) => { asked.push(opts.placeholder); return answer; };
   const { tools } = createTools({ ...base, ask, workdir, skipAllow: skipAllow ? () => true : () => false });
   const run = tools.find((t) => t.name === 'run_command');
-  return { run, file, asked, workdir };
+  return { run, file, asked, workdir, command: process.platform === 'win32' ? 'del /q x.txt' : 'rm -f x.txt' };
 }
 
 // 1. Skip on: the command runs and ask is never called.
 {
-  const { run, file, asked, workdir } = runCommandWith({ skipAllow: true, answer: null });
-  const out = await run.execute({ command: 'rm -f x.txt' }, undefined);
+  const { run, file, asked, workdir, command } = runCommandWith({ skipAllow: true, answer: null });
+  const out = await run.execute({ command }, undefined);
   assert.deepEqual(asked, [], 'skipAllow on: no Allow question');
   assert.equal(fs.existsSync(file), false, 'skipAllow on: the command ran');
   assert.equal(typeof out, 'string');
@@ -33,8 +33,8 @@ function runCommandWith({ skipAllow, answer }) {
 
 // 2. Skip off: the Allow question is asked, and a "no" stops the command.
 {
-  const { run, file, asked, workdir } = runCommandWith({ skipAllow: false, answer: null });
-  await assert.rejects(run.execute({ command: 'rm -f x.txt' }, undefined), /said no/, 'skipAllow off: a no refuses');
+  const { run, file, asked, workdir, command } = runCommandWith({ skipAllow: false, answer: null });
+  await assert.rejects(run.execute({ command }, undefined), /said no/, 'skipAllow off: a no refuses');
   assert.equal(asked.length, 1, 'skipAllow off: ask is called once');
   assert.equal(fs.existsSync(file), true, 'skipAllow off: the command did not run');
   fs.rmSync(workdir, { recursive: true, force: true });

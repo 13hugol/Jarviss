@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createLive } from '../live.mjs';
+import { DEFAULT_LIVE_MODEL } from '../voicemode.mjs';
 
 // A fake Gemini Live transport: connect() records what it was asked for and hands back a session the test drives.
 // Its shape is the SDK's: connect({model, config, callbacks}) → {sendRealtimeInput, sendClientContent, sendToolResponse, close}.
@@ -30,6 +31,11 @@ const setup = (opts = {}) => {
   return { t, out, live };
 };
 const tick = () => new Promise((r) => setTimeout(r, 0));
+const waitFor = async (predicate, message, timeoutMs = 2000) => {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
+  assert.ok(predicate(), message);
+};
 const audio = (data) => ({ serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data } }] } } });
 
 { // Start opens one call with audio replies, both transcriptions, compression, resumption and automatic VAD.
@@ -48,6 +54,16 @@ const audio = (data) => ({ serverContent: { modelTurn: { parts: [{ inlineData: {
   assert.notEqual(config.realtimeInputConfig?.automaticActivityDetection?.disabled, true);
   assert.deepEqual(out.map((e) => e.state).filter(Boolean), ['connecting', 'listening']);
   assert.equal(live.state, 'listening');
+}
+
+{ // The opt-in proactive screen feed uses Gemini Live's highest supported video detail setting.
+  const t = fakeTransport();
+  const live = createLive({ connect: t.connect, emit: () => {}, key: 'k', model: DEFAULT_LIVE_MODEL, voice: 'Charon', proactiveVideo: true });
+  await live.start();
+  const { config } = t.calls[0].params;
+  assert.equal(config.mediaResolution, 'MEDIA_RESOLUTION_HIGH');
+  assert.deepEqual(config.proactivity, { proactiveAudio: true, proactiveVideo: true });
+  live.stop();
 }
 
 { // Her audio goes out as 24 kHz chunks under one id per turn; the turn's end ends it, and the next turn gets a new id.
@@ -118,6 +134,26 @@ const audio = (data) => ({ serverContent: { modelTurn: { parts: [{ inlineData: {
     { type: 'caption', who: 'user', text: 'Open the repo.', done: true },
     { type: 'caption', who: 'jarvis', text: 'On it.', done: true },
   ]);
+}
+
+{ // A spoken filler does not make Live look idle while extended reasoning or async tools are still in progress.
+  const { t, out, live } = setup();
+  await live.start();
+  const s = t.calls[0];
+  const turns = () => out.filter((e) => e.type === 'turn').length;
+  s.server({ serverContent: { inputTranscription: { text: 'Search for this.' } } });
+  s.server({ interactionStatus: 'IN_PROGRESS', serverContent: { outputTranscription: { text: 'On it.' }, turnComplete: true } });
+  assert.equal(live.inProgress, true);
+  assert.equal(live.state, 'thinking');
+  assert.equal(turns(), 1, 'the model filler does not reopen a user turn');
+  assert.ok(out.some((e) => e.type === 'interactionStatus' && e.status === 'IN_PROGRESS'));
+  s.server({ interactionStatus: 'IDLE', serverContent: {} });
+  assert.equal(live.inProgress, false);
+  assert.equal(live.state, 'listening');
+  assert.ok(out.some((e) => e.type === 'interactionStatus' && e.status === 'IDLE'));
+  s.server({ serverContent: { inputTranscription: { text: 'Next request.' } } });
+  assert.equal(turns(), 2, 'a new user turn begins only after the model returns to IDLE');
+  live.stop();
 }
 
 { // Each user turn starts once, at the first words heard after her last turn ended; her reply never starts one.
@@ -219,7 +255,7 @@ const audio = (data) => ({ serverContent: { modelTurn: { parts: [{ inlineData: {
   t.calls[0].server({ sessionResumptionUpdate: { newHandle: 'h1', resumable: true } });
   t.calls[0].server({ sessionResumptionUpdate: { newHandle: '', resumable: false } }); // mid-turn: keep the last good one
   t.calls[0].drop(1000, '');
-  await tick();
+  await waitFor(() => t.calls.length === 2, 'resumption reconnect should open a second connection');
   assert.equal(t.calls.length, 2);
   assert.deepEqual(t.calls[1].params.config.sessionResumption, { handle: 'h1' });
   assert.ok(!out.some((e) => e.type === 'error'));
@@ -234,7 +270,7 @@ const audio = (data) => ({ serverContent: { modelTurn: { parts: [{ inlineData: {
   const old = t.calls[0];
   old.server({ sessionResumptionUpdate: { newHandle: 'h2', resumable: true } });
   old.server({ goAway: { timeLeft: '10s' } });
-  await tick();
+  await waitFor(() => t.calls.length === 2, 'goAway should reconnect before the cut-off');
   assert.equal(t.calls.length, 2);
   assert.deepEqual(t.calls[1].params.config.sessionResumption, { handle: 'h2' });
   assert.ok(old.closed);
@@ -255,7 +291,7 @@ const audio = (data) => ({ serverContent: { modelTurn: { parts: [{ inlineData: {
   await live.start();
   t.calls[0].server({ sessionResumptionUpdate: { newHandle: 'h', resumable: true } });
   t.calls[0].drop(1011, '');
-  await tick(); await tick();
+  await waitFor(() => out.some((e) => e.type === 'error'), 'failed resumption should report a network error');
   assert.equal(out.find((e) => e.type === 'error').reason, 'network');
   assert.equal(live.state, 'closed');
 }

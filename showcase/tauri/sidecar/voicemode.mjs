@@ -2,7 +2,7 @@
 // Gemini Live call (speech to speech). Stored in config as voiceMode; read at startup, flipped from Settings.
 export const VOICE_MODES = ['classic', 'live'];
 export const DEFAULT_VOICE_MODE = 'classic';
-export const DEFAULT_LIVE_MODEL = 'gemini-3.8-live';
+export const DEFAULT_LIVE_MODEL = 'gemini-4-live';
 
 // The active mode: anything but 'live' (a missing field, a hand-edit gone wrong) is Classic.
 export const voiceModeOf = (config) => (config?.voiceMode === 'live' ? 'live' : DEFAULT_VOICE_MODE);
@@ -19,7 +19,7 @@ export const liveVoiceOf = (config, lookVoice) => config?.liveVoice || lookVoice
 
 // Picks the Live voice (setup's reply step in Live); false (nothing changed) for a name not in the prebuilt list.
 export function setLiveVoice(config, voice, voices) {
-  if (!voices.some((v) => v.id === voice)) return false;
+  if (!voices.some((v) => v.id === voice) && !/^voice(?:key)?_[a-z0-9_-]{6,128}$/i.test(String(voice ?? ''))) return false;
   config.liveVoice = voice;
   return true;
 }

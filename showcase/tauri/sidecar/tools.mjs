@@ -230,6 +230,28 @@ export const copyText = (text, askShell) => (LINUX ? askShell({ type: 'clipboard
 /** GG Coder's side search for the sign-in in use, so a search's result pages never fill the main model's context: Claude
  *  Code's WebSearch on a Claude sign-in ({ cc, cwd }), Anthropic's server search on an Anthropic key ({ apiKey, baseUrl }),
  *  else null, and web_search uses its keyless engines (DuckDuckGo, Brave, Bing, Google). */
+function createJarvisWebSearchTool(sideSearch) {
+  const tool = createWebSearchTool(undefined, sideSearch);
+  return {
+    ...tool,
+    description: tool.description + ' If no usable results are returned, report that the search failed and do not answer as though it succeeded.',
+    async execute(args, context) {
+      const result = await tool.execute(args, context);
+      const output = typeof result === 'string' ? result : result?.content;
+      const emptyResult = output === 'No search results found for: "' + args.query + '". All search engines were unavailable or returned no results.';
+      const allowlistResult = typeof output === 'string' && output.startsWith('No search results: every search engine host is blocked by the network allowlist');
+      if (emptyResult || allowlistResult) {
+        const allowed = typeof output === 'string' ? output.match(/\(allowed: ([^)]+)\)/i)?.[1] : null;
+        const scope = allowed ? ' The network allowlist currently contains: ' + allowed + '.' : '';
+        throw new Error(
+          'web_search returned no usable results for "' + args.query + '". Search providers may have timed out, blocked or rate-limited the request, or returned no matching pages.' + scope + ' No current web information was retrieved; treat this as a failed search and do not answer from memory as though it succeeded.',
+        );
+      }
+      return result;
+    },
+  };
+}
+
 export function sideSearchFor(route) {
   if (route?.cc?.executable) return (req) => runSideWebSearchViaClaudeCode(req, { executable: route.cc.executable, env: route.cc.env ?? {}, cwd: route.cwd ?? HOME });
   if (route?.apiKey) return (req) => runSideWebSearch(req, { apiKey: route.apiKey, ...(route.baseUrl ? { baseUrl: route.baseUrl } : {}) });
@@ -347,7 +369,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
   }
 
   // The helper's screenshot: one window or app (even behind others), or the screen; shrunk by the helper itself.
-  async function handsShot(file, t) {
+  async function handsShot(file, t, track = true) {
     const spec = t === 'screen' || t === 'front' || t.startsWith('window:') ? t : `app:${t}`;
     // Shot straight away, with nothing played on screen (Jarvis only shows a "looking" tag).
     // 1568 px is Claude's own cap; a bigger image gets shrunk again and its coordinates drift. The helper shrinks it
@@ -362,10 +384,10 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     // The model's way of pointing (pixels or a 0–1000 grid), read once per screenshot: the model can change between requests.
     const scale = pointScale();
     // Another window in front now: act_in_app's "front" is no longer the window read before.
-    if (t === 'front' && lastRead && res.window?.id != null && res.window.id !== lastRead.win) lastRead = null;
-    lastShot = !size || !bounds ? null : shotFits(area, ...size) ? { ...shotMap(area, ...size, scale), bounds, win: res.window?.id ?? null, turn } : { unmapped: true, turn };
+    if (track && t === 'front' && lastRead && res.window?.id != null && res.window.id !== lastRead.win) lastRead = null;
+    if (track) lastShot = !size || !bounds ? null : shotFits(area, ...size) ? { ...shotMap(area, ...size, scale), bounds, win: res.window?.id ?? null, turn } : { unmapped: true, turn };
     const what = res.window ? `the ${res.window.app} window${res.window.title ? ` "${res.window.title}"` : ''}` : 'the whole screen';
-    const dims = lastShot?.unmapped ? ` (it doesn't line up with the window on screen, so don't point or click by its pixels; use visible words)` : size ? shotUnits(...size, scale) : '';
+    const dims = track && lastShot?.unmapped ? ` (it doesn't line up with the window on screen, so don't point or click by its pixels; use visible words)` : size ? shotUnits(...size, scale) : '';
     return { content: [{ type: 'text', text: `Screenshot of ${what}${dims}.` }, await imageBlock(file, 'image/jpeg')] };
   }
   // target: "screen", "front" (the window you're working in), an app name ("browser", "Safari", "Figma"),
@@ -375,7 +397,8 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     // Windows without the helper (or when it fails on the whole screen): PowerShell's screenshot below.
     const viaHands = process.platform === 'darwin' || (process.platform === 'win32' && HANDS);
     const t = String(target || 'screen').trim();
-    const shot = viaHands ? await handsShot(file, t).catch((e) => { if (process.platform === 'win32' && t === 'screen') return null; throw e; }) : null;
+    const track = ctx?.proactive !== true;
+    const shot = viaHands ? await handsShot(file, t, track).catch((e) => { if (process.platform === 'win32' && t === 'screen') return null; throw e; }) : null;
     if (shot) return shot;
     if (process.platform === 'win32') {
       // DPI-aware (or scaled displays capture only the top-left part), shrunk to Claude's 1568 px cap, and the
@@ -399,7 +422,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
       if (r.err) throw new Error('Screen capture failed.');
       const [pw, ph, iw, ih, sc] = r.stdout.trim().split(/\s+/).map(Number);
       const scale = pointScale();
-      lastShot = pw && iw && sc ? { ...shotMap([0, 0, pw / sc, ph / sc], iw, ih, scale), bounds: [0, 0, pw / sc, ph / sc], win: null, turn } : null;
+      if (track) lastShot = pw && iw && sc ? { ...shotMap([0, 0, pw / sc, ph / sc], iw, ih, scale), bounds: [0, 0, pw / sc, ph / sc], win: null, turn } : null;
       const data = (await fs.readFile(file)).toString('base64');
       fs.unlink(file).catch(() => {});
       return { content: [{ type: 'text', text: `Screenshot of the main display${iw ? shotUnits(iw, ih, scale, 'draw') : ''}.` }, { type: 'image', mediaType: 'image/jpeg', data }] };
@@ -412,7 +435,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     const [iw, ih] = Array.isArray(res.pixels) ? res.pixels : [];
     const b = Array.isArray(res.bounds) && res.bounds.length === 4 ? res.bounds : null;
     const scale = pointScale();
-    lastShot = iw && ih && b ? { ...shotMap(b, iw, ih, scale), bounds: b, win: null, turn } : null;
+    if (track) lastShot = iw && ih && b ? { ...shotMap(b, iw, ih, scale), bounds: b, win: null, turn } : null;
     const whole = t === 'screen' ? '' : ' (one app\'s window can\'t be captured alone on Linux, so this is the whole desktop)';
     return { content: [{ type: 'text', text: `Screenshot of the whole desktop${whole}${iw ? shotUnits(iw, ih, scale, 'draw') : ''}.` }, await imageBlock(file, 'image/jpeg')] };
   }
@@ -1029,7 +1052,7 @@ A drawing stays until the user clears it or the window changes; your next drawin
       },
     },
     // GG Coder's own web tools: search with a side search or keyless engines, pages as Markdown with offset to read on.
-    createWebSearchTool(undefined, async (req) => {
+    createJarvisWebSearchTool(async (req) => {
       const side = sideSearchFor(await Promise.resolve().then(sideSearch).catch(() => null));
       return side ? side(req) : null;
     }),

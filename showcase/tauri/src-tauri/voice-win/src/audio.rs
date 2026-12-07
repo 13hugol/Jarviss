@@ -46,7 +46,21 @@ impl Resampler {
     }
 }
 
-/// Where captured audio goes: the take buffer (16 kHz mono) and level events.
+/// Standard base64, without another dependency: the Live call's mic frames go over JSON lines.
+fn base64(bytes: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = (c[0] as u32) << 16 | (c.get(1).copied().unwrap_or(0) as u32) << 8 | c.get(2).copied().unwrap_or(0) as u32;
+        out.push(A[((n >> 18) & 63) as usize] as char);
+        out.push(A[((n >> 12) & 63) as usize] as char);
+        out.push(if c.len() > 1 { A[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if c.len() > 2 { A[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+/// Where captured audio goes: a Classic take's buffer and level events, or an open Live call's PCM frames.
 pub struct Sink {
     buf: Arc<Mutex<Vec<f32>>>,
     tx: Sender<Ev>,
@@ -54,11 +68,17 @@ pub struct Sink {
     channels: usize,
     mono: Vec<f32>,
     out: Vec<f32>,
+    live: bool,
 }
 
 impl Sink {
     pub fn new(buf: Arc<Mutex<Vec<f32>>>, tx: Sender<Ev>) -> Self {
-        Sink { buf, tx, resampler: None, channels: 1, mono: Vec::new(), out: Vec::new() }
+        Sink { buf, tx, resampler: None, channels: 1, mono: Vec::new(), out: Vec::new(), live: false }
+    }
+
+    /// The Live call's mic: 16 kHz, 16-bit little-endian, mono, as base64 frames (the shape the macOS helper sends).
+    pub fn live(tx: Sender<Ev>) -> Self {
+        Sink { buf: Arc::new(Mutex::new(Vec::new())), tx, resampler: None, channels: 1, mono: Vec::new(), out: Vec::new(), live: true }
     }
 
     fn start(&mut self, rate: u32, channels: usize) {
@@ -80,6 +100,19 @@ impl Sink {
         self.out.clear();
         if let Some(r) = self.resampler.as_mut() {
             r.push(&self.mono, &mut self.out);
+        }
+        if self.live {
+            // Gemini Live wants PCM, not a transcript: one base64 frame per mic callback, 16 kHz / s16le / mono.
+            let mut pcm = Vec::with_capacity(self.out.len() * 2);
+            for s in &self.out {
+                let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                pcm.push(v as u8);
+                pcm.push((v >> 8) as u8);
+            }
+            if !pcm.is_empty() {
+                let _ = self.tx.send(Ev::LivePcm(base64(&pcm)));
+            }
+            return;
         }
         self.buf.lock().unwrap().extend_from_slice(&self.out);
         let _ = self.tx.send(Ev::Level(level));
@@ -133,11 +166,15 @@ pub struct Source {
     #[cfg(any(windows, target_os = "linux"))]
     _stream: Option<cpal::Stream>,
     stop: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for Source {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -179,6 +216,7 @@ pub fn play_file(path: &Path, mut sink: Sink) -> Result<Source, String> {
         #[cfg(any(windows, target_os = "linux"))]
         _stream: None,
         stop,
+        worker: None,
     })
 }
 
@@ -255,7 +293,41 @@ pub fn has_input() -> bool {
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-pub fn open_mic(mut sink: Sink) -> Result<Source, MicError> {
+pub fn open_mic(sink: Sink) -> Result<Source, MicError> {
+    // WASAPI initializes COM per thread. Reopening a device on the voice event loop can inherit a
+    // different apartment mode from another Windows component and fail with RPC_E_CHANGED_MODE.
+    // Give each capture stream a fresh owner thread, and drop the stream on that same thread.
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker_stop = stop.clone();
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+    let worker = std::thread::Builder::new()
+        .name("jarvis-microphone".into())
+        .spawn(move || match open_mic_direct(sink) {
+            Ok(stream) => {
+                if ready_tx.send(Ok(())).is_ok() {
+                    while !worker_stop.load(Ordering::Relaxed) {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                }
+                drop(stream);
+            }
+            Err(error) => { let _ = ready_tx.send(Err(error)); }
+        })
+        .map_err(|error| MicError::new("failed", format!("could not start microphone thread: {error}")))?;
+    match ready_rx.recv() {
+        Ok(Ok(())) => Ok(Source {
+            #[cfg(any(windows, target_os = "linux"))]
+            _stream: None,
+            stop,
+            worker: Some(worker),
+        }),
+        Ok(Err(error)) => { let _ = worker.join(); Err(error) }
+        Err(error) => { let _ = worker.join(); Err(MicError::new("failed", format!("microphone thread stopped: {error}"))) }
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn open_mic_direct(mut sink: Sink) -> Result<Source, MicError> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use cpal::{FromSample, SampleFormat, SizedSample, I24, U24};
 
@@ -309,7 +381,7 @@ pub fn open_mic(mut sink: Sink) -> Result<Source, MicError> {
     .map_err(open_failed)?;
     stream.play().map_err(open_failed)?;
     log("microphone on");
-    Ok(Source { _stream: Some(stream), stop: Arc::new(AtomicBool::new(false)) })
+    Ok(Source { _stream: Some(stream), stop: Arc::new(AtomicBool::new(false)), worker: None })
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -320,6 +392,13 @@ pub fn open_mic(_sink: Sink) -> Result<Source, MicError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_frames_are_base64_s16le() {
+        assert_eq!(base64(&[1, 0, 2, 0]), "AQACAA==");
+        assert_eq!(base64(&[0xff, 0xff]), "//8=");
+        assert_eq!(base64(&[1]), "AQ==");
+    }
 
     #[test]
     fn resamples_48k_to_16k_in_any_chunking() {

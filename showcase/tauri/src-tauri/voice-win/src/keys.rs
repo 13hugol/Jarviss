@@ -24,7 +24,7 @@ pub fn mask(names: &[String]) -> Option<u8> {
 pub struct Held {
     pub mods: u8,
     // Right Alt is AltGr on many layouts (Windows reports it as Ctrl+Alt), used to type characters such
-    // as @ or €. It never counts as the chord's Alt, and holding it blocks a talk.
+    // as @ or €. It counts as Alt when pressed as the chord; a following non-modifier key cancels the chord.
     pub altgr: bool,
 }
 
@@ -50,7 +50,7 @@ mod imp {
         if down(VK_CONTROL) {
             mods |= CONTROL;
         }
-        if down(VK_LMENU) {
+        if down(VK_LMENU) || down(VK_RMENU) {
             mods |= OPTION;
         }
         if down(VK_SHIFT) {

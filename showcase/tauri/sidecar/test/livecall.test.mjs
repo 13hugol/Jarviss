@@ -66,6 +66,27 @@ const setup = ({ tools = [], key = 'k', answer = null, newTurn, now } = {}) => {
   assert.equal(t.calls[0].sent.length, 1);
 }
 
+{ // Live streams the mic level to its listening meter and shows a quiet-input hint without creating a reply.
+  let clock = 1_000_000;
+  const { call, t, uis, agentEvents } = setup({ now: () => clock });
+  await call.toggle();
+  await until(() => t.calls.length === 1);
+  const quiet = Buffer.alloc(640).toString('base64'); // 20 ms of 16 kHz mono silence
+  for (let i = 0; i < 250; i++) { clock += 50; call.pcm(quiet); }
+  assert.ok(uis.some((m) => m.kind === 'live' && m.level === 0), 'the listening meter receives mic level');
+  assert.ok(uis.some((m) => m.kind === 'live' && /Mic input is very low/.test(m.hint ?? '')),
+    'sustained near-silence explains why there is no transcript');
+  assert.deepEqual(agentEvents(), [], 'a mic warning is status only, never a Jarvis chat response');
+  const loud = Buffer.alloc(640);
+  for (let i = 0; i < loud.length; i += 2) loud.writeInt16LE(8192, i);
+  clock += 50;
+  call.pcm(loud.toString('base64'));
+  assert.ok(uis.some((m) => m.kind === 'live' && m.level === 1), 'the listening meter rises when the mic has input');
+  assert.ok(uis.some((m) => m.kind === 'live' && /Live · Listening/.test(m.hint ?? '')),
+    'the normal listening hint returns when mic input resumes');
+  call.hangUp('tap');
+}
+
 { // Her voice goes to the player, cutting in stops it at once, and the captions become bubbles.
   const { t, call, uis, agentEvents } = setup();
   await call.toggle();
@@ -329,7 +350,7 @@ const setup = ({ tools = [], key = 'k', answer = null, newTurn, now } = {}) => {
   call.hangUp('tap');
   // sidekick.mjs routes the helper's live_look there, only in Live.
   const src = fs.readFileSync(new URL('../sidekick.mjs', import.meta.url), 'utf8');
-  assert.match(src, /m\.type === 'live_look'\) \{ if \(voiceModeOf\(config\) === 'live'\) lookAtArea\(liveCall, m\.area,/);
+  assert.match(src, /m\.type === 'live_look'\) \{ if \(voiceModeOf\(config\) === 'live' && config\.liveExperience === 'assistant'\) lookAtArea\(liveCall, m\.area,/);
   // A Classic reply still streaming or speaking is stopped before the circle opens a call, like a plain tap does.
   assert.match(src, /m\.type === 'live_look'\)[^\n]*quiet: \(\) => \{ interruptQuietly\('live'\); speech\.stop\(\); \}/);
 }
@@ -402,7 +423,7 @@ const setup = ({ tools = [], key = 'k', answer = null, newTurn, now } = {}) => {
   // One path starts a request in both modes: Classic per message, Live per turn of theirs in the call.
   assert.match(src, /const startRequest = \(\) => \(requestNo = nextTurn\(\)\);/);
   assert.match(src, /const turn = startRequest\(\);/, 'Classic starts its request through it');
-  assert.match(src.slice(src.indexOf('const liveCall = createLiveCall(')), /^[^]{0,900}newTurn: startRequest,/, 'Live starts each turn through it');
+  assert.match(src.slice(src.indexOf('const liveCall = createLiveCall(')), /^[^]{0,3000}newTurn: startRequest,/, 'Live starts each turn through it');
 }
 
 { // "Hey Jarvis" right after a hang-up doesn't open a new call while her last words may still be coming out of the
@@ -445,7 +466,7 @@ const setup = ({ tools = [], key = 'k', answer = null, newTurn, now } = {}) => {
   // sidekick.mjs: the helper's live_open (a highlight hold) opens the call only in Live, with the same quiet; the
   // talk chord is a plain tap again, and the highlight release still arrives as live_look.
   const src = fs.readFileSync(new URL('../sidekick.mjs', import.meta.url), 'utf8');
-  assert.match(src, /m\.type === 'live_open'\) \{ if \(voiceModeOf\(config\) === 'live'\) openForHighlight\(liveCall, \{ quiet: \(\) => \{ interruptQuietly\('live'\); speech\.stop\(\); \} \}\)/);
+  assert.match(src, /m\.type === 'live_open'\) \{ if \(voiceModeOf\(config\) === 'live' && config\.liveExperience === 'assistant'\) openForHighlight\(liveCall, \{ quiet: \(\) => \{ interruptQuietly\('live'\); speech\.stop\(\); \} \}\)/);
   const rust = fs.readFileSync(new URL('../../src-tauri/src/voice.rs', import.meta.url), 'utf8');
   assert.match(rust, /Some\("live_open"\) => Some\(json!\(\{ "type": "live_open" \}\)\)/, 'the shell passes live_open straight to the sidecar');
 }

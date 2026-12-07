@@ -12,7 +12,7 @@ assert.equal(DEFAULT_VOICE_MODE, 'classic');
 assert.equal(voiceModeOf({}), 'classic');
 assert.equal(voiceModeOf({ voiceMode: 'banana' }), 'classic');
 assert.equal(voiceModeOf({ voiceMode: 'live' }), 'live');
-assert.equal(DEFAULT_LIVE_MODEL, 'gemini-3.8-live');
+assert.equal(DEFAULT_LIVE_MODEL, 'gemini-4-live');
 
 // Picking a mode sets it; a bad pick changes nothing and says so.
 const c = {};
@@ -66,9 +66,11 @@ assert.match(guide, /name: 'ai',[^\n]*ready: \(\) => ai\.ready\(\)/);
 assert.match(guide, /'sizes', 'ai-version'\]\)/, 'arrow keys move between Classic and Live');
 // Setup's "How should I reply?" step in Live: no Text or Voice pick, Continue on, and the voice picker saves the Live
 // voice (ob_livevoice → setLiveVoice → config.liveVoice, which the Live call reads), shown from obState's liveVoice.
-assert.match(side, /m\.type === 'ob_livevoice'\) \{ if \(setLiveVoice\(config, m\.voice, GEMINI_VOICES\)\) saveConfig\(\); obState\(\); \}/);
-assert.match(ob, /liveVoice: liveVoiceOf\(config, geminiVoice\(\)\)/, 'obState reports the voice Live speaks in');
-assert.match(side, /voice: liveVoiceOf\(config, geminiVoice\(\)\), tools, system: liveSystem/, 'the Live call speaks in that same voice');
+assert.match(side, /m\.type === 'ob_livevoice'\) \{[\s\S]{0,260}setLiveVoice\(config, m\.voice, \[\.\.\.liveVoiceCatalog, \.\.\.GEMINI_VOICES\]\)[\s\S]{0,100}obState\(\);/);
+assert.match(ob, /liveVoice: config\.liveExperience === 'translate'[\s\S]{0,150}liveVoiceOf\(config, geminiVoice\(\)\)/, 'obState reports the voice Live speaks in');
+const liveFactory = side.slice(side.indexOf('makeBrain: async'), side.indexOf('\n  ui:', side.indexOf('makeBrain: async')));
+assert.match(liveFactory, /const voice = translating[\s\S]*liveVoiceOf\(config, geminiVoice\(\)\)/, 'the Live call picks the configured voice');
+assert.match(liveFactory, /createLiveBrain\(\{ emit, key, model, thinking, voice, translation, proactiveVideo:/, 'the Live call receives that voice');
 assert.match(guide, /ready: \(\) => replies\.live\(\) \|\| replies\.mode\(\) === 'text' \|\| replies\.on\(\)/, 'Live continues straight away');
 assert.match(guide, /if \(replies\.live\(\)\) return replies\.renderLive\(\);/);
 const rl = guide.slice(guide.indexOf('renderLive() {'), guide.indexOf('choose(id) {'));

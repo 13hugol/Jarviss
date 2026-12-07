@@ -10,11 +10,11 @@ import { geminiConnect, reasonFor } from '../live.mjs';
   const params = { model: 'm' };
   const out = await geminiConnect('k', async () => ({ GoogleGenAI: FakeGenAI }))(params);
   assert.equal(seen.apiKey, 'k');
-  assert.equal(seen.httpOptions?.apiVersion, 'v1alpha');
+  assert.equal(seen.httpOptions?.apiVersion, 'v1beta');
   assert.equal(out.p, params);
 }
 
-// v1alpha closes a bad key with 1007 and this text.
+// An invalid key is classified as a key error with Google's response text.
 assert.equal(reasonFor('API key not valid. Please pass a valid API key.'), 'key');
 
 console.log('liveversion ok');

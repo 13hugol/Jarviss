@@ -14,7 +14,7 @@ const SIDEKICK = fileURLToPath(new URL('../sidekick.mjs', import.meta.url));
 
 function start(home) {
   const data = path.join(home, 'data');
-  const env = { ...process.env, HOME: home, USERPROFILE: home, JARVIS_DATA_DIR: data };
+  const env = { ...process.env, HOME: home, USERPROFILE: home, JARVIS_DATA_DIR: data, JARVIS_DESKTOP_DIR: path.join(home, 'Desktop') };
   for (const k of Object.keys(env)) if (/_API_KEY$|^JARVIS_HANDS$|^JARVIS_AGENT$/.test(k)) delete env[k];
   const child = spawn(process.execPath, [SIDEKICK], { env, stdio: ['pipe', 'pipe', 'pipe'] });
   const out = [], waiters = [];

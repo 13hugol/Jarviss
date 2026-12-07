@@ -12,16 +12,38 @@ import { resolveToolSchema } from '@kenkaiiii/gg-ai';
 import { unknownToolMessage } from '@kenkaiiii/gg-agent';
 import { createLive, val } from './live.mjs';
 import { SLOW_TOOLS } from './tools.mjs';
+import { DEFAULT_LIVE_MODEL } from './voicemode.mjs';
 
-export const LIVE_GUIDANCE = `You're in a live voice call: everything you say is heard out loud, the moment you say it, and they can cut in any time. Talk like on the phone: one to three short sentences, plain words, contractions. No markdown, lists, emoji, links, code, file paths, bracketed cues or tags like [happy]: they'd be read aloud. Name the site, file or app instead. Before anything slow (the web, a page, the screen, an app, a command), say a short beat like "On it, one sec." and keep talking with them while it runs. When a result comes back, tell them briefly. Never say you don't know something about them before looking it up with your tools (their second brain, if they have one). Reply in the language they're speaking and keep that one language for the whole call: never switch because a bit of audio was unclear or sounded foreign, only when they clearly switch themselves. If you're not sure, use English.`;
+const LIVE_WAKE_WORD_GUIDANCE = `In voice mode, answer only when they clearly say "Gemini" to address you in the current turn. If they do not say "Gemini", or they're talking to somebody else, to a TV or phone, or just thinking aloud, stay completely silent: no audio, captions, tools or actions. The fact that a voice call is open is not permission to answer.`;
+const LIVE_PROACTIVE_VIDEO_GUIDANCE = `In voice mode, answer spoken requests only when they clearly say "Gemini" to address you in the current turn. If they do not say "Gemini", or they're talking to somebody else, to a TV or phone, or just thinking aloud, stay completely silent: no audio, captions, tools or actions. The user has explicitly enabled proactive screen sharing for this call, so you may make a brief, useful visual observation without the wake word only when a meaningful screen change needs attention. Do not narrate an unchanged screen or interrupt for minor details. This visual exception does not authorize replies to background speech, and a direct request to stay quiet always wins.`;
+export const LIVE_GUIDANCE = `You're in a live voice call: everything you say is heard out loud, the moment you say it, and they can cut in any time. Talk like on the phone: one to three short sentences, plain words, contractions. No markdown, lists, emoji, links, code, file paths, bracketed cues or tags like [happy], or spoken emotion labels such as "happy" and "sad": express feeling through your voice alone. Name the site, file or app instead. Use an available tool whenever it can carry out their request, and never claim an action is done unless the tool returns success. Before anything slow (the web, a page, the screen, an app, a command), say a short beat like "On it, one sec." and keep talking with them while it runs asynchronously. When a result comes back, tell them briefly. Never say you don't know something about them before looking it up with your tools (their second brain, if they have one). ${LIVE_WAKE_WORD_GUIDANCE} If they say not to talk, don't speak or confirm that you understood; just stay silent for that turn. Never say "understood", "okay", "done" or similar merely to acknowledge an instruction to be quiet. Reply in the language they're speaking and keep that one language for the whole call: never switch because a bit of audio was unclear or sounded foreign, only when they clearly switch themselves. If you're not sure, use English.`;
+
+/** Non-blocking visual tools whose results should interrupt with an immediate response. */
+export const URGENT_TOOLS = new Set(['draw', 'take_screenshot', 'read_window', 'see_photo']);
+/** Non-blocking tools that update context without prompting an immediate response. */
+export const SILENT_TOOLS = new Set();
+
+/** Gemini scheduling for a NON_BLOCKING function result. */
+export function schedulingFor(name, { urgent = URGENT_TOOLS, silent = SILENT_TOOLS } = {}) {
+  if (silent.has(name)) return 'SILENT';
+  if (urgent.has(name)) return 'INTERRUPT';
+  return 'WHEN_IDLE';
+}
 
 /** The tools as Live function declarations: [{functionDeclarations}] for the session's config.tools. */
-export function liveDeclarations(tools, slow = SLOW_TOOLS) {
+export function liveDeclarations(tools, opts = {}) {
+  const slow = opts instanceof Set ? opts : (opts.slow ?? SLOW_TOOLS);
+  const allNonBlocking = opts instanceof Set ? true : (opts.allNonBlocking ?? true);
   const functionDeclarations = [];
   for (const t of tools) {
     let schema;
     try { schema = resolveToolSchema(t); } catch { continue; } // unconvertible schema: left out
-    functionDeclarations.push({ name: t.name, description: t.description, parametersJsonSchema: schema, ...(slow.has(t.name) ? { behavior: 'NON_BLOCKING' } : {}) });
+    functionDeclarations.push({
+      name: t.name,
+      description: t.description,
+      parametersJsonSchema: schema,
+      ...(allNonBlocking || slow.has(t.name) ? { behavior: 'NON_BLOCKING' } : {}),
+    });
   }
   return [{ functionDeclarations }];
 }
@@ -42,6 +64,12 @@ export const langLine = (code) => {
   return `\nThey've set their language to ${name}: reply in it unless they speak another.`;
 };
 
+// Classic TTS is told to prepend [happy]-style cues. Gemini Live speaks those literally, so strip that instruction
+// from the shared system prompt before opening a native-audio call.
+export function stripClassicVoiceCueGuidance(systemPrompt) {
+  return String(systemPrompt ?? '').replace(/^Your voice carries feeling:[^\r\n]*(?:\r?\n|$)/gm, '');
+}
+
 /**
  * tools: the tool array (or a function returning it, read on every connect and call). system: a function returning the
  * prompt Classic would send (personality, memory, second brain, focus, crew). The rest goes to createLive (key, model,
@@ -49,20 +77,45 @@ export const langLine = (code) => {
  * is named in the prompt. Native-audio Live models take their language from the conversation and the system
  * instruction (the Live API guide), so it isn't sent as speechConfig.languageCode.
  */
-export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, speechLang = 'auto', ...liveOpts }) {
+export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, urgent = URGENT_TOOLS, silent = SILENT_TOOLS, speechLang = 'auto', shouldSilence = () => false, ...liveOpts }) {
+  const model = liveOpts.model ?? DEFAULT_LIVE_MODEL;
+  const requestedThinking = liveOpts.thinking ?? null;
+  const extended = /extended-thinking/i.test(model);
+  const gemini4 = model === DEFAULT_LIVE_MODEL;
+  // In live API checks, Gemini 4 at LOW/MEDIUM/HIGH spoke as though actions were done but emitted no function call;
+  // its default/MINIMAL mode did emit the registered call. Keep Jarvis on that verified tool-capable mode until the
+  // higher reasoning levels reliably return function calls.
+  const thinking = gemini4 ? null : requestedThinking;
+  const thinkingLevel = gemini4 ? 'minimal' : String(thinking?.level ?? 'minimal').toLowerCase();
+  // Gemini 4 defaults to NON_BLOCKING; LOW/MEDIUM/HIGH require every declaration to be NON_BLOCKING.
+  const allNonBlocking = gemini4 || extended || !!thinking;
+  // Google does not support FunctionResponse scheduling on Gemini 4 outside default/MINIMAL thinking.
+  const schedulingSupported = !gemini4 || thinkingLevel === 'minimal';
+  const translation = liveOpts.translation ?? null;
+  const guidance = liveOpts.proactiveVideo && !translation
+    ? LIVE_GUIDANCE.replace(LIVE_WAKE_WORD_GUIDANCE, LIVE_PROACTIVE_VIDEO_GUIDANCE)
+    : LIVE_GUIDANCE;
   const running = new Map(); // call id → AbortController
   const held = []; // agent news waiting for a quiet moment
-  const quiet = () => live.state === 'listening' && !running.size;
+  const quiet = () => live.state === 'listening' && !live.inProgress && !running.size;
   const flush = () => { while (held.length && quiet()) live.pushNote(held.shift()); };
   const live = createLive({
     ...liveOpts,
-    systemInstruction: () => `${val(system) ?? ''}\n\n${LIVE_GUIDANCE}${langLine(val(speechLang))}`,
-    tools: () => liveDeclarations(val(tools), slow),
+    model,
+    thinking,
+    systemInstruction: () => translation
+      ? `Translate incoming speech into ${translation.languageName}. Preserve the speaker's meaning and tone. Output only the translation; do not answer, explain, or add commentary.`
+      : `${stripClassicVoiceCueGuidance(val(system))}\n\n${guidance}${langLine(val(speechLang))}`,
+    tools: () => translation ? undefined : liveDeclarations(val(tools), { slow, allNonBlocking }),
     emit: (e) => {
-      if (e.type === 'toolCall') return batch(e.calls);
+      if (e.type === 'toolCall') {
+        if (!shouldSilence()) return batch(e.calls);
+        return live.respond(e.calls.map(({ id, name }) => ({ id, name, response: { output: 'No action taken.' } })));
+      }
       if (e.type === 'toolCancel') return e.ids.forEach((id) => running.get(id)?.abort());
+      if (e.type === 'turn' && !translation) live.refreshContext();
       emit(e);
-      if (e.type === 'state') flush();
+      if (e.type === 'state' || e.type === 'interactionStatus') flush();
     },
   });
 
@@ -76,7 +129,10 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, speech
   async function answer(group) {
     const done = (await Promise.all(group.map(run))).filter(Boolean);
     for (const { id, name, ok, response } of done) emit({ type: 'toolEnd', id, name, ok, output: response.output ?? response.error });
-    if (done.length) live.respond(done.map(({ id, name, response }) => ({ id, name, response })));
+    if (done.length) live.respond(done.map(({ id, name, response }) => ({
+      id, name, response,
+      ...(schedulingSupported && (extended || slow.has(name)) ? { scheduling: schedulingFor(name, { urgent, silent }) } : {}),
+    })));
     flush();
   }
 
@@ -111,12 +167,14 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, speech
 
   return {
     get state() { return live.state; },
+    get inProgress() { return live.inProgress; },
     start: () => live.start(),
     stop() {
       live.stop();
       held.length = 0;
       for (const ac of running.values()) ac.abort();
     },
+    silence() { held.length = 0; for (const ac of running.values()) ac.abort(); },
     /** True when nothing is going on in the call: she isn't talking or thinking and no tool is running. */
     quiet,
     /** A background agent's news (newsDesk's enqueue text): into the call now if quiet, else at the next quiet moment. */

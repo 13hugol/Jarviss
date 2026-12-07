@@ -346,9 +346,12 @@
         break;
       }
       case 'tool':
-        if (listen?.open) break;
+        if (liveOn) liveTooling = true;
         // Tools with nothing to show (listing commitments) don't interrupt the bubble.
         if (!e.anim) break;
+        // A Live function call can arrive before input transcription closes its listening bubble. Let the activity
+        // tag take over instead of dropping the tool event and leaving only the spoken caption visible.
+        if (listen?.open) { listen.close(); listen = null; }
         if (notchOn()) {
           if (e.anim.tool === 'web') { fromWeb = true; if (research) { research = 'looking'; panel()?.status(webStatus(e.anim)); break; } }
           N().tool(toolWords(e.anim));
@@ -488,15 +491,22 @@
   // open (in Classic, starting to talk closes it as a no). Her words come through the agent stream, as in Classic.
   // The bubble opens when the call does and again when they speak; between turns her reply stays up.
   // liveOn: a call is open or being made (Esc hangs it up, so Esc is held meanwhile).
-  let liveHint = 'Live · Listening…', liveFresh = false, liveOn = false; // fresh: the bubble still says Connecting
+  let liveHint = 'Live · Listening…', liveFresh = false, liveOn = false, liveTooling = false; // fresh: Connecting; a tool owns this turn's status bubble
   function onLive(m) {
     const a = getAgent();
     if (m.state) liveOn = m.state !== 'closed';
-    if (m.turn) { liveFresh = false; if (!notchOn()) { listen?.close(); listen = null; } return; }
-    if (m.state === 'closed') { liveFresh = false; listen?.close(); listen = null; if (notchOn() && !responding) N().close(); return; }
-    if (m.hint) liveHint = m.hint;
+    if (m.turn) { liveFresh = false; liveTooling = false; if (!notchOn()) { listen?.close(); listen = null; } return; }
+    if (m.state === 'closed') { liveFresh = false; liveTooling = false; listen?.close(); listen = null; if (notchOn() && !responding) N().close(); return; }
+    if (m.hint) { liveHint = m.hint; if (!notchOn()) listen?.hint?.(liveHint); }
+    if (typeof m.level === 'number') { if (notchOn()) N().level(m.level); else listen?.level(m.level); }
     const open = () => { if (!listen && !ask) { endTalk(); listen = a.listen({ placeholder: liveHint }); } };
-    if (m.heard != null) { liveFresh = false; if (notchOn()) N().heard(m.heard); else { open(); listen?.set(m.heard); } return; }
+    if (m.heard != null) {
+      liveFresh = false;
+      if (liveTooling) { if (!notchOn()) { listen?.close(); listen = null; } }
+      else if (notchOn()) N().heard(m.heard);
+      else { open(); listen?.set(m.heard); }
+      return;
+    }
     if (m.state === 'connecting' || (m.state === 'listening' && liveFresh)) {
       liveFresh = m.state === 'connecting';
       if (notchOn()) { N().listen(); return; }
