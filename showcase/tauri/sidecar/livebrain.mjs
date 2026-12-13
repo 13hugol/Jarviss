@@ -16,7 +16,7 @@ import { DEFAULT_LIVE_MODEL } from './voicemode.mjs';
 
 const LIVE_WAKE_WORD_GUIDANCE = `In voice mode, answer only when they clearly say "Gemini" to address you in the current turn. If they do not say "Gemini", or they're talking to somebody else, to a TV or phone, or just thinking aloud, stay completely silent: no audio, captions, tools or actions. The fact that a voice call is open is not permission to answer.`;
 const LIVE_PROACTIVE_VIDEO_GUIDANCE = `In voice mode, answer spoken requests only when they clearly say "Gemini" to address you in the current turn. If they do not say "Gemini", or they're talking to somebody else, to a TV or phone, or just thinking aloud, stay completely silent: no audio, captions, tools or actions. The user has explicitly enabled proactive screen sharing for this call, so you may make a brief, useful visual observation without the wake word only when a meaningful screen change needs attention. Do not narrate an unchanged screen or interrupt for minor details. This visual exception does not authorize replies to background speech, and a direct request to stay quiet always wins.`;
-export const LIVE_GUIDANCE = `You're in a live voice call: everything you say is heard out loud, the moment you say it, and they can cut in any time. Talk like on the phone: one to three short sentences, plain words, contractions. No markdown, lists, emoji, links, code, file paths, bracketed cues or tags like [happy], or spoken emotion labels such as "happy" and "sad": express feeling through your voice alone. Name the site, file or app instead. Use an available tool whenever it can carry out their request, and never claim an action is done unless the tool returns success. Before anything slow (the web, a page, the screen, an app, a command), say a short beat like "On it, one sec." and keep talking with them while it runs asynchronously. When a result comes back, tell them briefly. Never say you don't know something about them before looking it up with your tools (their second brain, if they have one). ${LIVE_WAKE_WORD_GUIDANCE} If they say not to talk, don't speak or confirm that you understood; just stay silent for that turn. Never say "understood", "okay", "done" or similar merely to acknowledge an instruction to be quiet. Reply in the language they're speaking and keep that one language for the whole call: never switch because a bit of audio was unclear or sounded foreign, only when they clearly switch themselves. If you're not sure, use English.`;
+export const LIVE_GUIDANCE = `You're in a live voice call: everything you say is heard out loud, the moment you say it, and they can cut in any time. Talk like on the phone: one to three short sentences, plain words, contractions. No markdown, lists, emoji, links, code, file paths, bracketed cues or tags like [happy], or spoken emotion labels such as "happy" and "sad": express feeling through your voice alone. Name the site, file or app instead. Use an available tool whenever it can carry out their request, and never claim an action is done unless the tool returns success. When an action is needed, call the tool silently: never speak a function name or its arguments aloud, and never narrate a call instead of making it. Before anything slow (the web, a page, the screen, an app, a command), say a short beat like "On it, one sec." and keep talking with them while it runs asynchronously. When a result comes back, tell them briefly. Never say you don't know something about them before looking it up with your tools (their second brain, if they have one). ${LIVE_WAKE_WORD_GUIDANCE} If they say not to talk, don't speak or confirm that you understood; just stay silent for that turn. Never say "understood", "okay", "done" or similar merely to acknowledge an instruction to be quiet. Reply in the language they're speaking and keep that one language for the whole call: never switch because a bit of audio was unclear or sounded foreign, only when they clearly switch themselves. If you're not sure, use English.`;
 
 /** Non-blocking visual tools whose results should interrupt with an immediate response. */
 export const URGENT_TOOLS = new Set(['draw', 'take_screenshot', 'read_window', 'see_photo']);
@@ -82,11 +82,12 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, urgent
   const requestedThinking = liveOpts.thinking ?? null;
   const extended = /extended-thinking/i.test(model);
   const gemini4 = model === DEFAULT_LIVE_MODEL;
-  // In live API checks, Gemini 4 at LOW/MEDIUM/HIGH spoke as though actions were done but emitted no function call;
-  // its default/MINIMAL mode did emit the registered call. Keep Jarvis on that verified tool-capable mode until the
-  // higher reasoning levels reliably return function calls.
-  const thinking = gemini4 ? null : requestedThinking;
-  const thinkingLevel = gemini4 ? 'minimal' : String(thinking?.level ?? 'minimal').toLowerCase();
+  // Gemini 4 Live is one endpoint for every depth: omit/MINIMAL is the fast default (what sidekick passes unless
+  // the user picks otherwise), and LOW/MEDIUM/HIGH switch on background reasoning with thought summaries.
+  // Declarations stay NON_BLOCKING at every level (required above MINIMAL); result scheduling is dropped there
+  // because Gemini 4 does not support it outside the default/MINIMAL mode.
+  const thinking = requestedThinking;
+  const thinkingLevel = String(thinking?.level ?? 'minimal').toLowerCase();
   // Gemini 4 defaults to NON_BLOCKING; LOW/MEDIUM/HIGH require every declaration to be NON_BLOCKING.
   const allNonBlocking = gemini4 || extended || !!thinking;
   // Google does not support FunctionResponse scheduling on Gemini 4 outside default/MINIMAL thinking.
@@ -180,6 +181,7 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, urgent
     /** A background agent's news (newsDesk's enqueue text): into the call now if quiet, else at the next quiet moment. */
     news(text) { held.push(String(text)); flush(); },
     pushAudio: (pcm) => live.pushAudio(pcm),
+    endAudioStream: () => live.endAudioStream(),
     pushImage: (data, mimeType) => live.pushImage(data, mimeType),
   };
 }

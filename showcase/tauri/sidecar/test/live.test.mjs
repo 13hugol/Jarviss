@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createLive } from '../live.mjs';
+import { createLive, vadConfig } from '../live.mjs';
 import { DEFAULT_LIVE_MODEL } from '../voicemode.mjs';
 
 // A fake Gemini Live transport: connect() records what it was asked for and hands back a session the test drives.
@@ -63,6 +63,40 @@ const audio = (data) => ({ serverContent: { modelTurn: { parts: [{ inlineData: {
   const { config } = t.calls[0].params;
   assert.equal(config.mediaResolution, 'MEDIA_RESOLUTION_HIGH');
   assert.deepEqual(config.proactivity, { proactiveAudio: true, proactiveVideo: true });
+  assert.equal(config.realtimeInputConfig.turnCoverage, 'TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO', 'proactive video requires all video in the turn');
+  live.stop();
+}
+
+{ // Gemini 4 Live sets its turn coverage explicitly; older models keep the server default (nothing sent).
+  const t4 = fakeTransport();
+  const l4 = createLive({ connect: t4.connect, emit: () => {}, key: 'k', model: DEFAULT_LIVE_MODEL, voice: 'Charon' });
+  await l4.start();
+  assert.equal(t4.calls[0].params.config.realtimeInputConfig.turnCoverage, 'TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO');
+  l4.stop();
+  const { t: t3, live: l3 } = setup();
+  await l3.start();
+  assert.equal(t3.calls[0].params.config.realtimeInputConfig.turnCoverage, undefined, 'gemini-3.8-live keeps its server default');
+  l3.stop();
+}
+
+{ // VAD tuning passes through as the setup fields; unset or bad fields are left to the server defaults.
+  assert.deepEqual(vadConfig(null), {});
+  assert.deepEqual(vadConfig({ start: 'low', end: 'high', prefixPaddingMs: 250.6, silenceDurationMs: 800 }),
+    { startOfSpeechSensitivity: 'START_SENSITIVITY_LOW', endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH', prefixPaddingMs: 251, silenceDurationMs: 800 });
+  assert.deepEqual(vadConfig({ start: 'loud', prefixPaddingMs: -1 }), {});
+  const t = fakeTransport();
+  const live = createLive({ connect: t.connect, emit: () => {}, key: 'k', model: DEFAULT_LIVE_MODEL, voice: 'Charon', vad: { start: 'low', silenceDurationMs: 1200 } });
+  await live.start();
+  assert.deepEqual(t.calls[0].params.config.realtimeInputConfig.automaticActivityDetection,
+    { disabled: false, startOfSpeechSensitivity: 'START_SENSITIVITY_LOW', silenceDurationMs: 1200 });
+  live.stop();
+}
+
+{ // Ending the mic stream flushes the server-cached audio instead of it landing in the next turn.
+  const { t, live } = setup();
+  await live.start();
+  live.endAudioStream();
+  assert.deepEqual(t.calls[0].sent, [{ realtime: { audioStreamEnd: true } }]);
   live.stop();
 }
 

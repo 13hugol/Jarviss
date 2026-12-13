@@ -21,7 +21,8 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_MENU};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumChildWindows, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, GWL_EXSTYLE, SW_RESTORE, WS_EX_TOOLWINDOW,
+    GetSystemMetrics, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, GWL_EXSTYLE, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, WS_EX_TOOLWINDOW,
 };
 
 pub fn hwnd(id: i64) -> HWND {
@@ -67,6 +68,23 @@ pub fn monitors() -> Vec<Mon> {
 
 pub fn primary() -> Mon {
     monitors().into_iter().find(|m| m.primary).unwrap_or(Mon { px: RECT { left: 0, top: 0, right: 1920, bottom: 1080 }, scale: 1.0, primary: true })
+}
+
+/// The whole virtual desktop in physical pixels (every monitor), so a "screen" screenshot shows them all at once
+/// instead of only the primary display.
+pub fn virtual_px() -> RECT {
+    let (x, y, w, h) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    if w <= 0 || h <= 0 {
+        return primary().px;
+    }
+    RECT { left: x, top: y, right: x + w, bottom: y + h }
 }
 
 pub fn scale_at_px(x: i32, y: i32) -> f64 {

@@ -10,6 +10,7 @@ import { ClaudeCodeAgent, claudeCodeInstaller, closeSpare } from './claudecode.m
 import { codexModels, probeCodex, resolveCodex } from './codex.mjs';
 import { SAFE, checkDrawAction, checkLink, checkMcpCall, checkOpen, checkRead, checkWrite, isYes, toolLog } from './safety.mjs';
 import { agentsRoot, createAgents, holdAfterLaunch, newsDesk, wantsAgent } from './agents.mjs';
+import { createParent } from './parent.mjs';
 import { agentEvents, stallWatch } from './agentstream.mjs';
 import { CATALOG_PROVIDERS, createCatalogs } from './catalogs.mjs';
 import {
@@ -148,11 +149,15 @@ const DEFAULTS = {
   voiceMode: DEFAULT_VOICE_MODE, // how I talk: 'classic' (speech to text, the brain, text to speech) or 'live' (a Gemini Live call)
   liveVoice: null, // the Gemini Live voice (a prebuilt one); null follows the look's Gemini voice
   liveModel: DEFAULT_LIVE_MODEL, // the Gemini Live model
-  liveThinking: 'minimal', // Gemini 4 Live stays at its verified tool-capable default until higher levels work reliably
+  liveThinking: 'minimal', // Gemini 4 Live reasoning depth: 'minimal' (fast default) or 'low'|'medium'|'high' (background reasoning)
   liveExperience: 'assistant', // assistant uses tools; translate uses Gemini 4 Live Translate as an audio-only interpreter
   liveTargetLanguage: 'en',
   liveEchoTargetLanguage: false,
   liveProactiveVideo: false,
+  opencodeParent: false, // hand big jobs to OpenCode (parent.mjs) as a background parent; only called for large tasks
+  opencodeParentModel: '', // default parent model (provider/model#variant); '' = OpenCode's own default
+  opencodeParentAgent: '', // default parent agent; '' = OpenCode's default
+  liveVad: null, // optional automatic-VAD tuning for a Live call ({start, end: 'high'|'low', prefixPaddingMs, silenceDurationMs}); null = the server defaults
   replies: 'text', // 'voice': spoken (with Fish Audio or Gemini) as well as shown
   speechLang: 'auto', // the language talking is recognised in (macOS): 'auto' follows the Mac's language list, or a locale like 'ar-SA'
   tts: 'fish', // which one speaks: 'fish' (Fish Audio), 'gemini' or 'voicestudio' (the VoiceStudio app on this computer)
@@ -236,7 +241,6 @@ let shellInfo = null; // resolves the shell's reply to it: screens, tray, panel,
   if (!['assistant', 'translate'].includes(config.liveExperience)) { config.liveExperience = 'assistant'; liveMigrated = true; }
   if (!isLiveTranslateLanguage(config.liveTargetLanguage)) { config.liveTargetLanguage = 'en'; liveMigrated = true; }
   if (!['minimal', 'low', 'medium', 'high'].includes(config.liveThinking)) { config.liveThinking = 'minimal'; liveMigrated = true; }
-  if (config.liveThinking !== 'minimal') { config.liveThinking = 'minimal'; liveMigrated = true; }
 }
 // The second brain's locations in use (null when off or its root is gone): the saved ones, and each one left unset
 // found in root again (each new chat looks again; a saved one is never replaced). File tools, prompt and skills follow it.
@@ -765,6 +769,23 @@ const agents = createAgents({
   },
 });
 tools.push(...agents.tools);
+// Parent agent (parent.mjs): big jobs handed to OpenCode headless, only when switched on in Settings. Its results
+// come back as news, like a background agent's: into an open Live call, else as a Classic system turn.
+const parent = createParent({
+  parentOn: () => !!config.opencodeParent,
+  modelDefault: () => config.opencodeParentModel || '',
+  agentDefault: () => config.opencodeParentAgent || '',
+  allowActions: () => !!config.allowActions,
+  userName,
+  log: (kind, data) => logLine(kind, data),
+  defaultDir: () => brainDir() || WORKDIR,
+  notify: (text) => {
+    const framed = `(System, not ${userName}: news from your parent agent (OpenCode). Tell ${userName} in one or two short sentences what it did or found; don't repeat it word for word.)\n${text}`;
+    if (liveCall.open) liveCall.news(framed);
+    else enqueue(framed, { news: [] });
+  },
+});
+tools.push(...parent.tools);
 // Connections (mcp.mjs): apps and services through their MCP servers, added only by asking Jarvis. Connected the
 // first time one is needed (or a moment after launch, when some are saved).
 const mcp = createMcp({ secrets, log: (kind, data) => logLine(kind, data) });
@@ -1520,7 +1541,7 @@ const liveCall = createLiveCall({
       languageName: LIVE_TRANSLATE_LANGUAGES.find((l) => l.id === config.liveTargetLanguage)?.name || 'English',
       echoTargetLanguage: !!config.liveEchoTargetLanguage,
     } : null;
-    return createLiveBrain({ emit, key, model, thinking, voice, translation, proactiveVideo: config.liveProactiveVideo,
+    return createLiveBrain({ emit, key, model, thinking, voice, translation, proactiveVideo: config.liveProactiveVideo, vad: config.liveVad ?? null,
       tools, system: liveSystem, speechLang: speechLangId, shouldSilence: emit.shouldSilence });
   },
   ui: (m) => { if (m.kind === 'live' && m.state) syncLiveVideo(m.state !== 'closed' && m.state !== 'connecting'); ui(m); },
@@ -2435,7 +2456,7 @@ function panelState() {
     voiceMode: voiceModeOf(config), replies: VOICE_ON() ? 'voice' : 'text', tts: tts().id, fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
     fishModel: config.fishModel, fishModels: FISH_CHOICES, fishFree: tts().id === 'fish' && speech.on && speech.model.endsWith('-free'),
     geminiVoice: geminiVoice(), geminiVoices: GEMINI_VOICES, geminiShared: ttsKeys.gemini === 'shared',
-    liveExperience: config.liveExperience, liveThinking: config.liveThinking, liveProactiveVideo: !!config.liveProactiveVideo,
+    liveExperience: config.liveExperience, liveThinking: config.liveThinking, liveProactiveVideo: !!config.liveProactiveVideo, opencodeParent: !!config.opencodeParent, opencodeParentModel: config.opencodeParentModel || '', opencodeParentAgent: config.opencodeParentAgent || '',
     liveTargetLanguage: isLiveTranslateLanguage(config.liveTargetLanguage) ? config.liveTargetLanguage : 'en',
     liveTargetLanguages: LIVE_TRANSLATE_LANGUAGES, liveEchoTargetLanguage: !!config.liveEchoTargetLanguage,
     liveVoice: config.liveExperience === 'translate' ? (config.liveVoice && !/^voice(?:key)?_/i.test(config.liveVoice) ? config.liveVoice : null) : liveVoiceOf(config, geminiVoice()),
@@ -2703,10 +2724,13 @@ async function onMenu(id, via) {
     if (experience !== config.liveExperience) liveCall.hangUp('switch');
     config.liveExperience = experience; saveConfig(); menu();
   }
-  else if (/^livethinking:(minimal|low|medium|high)$/.test(id)) { config.liveThinking = 'minimal'; saveConfig(); menu(); }
+  else if (/^livethinking:(minimal|low|medium|high)$/.test(id)) { config.liveThinking = id.split(':')[1]; saveConfig(); menu(); }
   else if (id.startsWith('livetarget:') && isLiveTranslateLanguage(id.slice(11))) { config.liveTargetLanguage = id.slice(11); saveConfig(); menu(); }
   else if (id === 'liveecho') { config.liveEchoTargetLanguage = !config.liveEchoTargetLanguage; saveConfig(); menu(); }
   else if (id === 'liveproactivevideo') { config.liveProactiveVideo = !config.liveProactiveVideo; saveConfig(); syncLiveVideo(liveCall.open); menu(); }
+  else if (id === 'opencodeparent') { config.opencodeParent = !config.opencodeParent; saveConfig(); menu(); }
+  else if (id.startsWith('parentmodel:')) { config.opencodeParentModel = id.slice(id.indexOf(':') + 1).trim().slice(0, 120); saveConfig(); menu(); }
+  else if (id.startsWith('parentagent:')) { config.opencodeParentAgent = id.slice(id.indexOf(':') + 1).trim().slice(0, 80); saveConfig(); menu(); }
   else if (id === 'livevoices_refresh') refreshLiveVoices();
   else if (id.startsWith('livevoice:')) {
     const voice = id.slice(10);
@@ -2994,7 +3018,7 @@ function obState() {
     replies: VOICE_ON() ? 'voice' : 'text', // voice only when it can really speak: a service picked without its key yet shows as text
     tts: tts().id, fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
     geminiVoice: geminiVoice(), geminiVoices: GEMINI_VOICES, geminiShared: ttsKeys.gemini === 'shared',
-    liveExperience: config.liveExperience, liveThinking: config.liveThinking, liveProactiveVideo: !!config.liveProactiveVideo,
+    liveExperience: config.liveExperience, liveThinking: config.liveThinking, liveProactiveVideo: !!config.liveProactiveVideo, opencodeParent: !!config.opencodeParent, opencodeParentModel: config.opencodeParentModel || '', opencodeParentAgent: config.opencodeParentAgent || '',
     liveTargetLanguage: isLiveTranslateLanguage(config.liveTargetLanguage) ? config.liveTargetLanguage : 'en',
     liveTargetLanguages: LIVE_TRANSLATE_LANGUAGES, liveEchoTargetLanguage: !!config.liveEchoTargetLanguage,
     liveVoice: config.liveExperience === 'translate'
@@ -3197,7 +3221,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   // The app quit (or is restarting for an update): save a reply still running, let the last saves land, never hang.
   if (busy) syncSession();
   liveCall.hangUp('quit');
-  agents.stopAll();
+  agents.stopAll(); parent.stopAll();
   mcp.dispose();
   closeSpare();
   Promise.race([flushWrites(), new Promise((r) => setTimeout(r, 3000))]).finally(() => process.exit(0));

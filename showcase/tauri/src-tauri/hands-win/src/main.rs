@@ -136,9 +136,9 @@ fn windows_main(cmd: &str, args: &[String]) -> ! {
             let thumb = arg(4);
             let thumb_max = arg(5).and_then(|m| m.parse().ok()).unwrap_or(900);
             let (shot, mut o) = if target == "screen" {
-                let m = win::primary();
-                let Some(s) = capture::grab_screen(m.px) else { fail("Screen capture failed.") };
-                (s, json!({ "ok": true, "file": file, "what": "screen", "bounds": m.pt().ints() }))
+                let r = win::virtual_px();
+                let Some(s) = capture::grab_screen(r) else { fail("Screen capture failed.") };
+                (s, json!({ "ok": true, "file": file, "what": "screen", "bounds": win::px_to_pt(r).ints() }))
             } else {
                 let Some(w) = resolve(target) else { fail(&no_window(target)) };
                 let Some((s, _)) = capture::grab_window(win::hwnd(w.id)) else { fail("Window capture failed.") };

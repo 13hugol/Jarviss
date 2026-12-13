@@ -538,7 +538,8 @@ console.log('safety loophole tests: passed');
     const H = nodePath.join(T, 'home'), B = nodePath.join(H, 'Brain'), RAW = nodePath.join(B, '_raw');
     fs.mkdirSync(nodePath.join(RAW, 'calls'), { recursive: true }); fs.mkdirSync(nodePath.join(B, '_context'));
     fs.writeFileSync(nodePath.join(RAW, 'calls', 'a.md'), 'x');
-    fs.symlinkSync(RAW, nodePath.join(H, 'evidence'), 'dir');
+    let links = true; // Windows may not allow symlinks without extra rights: the through-a-link cases are skipped there
+    try { fs.symlinkSync(RAW, nodePath.join(H, 'evidence'), 'dir'); } catch (e) { if (process.platform !== 'win32') throw e; links = false; console.log('read-only symlink case skipped:', e.code); }
     const ro = { readOnly: [RAW] }, raw = 'That is raw evidence in your second brain, so it is read-only.';
     const w = (p, o = {}) => checkWrite(p, H, { ...ro, ...o });
     assert.equal(w(nodePath.join(RAW, 'calls', 'new.md')).level, BLOCK, 'a new file in _raw');
@@ -546,7 +547,7 @@ console.log('safety loophole tests: passed');
     assert.equal(w(nodePath.join(RAW, 'calls', 'a.md'), { exists: true }).level, BLOCK, 'overwriting in _raw');
     assert.equal(w(nodePath.join(RAW, 'deep', 'new', 'x.md')).level, BLOCK, 'a new folder in _raw');
     assert.equal(w(RAW).level, BLOCK, '_raw itself');
-    assert.equal(w('~/evidence/calls/b.md').level, BLOCK, 'through a link that leads into _raw');
+    if (links) assert.equal(w('~/evidence/calls/b.md').level, BLOCK, 'through a link that leads into _raw');
     assert.equal(w('~/Brain/_raw/../_raw/x.md').level, BLOCK, 'dot-dot back into _raw');
     assert.equal(w('~/Brain/_context/x.md').level, SAFE, 'the rest of the second brain is writable');
     assert.equal(w('~/Brain/_rawish/x.md').level, SAFE, 'only _raw, not a name that starts the same');
@@ -559,7 +560,7 @@ console.log('safety loophole tests: passed');
       ['cp ~/Brain/_raw/calls/a.md ~/Brain/_context/a.md', ASK], ['wc -l ~/Brain/_raw/calls/*.md', SAFE],
       ['rm ~/Brain/_raw/calls/a.md', BLOCK], ['rm -rf ~/Brain/_raw', BLOCK], ['mv ~/Brain/_raw/calls/a.md ~/Brain/_context/', BLOCK],
       ['mv ~/Brain/_context/x.md ~/Brain/_raw/', BLOCK], ['cp ~/note.md ~/Brain/_raw/calls/', BLOCK], ['touch ~/Brain/_raw/x', BLOCK],
-      ["sed -i '' s/a/b/ ~/Brain/_raw/calls/a.md", BLOCK], ['echo hi > ~/Brain/_raw/x.md', BLOCK], ['echo hi >> ~/evidence/calls/a.md', BLOCK],
+      ["sed -i '' s/a/b/ ~/Brain/_raw/calls/a.md", BLOCK], ['echo hi > ~/Brain/_raw/x.md', BLOCK], ...(links ? [['echo hi >> ~/evidence/calls/a.md', BLOCK]] : []),
       ['find ~/Brain/_raw -name "*.tmp" -delete', BLOCK], ['mkdir ~/Brain/_raw/new', BLOCK], ['rm ~/Brain/_raw/calls/*', BLOCK],
       ['cd ~/Brain/_raw && rm calls/a.md', BLOCK], ['cd ~/Brain/_raw/calls && touch b.md', BLOCK], ['cd ~/Brain/_raw && git commit -m x', BLOCK],
       ['cd ~/Brain/_raw && ls', SAFE], ['bash -c "rm ~/Brain/_raw/calls/a.md"', BLOCK], ['mv $HOME/Brain/_raw/calls/a.md /tmp/', BLOCK],

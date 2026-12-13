@@ -96,17 +96,27 @@ const tmp = () => fs.mkdtempSync(path.join(process.env.USERPROFILE || process.en
   brain.stop();
 }
 
-{ // Gemini 4's default/MINIMAL mode returns tool calls; higher reasoning levels currently only speak as if they acted.
+{ // Gemini 4 Live thinking levels: the default (MINIMAL) keeps tool scheduling; LOW..HIGH add background
+  // reasoning (thought summaries when asked) with NON_BLOCKING tools and no scheduling, as the API requires there.
   const tools = [{ name: 'web_search', description: 'Search the web.', parameters: z.object({ query: z.string() }), execute: async () => 'Found it.' }];
-  const { t, brain } = setup({ tools, thinking: { level: 'high' } });
-  await brain.start();
-  const s = t.calls[0];
-  assert.equal(s.params.config.thinkingConfig, undefined, 'Gemini 4 must stay at its default/MINIMAL tool-capable reasoning mode');
-  assert.ok(s.params.config.tools[0].functionDeclarations.every((d) => d.behavior === 'NON_BLOCKING'));
-  callTool(s, 'web-search-minimal', 'web_search', { query: 'Gemini Live docs' });
-  await until(() => responses(s).length === 1);
-  assert.equal(responses(s)[0].scheduling, 'WHEN_IDLE', 'the default/MINIMAL mode supports tool response scheduling');
-  brain.stop();
+  const hi = setup({ tools, thinking: { level: 'high', summaries: true } });
+  await hi.brain.start();
+  const hs = hi.t.calls[0];
+  assert.deepEqual(hs.params.config.thinkingConfig, { thinkingLevel: 'high', includeThoughts: true });
+  assert.ok(hs.params.config.tools[0].functionDeclarations.every((d) => d.behavior === 'NON_BLOCKING'));
+  callTool(hs, 'web-search-high', 'web_search', { query: 'Gemini Live docs' });
+  await until(() => responses(hs).length === 1);
+  assert.equal(responses(hs)[0].scheduling, undefined, 'no function-response scheduling above MINIMAL on Gemini 4 Live');
+  hi.brain.stop();
+
+  const lo = setup({ tools });
+  await lo.brain.start();
+  const ls = lo.t.calls[0];
+  assert.equal(ls.params.config.thinkingConfig, undefined, 'the default (MINIMAL) sends no thinkingConfig');
+  callTool(ls, 'web-search-minimal', 'web_search', { query: 'Gemini Live docs' });
+  await until(() => responses(ls).length === 1);
+  assert.equal(responses(ls)[0].scheduling, 'WHEN_IDLE', 'the default/MINIMAL mode supports tool response scheduling');
+  lo.brain.stop();
 }
 
 { // Native-audio Live must not inherit Classic TTS's [happy] labels, which Live would speak aloud.

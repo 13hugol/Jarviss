@@ -61,11 +61,23 @@ const b64 = (x) => (typeof x === 'string' ? x : Buffer.from(x.buffer ?? x, x.byt
 /** A value, or a function returning it (read each time). */
 export const val = (x) => (typeof x === 'function' ? x() : x);
 
+/** Automatic VAD tuning {start, end: 'high'|'low', prefixPaddingMs, silenceDurationMs} as setup fields; unset or bad fields are left to the server defaults. */
+export function vadConfig(vad) {
+  if (!vad || typeof vad !== 'object') return {};
+  const out = {};
+  if (vad.start === 'high' || vad.start === 'low') out.startOfSpeechSensitivity = `START_SENSITIVITY_${vad.start.toUpperCase()}`;
+  if (vad.end === 'high' || vad.end === 'low') out.endOfSpeechSensitivity = `END_SENSITIVITY_${vad.end.toUpperCase()}`;
+  if (Number.isFinite(vad.prefixPaddingMs) && vad.prefixPaddingMs >= 0) out.prefixPaddingMs = Math.round(vad.prefixPaddingMs);
+  if (Number.isFinite(vad.silenceDurationMs) && vad.silenceDurationMs >= 0) out.silenceDurationMs = Math.round(vad.silenceDurationMs);
+  return out;
+}
+
 /**
  * key, systemInstruction and tools may be values or functions (read again on every connect, so a reconnect gets
- * fresh context). connect defaults to the real Gemini socket for the key.
+ * fresh context). connect defaults to the real Gemini socket for the key. vad: optional automatic-VAD tuning
+ * (see vadConfig); proactiveVideo (Gemini 4 Live only) lets the model speak up on screen changes.
  */
-export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, systemInstruction = '', tools, connect, thinking = null, proactiveVideo = false, translation = null }) {
+export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, systemInstruction = '', tools, connect, thinking = null, proactiveVideo = false, translation = null, vad = null }) {
   let session = null, gen = 0, handle = null, stopped = true, tries = 0;
   let turn = 0, audioOut = false, heard = '', said = '';
   let userTurn = true; // the next words heard start a new turn of theirs
@@ -106,7 +118,12 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
       } : {
         contextWindowCompression: { slidingWindow: {} },
         sessionResumption: handle ? { handle } : {},
-        realtimeInputConfig: { automaticActivityDetection: { disabled: false } },
+        // Gemini 4 Live's default turn already includes all video, and proactive video requires it, so it is set
+        // explicitly for that model rather than left to whatever the server default becomes.
+        realtimeInputConfig: {
+          automaticActivityDetection: { disabled: false, ...vadConfig(vad) },
+          ...(model === DEFAULT_LIVE_MODEL ? { turnCoverage: 'TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO' } : {}),
+        },
         ...(thinking ? { thinkingConfig: { thinkingLevel: thinking.level || 'minimal', ...(thinking.summaries ? { includeThoughts: true } : {}) } } : {}),
         ...(proactiveVideo && model === DEFAULT_LIVE_MODEL ? {
           // Screen text benefits from the highest Live video detail budget. Frames still stay within Gemini's 1 FPS cap.
@@ -246,6 +263,8 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
     },
     /** Mic audio: 16 kHz 16-bit mono PCM, as bytes or base64. */
     pushAudio(pcm) { send('sendRealtimeInput', { audio: { data: b64(pcm), mimeType: `audio/pcm;rate=${LIVE_IN_RATE}` } }); },
+    /** The mic stream paused (off for over a second): flushes the audio cached server-side instead of it landing in the next turn. */
+    endAudioStream() { send('sendRealtimeInput', { audioStreamEnd: true }); },
     /** One picture (a screenshot or a crop) into the call. */
     pushImage(data, mimeType = 'image/png') { send('sendRealtimeInput', { video: { data: b64(data), mimeType } }); },
     /** A line of text for her to take in and answer (e.g. a background agent's news). */

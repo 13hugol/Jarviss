@@ -58,7 +58,7 @@ const frameLevel = (data) => {
 export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () => null, hangUpHint = '', newTurn = () => {}, log = () => {}, inkStarted = () => {}, onEnd = () => {}, isTranslate = () => false, holdMs = DRAW_HOLD_MS, cutIn = CUT_IN, now = Date.now }) {
   let brain = null, call = 0, capturing = false, opening = false, silenceTurn = false;
   let ready = false, pending = []; // ready: the call is up; pending: crops waiting for it
-  let quietMicMs = 0, quietMicShown = false, micMeterAt = -Infinity;
+  let quietMicMs = 0, quietMicShown = false, micMeterAt = -Infinity, lastPcmAt = 0;
   let turn = null; // her reply on screen: { shown, speech }
   let request; // the request their turn started (newTurn's), for the log
   const toolStarted = new Map();
@@ -276,7 +276,7 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
       opening = false;
       brain = b;
       stats = newStats();
-      quietMicMs = 0; quietMicShown = false; micMeterAt = -Infinity;
+      quietMicMs = 0; quietMicShown = false; micMeterAt = -Infinity; lastPcmAt = 0;
       messages = []; words = { user: { text: '', kept: 0 }, jarvis: { text: '', kept: 0 } };
       log('live_start', {});
       await b.start();
@@ -286,6 +286,9 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
     fail,
     pcm(data) {
       if (!brain) return;
+      // The mic was off for over a second: flush the cached audio (audioStreamEnd) instead of it landing in this turn.
+      if (lastPcmAt && now() - lastPcmAt > 1000) brain.endAudioStream?.();
+      lastPcmAt = now();
       brain.pushAudio(data);
       const { rms, ms } = frameLevel(data);
       stats.ms += ms; stats.sq += rms * rms * ms; stats.peak = Math.max(stats.peak, rms);
