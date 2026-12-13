@@ -179,9 +179,11 @@ struct NoiseFloor {
 impl NoiseFloor {
     const FALL: f64 = 0.05;
     const RISE: f64 = 4.0;
-    // A voice is at least this far above the floor (0.25 is 10 dB) and above the old fixed bar.
-    const ABOVE: f64 = 0.25;
-    const VOICE: f64 = 0.2;
+    // A voice is at least this far above the floor (0.12 is about 5 dB on the level scale) and above the fixed
+    // bar. Quiet speech sits only a few dB over a quiet room, so the margin stays small; the wake phrase
+    // itself must still be heard in the text before anything opens.
+    const ABOVE: f64 = 0.12;
+    const VOICE: f64 = 0.12;
 
     /// Takes the next level reading; true when it's loud enough over the room to be someone talking.
     fn is_voice(&mut self, v: f64, now: f64) -> bool {
@@ -194,6 +196,34 @@ impl NoiseFloor {
         let tau = if v < self.level { Self::FALL } else { Self::RISE };
         self.level += (v - self.level) * (dt / tau).min(1.0);
         voice
+    }
+}
+
+#[cfg(test)]
+mod quiet_wake_tests {
+    use super::*;
+
+    #[test]
+    fn quiet_voice_above_a_quiet_room_counts() {
+        let mut f = NoiseFloor::default();
+        f.is_voice(0.22, 10.0); // seed the floor with the room
+        for i in 1..20 { assert!(!f.is_voice(0.22, 10.0 + i as f64 * 0.1)); }
+        assert!(f.is_voice(0.38, 12.5), "quiet speech over a quiet room starts a wake utterance");
+    }
+
+    #[test]
+    fn steady_room_alone_never_counts() {
+        let mut f = NoiseFloor::default();
+        f.is_voice(0.22, 10.0);
+        for i in 1..40 { assert!(!f.is_voice(0.22, 10.0 + i as f64 * 0.1)); }
+    }
+
+    #[test]
+    fn agc_lifts_quiet_audio_without_touching_loud() {
+        let out = Voice::agc_wake(vec![0.01, -0.02, 0.015]);
+        assert!(out[1] < -0.2 && out[1] > -0.3, "quiet peak lifted by the capped gain");
+        let loud = vec![0.9f32, -0.4];
+        assert_eq!(Voice::agc_wake(loud.clone()), loud);
     }
 }
 
@@ -882,6 +912,19 @@ impl Voice {
         self.best.clear();
     }
 
+    // Quiet speech reads badly for the recogniser: lift a quiet wake segment toward a normal level (gain capped,
+    // peaks never clipped past 1.0) so a soft wake phrase from across the room still transcribes.
+    fn agc_wake(mut audio: Vec<f32>) -> Vec<f32> {
+        let peak = audio.iter().fold(0f32, |m, x| m.max(x.abs()));
+        if peak > 1e-4 && peak < 0.35 {
+            let g = (0.7 / peak).min(12.0);
+            for x in &mut audio {
+                *x = (*x * g).clamp(-1.0, 1.0);
+            }
+        }
+        audio
+    }
+
     // Reads each thing said once, and keeps only the last moment of sound while nobody talks.
     fn tick_wake(&mut self, now: f64) {
         let quiet = now - self.voice_at >= WAKE_PAUSE;
@@ -893,7 +936,7 @@ impl Voice {
                     buf[start.min(buf.len())..].to_vec()
                 };
                 if let Some(engine) = &self.engine {
-                    self.wake_reading = engine.send(Job { take: self.take, audio, last: false, wake: true }).is_ok();
+                    self.wake_reading = engine.send(Job { take: self.take, audio: Self::agc_wake(audio), last: false, wake: true }).is_ok();
                 }
                 return;
             }
@@ -1209,7 +1252,7 @@ mod tests {
             }
         }
         assert_eq!(voiced, spoken, "a voice over a quiet room counts throughout");
-        assert!(!NoiseFloor::default().is_voice(0.19, 0.0), "never below the old fixed bar");
+        assert!(!NoiseFloor::default().is_voice(0.10, 0.0), "never below the fixed bar");
     }
 
     #[test]

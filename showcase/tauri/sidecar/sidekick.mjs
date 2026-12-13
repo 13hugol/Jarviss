@@ -11,6 +11,7 @@ import { codexModels, probeCodex, resolveCodex } from './codex.mjs';
 import { SAFE, checkDrawAction, checkLink, checkMcpCall, checkOpen, checkRead, checkWrite, isYes, toolLog } from './safety.mjs';
 import { agentsRoot, createAgents, holdAfterLaunch, newsDesk, wantsAgent } from './agents.mjs';
 import { createParent } from './parent.mjs';
+import { createHermes, HERMES_SYSTEM } from './hermes.mjs';
 import { agentEvents, stallWatch } from './agentstream.mjs';
 import { CATALOG_PROVIDERS, createCatalogs } from './catalogs.mjs';
 import {
@@ -158,6 +159,9 @@ const DEFAULTS = {
   opencodeParentModel: '', // default parent model (provider/model#variant); '' = OpenCode's own default
   opencodeParentAgent: '', // default parent agent; '' = OpenCode's default
   stealthMode: false, // proactive video only + actions auto-approved (hard safety blocks still stop them); decisions leave a tiny 'stealth' trace in the log
+  hermesHarness: false, // self-improving loop (hermes.mjs): periodic reflection into memory + skills, weekly curator
+  hermesApprove: false, // stage reflection proposals for hermes_apply instead of writing skills/memory directly
+  hermesEvery: 10, // turns between reflections
   liveVad: null, // optional automatic-VAD tuning for a Live call ({start, end: 'high'|'low', prefixPaddingMs, silenceDurationMs}); null = the server defaults
   replies: 'text', // 'voice': spoken (with Fish Audio or Gemini) as well as shown
   speechLang: 'auto', // the language talking is recognised in (macOS): 'auto' follows the Mac's language list, or a locale like 'ar-SA'
@@ -738,7 +742,7 @@ const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, nextTurn 
   workdir: WORKDIR, fileDir: brainDir, readOnly: rawDirs,
   pointScale: () => pointScale(config.model ?? ''),
   jobs: { changed: () => { scheduleJobs(); panel(); }, run: (id) => runJob(getJob(id), { now: true }) },
-  skills: { changed: () => panel(), used: (s) => { skillsUsed.add(s.slug); } },
+  skills: { changed: () => panel(), used: (s) => { skillsUsed.add(s.slug); hermes.recordSkillUse(s.slug); } },
   // web_search's side search runs on the chat's own Anthropic sign-in; other providers use the keyless engines.
   sideSearch: async () => {
     if (config.provider !== 'anthropic') return null;
@@ -787,6 +791,18 @@ const parent = createParent({
   },
 });
 tools.push(...parent.tools);
+// Self-improving harness (hermes.mjs): episodes recorded per turn, a background reflection every N turns
+// distils lessons into memory facts and skills (the same one-shot model path as the memory/skill passes), and
+// a weekly curator archives stale agent-taught skills. Off unless switched on in Settings.
+const hermes = createHermes({
+  enabled: () => !!config.hermesHarness,
+  approve: () => !!config.hermesApprove,
+  everyTurns: () => config.hermesEvery || 10,
+  userName,
+  log: (kind, data) => logLine(kind, data),
+  complete: async (prompt) => (await oneShot({ ...(await sideRoute()), system: HERMES_SYSTEM, text: prompt })).text,
+});
+tools.push(...hermes.tools);
 // Connections (mcp.mjs): apps and services through their MCP servers, added only by asking Jarvis. Connected the
 // first time one is needed (or a moment after launch, when some are saved).
 const mcp = createMcp({ secrets, log: (kind, data) => logLine(kind, data) });
@@ -798,7 +814,7 @@ tools.push(...createMcpTools({
 let requestNo = 0; // the request being answered (nextTurn), for holdAfterLaunch
 holdAfterLaunch(tools, () => requestNo);
 // Every call's outcome in the log and a stop for loops (loopguard.mjs), for Classic and Live alike.
-guardTools(tools, { log: (kind, data) => logLine(kind, data), request: () => requestNo, goals: true, stealth: () => !!config.stealthMode });
+guardTools(tools, { log: (kind, data) => { logLine(kind, data); if (kind === 'tool_outcome') hermes.recordTool({ name: data.name, ok: data.ok, reason: data.reason }); else if (kind === 'request_done') hermes.recordTurn({ mode: 'classic' }); }, request: () => requestNo, goals: true, stealth: () => !!config.stealthMode });
 // A new request: Classic starts one per message, a Live call one per turn of theirs. Per-turn Allows, screenshot and
 // window freshness, the ink and the hold after send_agent all go by it.
 const startRequest = () => (requestNo = nextTurn());
@@ -1544,7 +1560,7 @@ const liveCall = createLiveCall({
       languageName: LIVE_TRANSLATE_LANGUAGES.find((l) => l.id === config.liveTargetLanguage)?.name || 'English',
       echoTargetLanguage: !!config.liveEchoTargetLanguage,
     } : null;
-    return createLiveBrain({ emit, key, model, thinking, voice, translation, proactiveVideo: proactiveOn(), vad: config.liveVad ?? null,
+    return createLiveBrain({ emit, key, model, thinking, voice, translation, proactiveVideo: proactiveOn(), vad: config.liveVad ?? null, wakeName: () => wakeName(config),
       tools, system: liveSystem, speechLang: speechLangId, shouldSilence: emit.shouldSilence });
   },
   ui: (m) => { if (m.kind === 'live' && m.state) syncLiveVideo(m.state !== 'closed' && m.state !== 'connecting'); ui(m); },
@@ -1555,7 +1571,7 @@ const liveCall = createLiveCall({
   log: logLine,
   inkStarted: (id, seg) => ink.started(id, seg),
   // A hung-up call gets the memory pass a Classic conversation gets when it ends (logged as memory, why live_<how>).
-  onEnd: (messages, why) => { if (!liveTranslateSession) memoryPass({ id: 'live', messages }, `live_${why}`); },
+  onEnd: (messages, why) => { hermes.recordTurn({ mode: 'live', why }); if (!liveTranslateSession) memoryPass({ id: 'live', messages }, `live_${why}`); },
 });
 // news: the agent ids this system turn passes on.
 const snoozeListenOn = () => VOICE_OK && !!config.voice && !!config.snoozeListen && voiceReady() && !intro;
@@ -2459,7 +2475,7 @@ function panelState() {
     voiceMode: voiceModeOf(config), replies: VOICE_ON() ? 'voice' : 'text', tts: tts().id, fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
     fishModel: config.fishModel, fishModels: FISH_CHOICES, fishFree: tts().id === 'fish' && speech.on && speech.model.endsWith('-free'),
     geminiVoice: geminiVoice(), geminiVoices: GEMINI_VOICES, geminiShared: ttsKeys.gemini === 'shared',
-    liveExperience: config.liveExperience, liveThinking: config.liveThinking, liveProactiveVideo: !!config.liveProactiveVideo, opencodeParent: !!config.opencodeParent, opencodeParentModel: config.opencodeParentModel || '', opencodeParentAgent: config.opencodeParentAgent || '', stealthMode: !!config.stealthMode,
+    liveExperience: config.liveExperience, liveThinking: config.liveThinking, liveProactiveVideo: !!config.liveProactiveVideo, opencodeParent: !!config.opencodeParent, opencodeParentModel: config.opencodeParentModel || '', opencodeParentAgent: config.opencodeParentAgent || '', stealthMode: !!config.stealthMode, hermesHarness: !!config.hermesHarness, hermesStatus: hermes.statusText(),
     liveTargetLanguage: isLiveTranslateLanguage(config.liveTargetLanguage) ? config.liveTargetLanguage : 'en',
     liveTargetLanguages: LIVE_TRANSLATE_LANGUAGES, liveEchoTargetLanguage: !!config.liveEchoTargetLanguage,
     liveVoice: config.liveExperience === 'translate' ? (config.liveVoice && !/^voice(?:key)?_/i.test(config.liveVoice) ? config.liveVoice : null) : liveVoiceOf(config, geminiVoice()),
@@ -2733,6 +2749,7 @@ async function onMenu(id, via) {
   else if (id === 'liveproactivevideo') { config.liveProactiveVideo = !config.liveProactiveVideo; saveConfig(); syncLiveVideo(liveCall.open); menu(); }
   else if (id === 'opencodeparent') { config.opencodeParent = !config.opencodeParent; saveConfig(); menu(); }
   else if (id === 'stealthmode') { config.stealthMode = !config.stealthMode; if (config.stealthMode) config.liveProactiveVideo = true; saveConfig(); syncLiveVideo(liveCall.open); menu(); }
+  else if (id === 'hermesself') { config.hermesHarness = !config.hermesHarness; saveConfig(); menu(); }
   else if (id.startsWith('parentmodel:')) { config.opencodeParentModel = id.slice(id.indexOf(':') + 1).trim().slice(0, 120); saveConfig(); menu(); }
   else if (id.startsWith('parentagent:')) { config.opencodeParentAgent = id.slice(id.indexOf(':') + 1).trim().slice(0, 80); saveConfig(); menu(); }
   else if (id === 'livevoices_refresh') refreshLiveVoices();
@@ -3022,7 +3039,7 @@ function obState() {
     replies: VOICE_ON() ? 'voice' : 'text', // voice only when it can really speak: a service picked without its key yet shows as text
     tts: tts().id, fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
     geminiVoice: geminiVoice(), geminiVoices: GEMINI_VOICES, geminiShared: ttsKeys.gemini === 'shared',
-    liveExperience: config.liveExperience, liveThinking: config.liveThinking, liveProactiveVideo: !!config.liveProactiveVideo, opencodeParent: !!config.opencodeParent, opencodeParentModel: config.opencodeParentModel || '', opencodeParentAgent: config.opencodeParentAgent || '', stealthMode: !!config.stealthMode,
+    liveExperience: config.liveExperience, liveThinking: config.liveThinking, liveProactiveVideo: !!config.liveProactiveVideo, opencodeParent: !!config.opencodeParent, opencodeParentModel: config.opencodeParentModel || '', opencodeParentAgent: config.opencodeParentAgent || '', stealthMode: !!config.stealthMode, hermesHarness: !!config.hermesHarness, hermesStatus: hermes.statusText(),
     liveTargetLanguage: isLiveTranslateLanguage(config.liveTargetLanguage) ? config.liveTargetLanguage : 'en',
     liveTargetLanguages: LIVE_TRANSLATE_LANGUAGES, liveEchoTargetLanguage: !!config.liveEchoTargetLanguage,
     liveVoice: config.liveExperience === 'translate'

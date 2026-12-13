@@ -68,7 +68,7 @@ const tmp = () => fs.mkdtempSync(path.join(process.env.USERPROFILE || process.en
   assert.ok(config.systemInstruction.startsWith('You are Jarvis. Memory: likes tea.'));
   assert.ok(config.systemInstruction.includes('You are Jarvis. Memory: likes tea.'));
   assert.match(config.systemInstruction, /Use an available tool whenever it can carry out their request/);
-  assert.match(config.systemInstruction, /clearly say "Gemini" to address you/);
+  assert.match(config.systemInstruction, /clearly say "Jarvis" to address you/);
   assert.match(config.systemInstruction, /If they say not to talk, don't speak or confirm/);
   assert.match(config.systemInstruction, /out loud/i);
   assert.equal(config.tools[0].functionDeclarations.length, tools.length);

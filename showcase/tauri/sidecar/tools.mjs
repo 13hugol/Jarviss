@@ -12,7 +12,7 @@ import { ASK, BLOCK, checkDrawAction, checkFetch, checkOpen, checkRead, checkWri
 import { CARDS, DrawArgs, LIMITS, checkDraw, createLists, createParts, createPhotos, describeParts, faviconFor, pickTextMatch, quizNote, resolveTargets, wholeLines } from './draw.mjs';
 import { plain } from './intro.mjs';
 import { linuxSession, seesPointer } from './platform.mjs';
-import { addCommitment, forgetFact, getCommitment, parseDue, parseRepeat, repeatLabel, updateCommitment } from './store.mjs';
+import { DIR, addCommitment, forgetFact, getCommitment, parseDue, parseRepeat, repeatLabel, updateCommitment } from './store.mjs';
 import { snoozeTarget, snoozeUntil } from './snooze.mjs';
 import { addJob, getJob, jobsText, removeJob, updateJob } from './jobs.mjs';
 import { deleteSkill, fetchSkills, installSkill, listSkills, readSkill, readSkillFile, saveSkill, screenSkill, skillFiles } from './skills.mjs';
@@ -1016,6 +1016,26 @@ A drawing stays until the user clears it or the window changes; your next drawin
         let r = await run('rg', ['-n', '--max-count', '5', '--max-columns', '200', '-e', pattern, '--', d]);
         if (r.err?.code === 'ENOENT') r = await run('grep', ['-rnI', '-m', '5', '-E', '-e', pattern, '--', d]);
         return clip(r.stdout || 'No matches.', 12_000);
+      },
+    },
+    {
+      name: 'search_chats', description: 'Search past Jarvis conversations (typed chats and Live calls, kept on this computer) for a word or phrase: matching snippets with their date and who said them, newest first. Use it when they ask what was said before and it is not in memory facts or the second brain.',
+      parameters: z.object({ query: z.string().min(1), limit: z.number().int().min(1).max(20).optional() }),
+      execute: async ({ query, limit }) => {
+        const dir = path.join(DIR, 'sessions');
+        const names = (await fs.readdir(dir).catch(() => [])).filter((n) => n.endsWith('.json')).sort().reverse().slice(0, 60);
+        const q = String(query).toLowerCase(), cap = limit ?? 10, hits = [];
+        for (const n of names) {
+          let s; try { s = JSON.parse(await fs.readFile(path.join(dir, n), 'utf8')); } catch { continue; }
+          for (const m of s.messages ?? []) {
+            const text = typeof m.content === 'string' ? m.content : Array.isArray(m.content) ? m.content.map((p) => p.text || '').join(' ') : '';
+            const i = text.toLowerCase().indexOf(q);
+            if (i >= 0) hits.push(`[${n.slice(0, 10)}] ${m.role}: ${clip(text.slice(Math.max(0, i - 80), i + q.length + 120).replace(/\s+/g, ' '), 240)}`);
+            if (hits.length >= cap) break;
+          }
+          if (hits.length >= cap) break;
+        }
+        return hits.length ? hits.join('\n') : `No past conversations mention “${query}”.`;
       },
     },
     {
