@@ -1,0 +1,8 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Jarvis</string>
+    <string name="title_activity_main">Jarvis</string>
+    <string name="package_name">com.hugol.jarvisphone</string>
+    <string name="custom_url_scheme">com.hugol.jarvisphone</string>
+    <string name="accessibility_desc">Jarvis reads the screen and taps, types and swipes on your behalf when you ask it to, during a call you started.</string>
+</resources>
