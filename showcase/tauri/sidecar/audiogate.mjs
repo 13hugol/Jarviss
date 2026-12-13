@@ -24,11 +24,11 @@ export function createAudioGate({ floor0 = 0.0015 } = {}) {
     notePlayback(rms) { if (Number.isFinite(rms)) echo = Math.max(rms, echo * 0.92); },
     push(data, { speaking = false } = {}) {
       const rms = rmsOf(data);
-      if (speaking) return rms < Math.max(0.035, echo * 1.6) ? silenceLike(data) : data;
+      if (speaking) return rms < Math.max(0.05, echo * 2.2) ? silenceLike(data) : data;
       // Learn first (even gated frames are the ambience), then gate against the learned floor.
       if (rms < floor * 1.5) floor += (rms - floor) * 0.02;
       else if (rms < 0.02) floor += (rms - floor) * 0.005;
-      return rms < Math.max(0.004, floor * 2.2) ? silenceLike(data) : data;
+      return rms < Math.max(0.0025, floor * 1.4) ? silenceLike(data) : data;
     },
   };
 }
