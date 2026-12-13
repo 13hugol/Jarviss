@@ -30,6 +30,7 @@ const until = async (fn, ms = 2000) => {
   while (!fn()) { if (Date.now() - t0 > ms) throw new Error('timed out'); await new Promise((r) => setTimeout(r, 5)); }
 };
 
+const voiceB64 = (() => { const b = Buffer.alloc(4); b.writeInt16LE(8192, 0); b.writeInt16LE(8192, 2); return b.toString('base64'); })(); // a voice-level frame, passed by the mic gate
 const setup = ({ tools = [], key = 'k', answer = null, newTurn, now } = {}) => {
   const t = fakeTransport();
   const uis = [], sends = [], asks = [], switched = [];
@@ -54,15 +55,15 @@ const setup = ({ tools = [], key = 'k', answer = null, newTurn, now } = {}) => {
   assert.equal(call.open, true);
   assert.deepEqual(sends.filter((m) => m.type === 'live_capture'), [{ type: 'live_capture', on: true }]);
   assert.ok(uis.some((m) => m.kind === 'live' && m.state === 'listening' && /Live/.test(m.hint) && /hang up/.test(m.hint)));
-  call.pcm('AQACAA==');
-  assert.deepEqual(t.calls[0].sent.at(-1), { realtime: { audio: { data: 'AQACAA==', mimeType: 'audio/pcm;rate=16000' } } });
+  call.pcm(voiceB64);
+  assert.deepEqual(t.calls[0].sent.at(-1), { realtime: { audio: { data: voiceB64, mimeType: 'audio/pcm;rate=16000' } } });
   await call.toggle();
   assert.equal(call.open, false);
   assert.equal(t.calls[0].closed, true);
   assert.deepEqual(sends.filter((m) => m.type === 'live_capture').at(-1), { type: 'live_capture', on: false });
   assert.ok(uis.some((m) => m.kind === 'speech' && m.stop));
   assert.equal(uis.filter((m) => m.kind === 'live').at(-1).state, 'closed');
-  call.pcm('AQACAA=='); // hung up: nothing goes anywhere
+  call.pcm(voiceB64); // hung up: nothing goes anywhere
   assert.equal(t.calls[0].sent.length, 1);
 }
 

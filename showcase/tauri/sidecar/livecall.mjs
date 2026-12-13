@@ -7,6 +7,7 @@
 //   {kind:'live', heard}        what they're saying, so far
 //   {kind:'live', turn:true}    she's answering: the listening bubble makes way for her reply
 // The helper hears {type:'live_capture', on} (through send) to start and stop the call's mic.
+import { createAudioGate } from './audiogate.mjs';
 import { toolLog } from './safety.mjs';
 import { isSilenceDirective } from './nospeech.mjs';
 
@@ -59,6 +60,7 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
   let brain = null, call = 0, capturing = false, opening = false, silenceTurn = false;
   let ready = false, pending = []; // ready: the call is up; pending: crops waiting for it
   let quietMicMs = 0, quietMicShown = false, micMeterAt = -Infinity, lastPcmAt = 0;
+  const audioGate = createAudioGate(); // echo/noise gate: her speaker output and room noise never reach Gemini
   let turn = null; // her reply on screen: { shown, speech }
   let request; // the request their turn started (newTurn's), for the log
   const toolStarted = new Map();
@@ -149,7 +151,8 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
         speechId = e.id;
         playEnd = Math.max(playEnd, now()) + (Buffer.byteLength(e.pcm ?? '', 'base64') / 2 / (e.rate || 24000)) * 1000;
         if (turn) turn.speech ??= e.id;
-        ui({ kind: 'speech', id: e.id, rate: e.rate, pcm: e.pcm });
+        try { audioGate.notePlayback(frameLevel(e.pcm).rms); } catch {}
+      ui({ kind: 'speech', id: e.id, rate: e.rate, pcm: e.pcm });
         return;
       case 'audioEnd':
         if (silenceTurn) return;
@@ -289,8 +292,9 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
       // The mic was off for over a second: flush the cached audio (audioStreamEnd) instead of it landing in this turn.
       if (lastPcmAt && now() - lastPcmAt > 1000) brain.endAudioStream?.();
       lastPcmAt = now();
-      brain.pushAudio(data);
-      const { rms, ms } = frameLevel(data);
+      const gated = audioGate.push(data, { speaking: !!speechId });
+      brain.pushAudio(gated);
+      const { rms, ms } = frameLevel(gated);
       stats.ms += ms; stats.sq += rms * rms * ms; stats.peak = Math.max(stats.peak, rms);
       if (now() - micMeterAt >= MIC_METER_EVERY_MS) {
         micMeterAt = now();

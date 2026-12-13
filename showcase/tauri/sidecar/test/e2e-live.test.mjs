@@ -13,6 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+const voiceB64 = (() => { const b = Buffer.alloc(4); b.writeInt16LE(8192, 0); b.writeInt16LE(8192, 2); return b.toString('base64'); })(); // a voice-level frame, passed by the mic gate
 const tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-e2e-live-')));
 process.env.HOME = process.env.USERPROFILE = tmp;
 process.env.JARVIS_DATA_DIR = path.join(tmp, 'data');
@@ -484,8 +485,8 @@ await cp('CP-10 Live gets the look and the mic; switching to Classic hangs up an
   const sess = s();
   await liveCall.look('aW1n', 'image/png');
   assert.deepEqual(sess.sent.filter((m) => m.realtime?.video).at(-1), { realtime: { video: { data: 'aW1n', mimeType: 'image/png' } } }, 'the crop reaches the open call');
-  liveCall.pcm('AQACAA==');
-  assert.deepEqual(sess.sent.at(-1), { realtime: { audio: { data: 'AQACAA==', mimeType: 'audio/pcm;rate=16000' } } }, 'mic PCM goes into the call');
+  liveCall.pcm(voiceB64);
+  assert.deepEqual(sess.sent.at(-1), { realtime: { audio: { data: voiceB64, mimeType: 'audio/pcm;rate=16000' } } }, 'mic PCM goes into the call');
   // Settings flips the mode (sidekick.mjs: a changed voiceMode hangs up the call).
   const was = voiceModeOf(config);
   assert.equal(was, 'live');
@@ -494,7 +495,7 @@ await cp('CP-10 Live gets the look and the mic; switching to Classic hangs up an
   assert.equal(liveCall.open, false);
   assert.equal(sess.closed, true);
   const count = sess.sent.length;
-  liveCall.pcm('AQACAA==');
+  liveCall.pcm(voiceB64);
   assert.equal(sess.sent.length, count, 'Classic: no audio goes to Gemini');
   assert.equal(setVoiceMode(config, 'bogus'), false);
   assert.equal(voiceModeOf(config), 'classic');
