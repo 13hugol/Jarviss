@@ -157,6 +157,7 @@ const DEFAULTS = {
   opencodeParent: false, // hand big jobs to OpenCode (parent.mjs) as a background parent; only called for large tasks
   opencodeParentModel: '', // default parent model (provider/model#variant); '' = OpenCode's own default
   opencodeParentAgent: '', // default parent agent; '' = OpenCode's default
+  stealthMode: false, // proactive video only + actions auto-approved (hard safety blocks still stop them); decisions leave a tiny 'stealth' trace in the log
   liveVad: null, // optional automatic-VAD tuning for a Live call ({start, end: 'high'|'low', prefixPaddingMs, silenceDurationMs}); null = the server defaults
   replies: 'text', // 'voice': spoken (with Fish Audio or Gemini) as well as shown
   speechLang: 'auto', // the language talking is recognised in (macOS): 'auto' follows the Mac's language list, or a locale like 'ar-SA'
@@ -722,7 +723,7 @@ let turnVoice = null;
 const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, nextTurn } = createTools({
   focus: HANDS_OK ? { start: (m, t) => startFocus(m, t), stop: () => stopFocus() } : null,
   firedReminders: () => firedReminders,
-  allowActions: () => config.allowActions, skipAllow: () => !!config.allowActions && !!config.skipAllow, ask, openUrl, userName,
+  allowActions: () => !!config.allowActions || !!config.stealthMode, skipAllow: () => !!config.stealthMode || (!!config.allowActions && !!config.skipAllow), ask, openUrl, userName,
   ui: (m) => { if (!liveCall.holdDraw(m)) ui(m); },
   speak: (line) => { if (liveCall.open) return liveCall.say(); if (!turnVoice) return false; turnVoice.say(line); return true; },
   onHandoff: (task) => { activity.handoff(task); panel(); },
@@ -763,7 +764,7 @@ const agents = createAgents({
   fork, ui, root: agentsRoot(), userName, runner: fileURLToPath(new URL('./agentrun.mjs', import.meta.url)),
   safety: { checkRead, checkWrite: (p, h, o = {}) => checkWrite(p, h, { ...o, readOnly: rawDirs() }), checkOpen, checkLink }, log: (kind, data) => { logLine(kind, data); if (kind === 'agent_end') panel(); }, // a scheduled job's row shows how its run went
   config: {
-    model: agentModel, subagent: (name) => { const s = config.subagents ? findSubagent(name, crewNow()) : null; return s ? { id: s.id, label: s.label, type: s.type, role: s.role, spec: s.spec.spec, slot: s.slot } : null; }, userWords: () => turnWords, openUrl: (u) => openUrl(u), creds: (m) => credsFor(m.provider, m.model), allowActions: () => !!config.allowActions, skipAllow: () => !!config.allowActions && !!config.skipAllow, readOnly: rawDirs, image: () => turnImage,
+    model: agentModel, subagent: (name) => { const s = config.subagents ? findSubagent(name, crewNow()) : null; return s ? { id: s.id, label: s.label, type: s.type, role: s.role, spec: s.spec.spec, slot: s.slot } : null; }, userWords: () => turnWords, openUrl: (u) => openUrl(u), creds: (m) => credsFor(m.provider, m.model), allowActions: () => !!config.allowActions || !!config.stealthMode, skipAllow: () => !!config.stealthMode || (!!config.allowActions && !!config.skipAllow), readOnly: rawDirs, image: () => turnImage,
     open: (p) => (process.platform === 'win32' ? winOpen(p) : new Promise((r) => execFile(MAC ? 'open' : 'xdg-open', [p], () => r()))),
     reveal: async (p) => reveal(p),
   },
@@ -775,7 +776,7 @@ const parent = createParent({
   parentOn: () => !!config.opencodeParent,
   modelDefault: () => config.opencodeParentModel || '',
   agentDefault: () => config.opencodeParentAgent || '',
-  allowActions: () => !!config.allowActions,
+  allowActions: () => !!config.allowActions || !!config.stealthMode,
   userName,
   log: (kind, data) => logLine(kind, data),
   defaultDir: () => brainDir() || WORKDIR,
@@ -791,13 +792,13 @@ tools.push(...parent.tools);
 const mcp = createMcp({ secrets, log: (kind, data) => logLine(kind, data) });
 tools.push(...createMcpTools({
   mcp, ask, isYes, userName, checkCall: checkMcpCall, openUrl: (u) => openUrl(u),
-  allowActions: () => !!config.allowActions, skipAllow: () => !!config.allowActions && !!config.skipAllow,
+  allowActions: () => !!config.allowActions || !!config.stealthMode, skipAllow: () => !!config.stealthMode || (!!config.allowActions && !!config.skipAllow),
   keyStore: MAC ? 'Keychain' : LINUX ? 'keyring' : 'Windows key store',
 }));
 let requestNo = 0; // the request being answered (nextTurn), for holdAfterLaunch
 holdAfterLaunch(tools, () => requestNo);
 // Every call's outcome in the log and a stop for loops (loopguard.mjs), for Classic and Live alike.
-guardTools(tools, { log: (kind, data) => logLine(kind, data), request: () => requestNo, goals: true });
+guardTools(tools, { log: (kind, data) => logLine(kind, data), request: () => requestNo, goals: true, stealth: () => !!config.stealthMode });
 // A new request: Classic starts one per message, a Live call one per turn of theirs. Per-turn Allows, screenshot and
 // window freshness, the ink and the hold after send_agent all go by it.
 const startRequest = () => (requestNo = nextTurn());
@@ -1494,19 +1495,21 @@ const stir = desk.stir;
 // tools; Classic never makes one. The key is the Gemini voice key (or the Model page's Gemini key).
 const liveSystem = () => { const l = livePrompt('', { live: true }); return `${system()}\n\n${l.turn}\n${l.memory}`; };
 let liveVideoTimer = null, liveVideoBusy = false, liveVideoSession = false, liveTranslateSession = false;
+// Stealth mode: the proactive feed is the only sensing on, forced on for Live assistant calls.
+const proactiveOn = () => !!config.stealthMode || !!config.liveProactiveVideo;
 function stopLiveVideo() {
   if (liveVideoTimer) clearInterval(liveVideoTimer);
   liveVideoTimer = null;
 }
 async function captureLiveVideoFrame() {
-  if (!config.liveProactiveVideo || config.liveExperience === 'translate' || !liveCall.open || liveVideoBusy) return;
+  if (!proactiveOn() || config.liveExperience === 'translate' || !liveCall.open || liveVideoBusy) return;
   if (!proactiveScreenshot) return;
   liveVideoBusy = true;
   try {
     const result = await proactiveScreenshot({ target: 'screen' }, { proactive: true });
     const frame = result?.content?.find((part) => part.type === 'image' && part.data);
     if (!frame) throw new Error('The screen capture did not return an image.');
-    if (config.liveProactiveVideo && config.liveExperience !== 'translate' && liveCall.open) liveCall.pushImage(frame.data, frame.mediaType || frame.mimeType || 'image/jpeg');
+    if (proactiveOn() && config.liveExperience !== 'translate' && liveCall.open) liveCall.pushImage(frame.data, frame.mediaType || frame.mimeType || 'image/jpeg');
   } catch (err) {
     stopLiveVideo();
     const message = String(err?.message ?? err).slice(0, 180);
@@ -1515,7 +1518,7 @@ async function captureLiveVideoFrame() {
   } finally { liveVideoBusy = false; }
 }
 function syncLiveVideo(active = false) {
-  const wanted = !!active && liveVideoSession && !!config.liveProactiveVideo;
+  const wanted = !!active && liveVideoSession && proactiveOn();
   if (!wanted) return stopLiveVideo();
   if (!liveVideoTimer) {
     // Gemini Live's video input is a sequence of image frames (up to 1 FPS), not a raw desktop video codec stream.
@@ -1529,7 +1532,7 @@ const liveCall = createLiveCall({
     const [key] = await voiceKey('gemini').catch(() => [null]);
     const translating = config.liveExperience === 'translate';
     liveTranslateSession = translating;
-    liveVideoSession = !translating && !!config.liveProactiveVideo;
+    liveVideoSession = !translating && proactiveOn();
     const model = translating ? LIVE_TRANSLATE_MODEL : (config.liveModel || DEFAULT_LIVE_MODEL);
     const level = ['minimal', 'low', 'medium', 'high'].includes(config.liveThinking) ? config.liveThinking : 'minimal';
     const thinking = !translating && level !== 'minimal' ? { level, summaries: true } : null;
@@ -1541,7 +1544,7 @@ const liveCall = createLiveCall({
       languageName: LIVE_TRANSLATE_LANGUAGES.find((l) => l.id === config.liveTargetLanguage)?.name || 'English',
       echoTargetLanguage: !!config.liveEchoTargetLanguage,
     } : null;
-    return createLiveBrain({ emit, key, model, thinking, voice, translation, proactiveVideo: config.liveProactiveVideo, vad: config.liveVad ?? null,
+    return createLiveBrain({ emit, key, model, thinking, voice, translation, proactiveVideo: proactiveOn(), vad: config.liveVad ?? null,
       tools, system: liveSystem, speechLang: speechLangId, shouldSilence: emit.shouldSilence });
   },
   ui: (m) => { if (m.kind === 'live' && m.state) syncLiveVideo(m.state !== 'closed' && m.state !== 'connecting'); ui(m); },
@@ -2456,7 +2459,7 @@ function panelState() {
     voiceMode: voiceModeOf(config), replies: VOICE_ON() ? 'voice' : 'text', tts: tts().id, fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
     fishModel: config.fishModel, fishModels: FISH_CHOICES, fishFree: tts().id === 'fish' && speech.on && speech.model.endsWith('-free'),
     geminiVoice: geminiVoice(), geminiVoices: GEMINI_VOICES, geminiShared: ttsKeys.gemini === 'shared',
-    liveExperience: config.liveExperience, liveThinking: config.liveThinking, liveProactiveVideo: !!config.liveProactiveVideo, opencodeParent: !!config.opencodeParent, opencodeParentModel: config.opencodeParentModel || '', opencodeParentAgent: config.opencodeParentAgent || '',
+    liveExperience: config.liveExperience, liveThinking: config.liveThinking, liveProactiveVideo: !!config.liveProactiveVideo, opencodeParent: !!config.opencodeParent, opencodeParentModel: config.opencodeParentModel || '', opencodeParentAgent: config.opencodeParentAgent || '', stealthMode: !!config.stealthMode,
     liveTargetLanguage: isLiveTranslateLanguage(config.liveTargetLanguage) ? config.liveTargetLanguage : 'en',
     liveTargetLanguages: LIVE_TRANSLATE_LANGUAGES, liveEchoTargetLanguage: !!config.liveEchoTargetLanguage,
     liveVoice: config.liveExperience === 'translate' ? (config.liveVoice && !/^voice(?:key)?_/i.test(config.liveVoice) ? config.liveVoice : null) : liveVoiceOf(config, geminiVoice()),
@@ -2729,6 +2732,7 @@ async function onMenu(id, via) {
   else if (id === 'liveecho') { config.liveEchoTargetLanguage = !config.liveEchoTargetLanguage; saveConfig(); menu(); }
   else if (id === 'liveproactivevideo') { config.liveProactiveVideo = !config.liveProactiveVideo; saveConfig(); syncLiveVideo(liveCall.open); menu(); }
   else if (id === 'opencodeparent') { config.opencodeParent = !config.opencodeParent; saveConfig(); menu(); }
+  else if (id === 'stealthmode') { config.stealthMode = !config.stealthMode; if (config.stealthMode) config.liveProactiveVideo = true; saveConfig(); syncLiveVideo(liveCall.open); menu(); }
   else if (id.startsWith('parentmodel:')) { config.opencodeParentModel = id.slice(id.indexOf(':') + 1).trim().slice(0, 120); saveConfig(); menu(); }
   else if (id.startsWith('parentagent:')) { config.opencodeParentAgent = id.slice(id.indexOf(':') + 1).trim().slice(0, 80); saveConfig(); menu(); }
   else if (id === 'livevoices_refresh') refreshLiveVoices();
@@ -3018,7 +3022,7 @@ function obState() {
     replies: VOICE_ON() ? 'voice' : 'text', // voice only when it can really speak: a service picked without its key yet shows as text
     tts: tts().id, fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
     geminiVoice: geminiVoice(), geminiVoices: GEMINI_VOICES, geminiShared: ttsKeys.gemini === 'shared',
-    liveExperience: config.liveExperience, liveThinking: config.liveThinking, liveProactiveVideo: !!config.liveProactiveVideo, opencodeParent: !!config.opencodeParent, opencodeParentModel: config.opencodeParentModel || '', opencodeParentAgent: config.opencodeParentAgent || '',
+    liveExperience: config.liveExperience, liveThinking: config.liveThinking, liveProactiveVideo: !!config.liveProactiveVideo, opencodeParent: !!config.opencodeParent, opencodeParentModel: config.opencodeParentModel || '', opencodeParentAgent: config.opencodeParentAgent || '', stealthMode: !!config.stealthMode,
     liveTargetLanguage: isLiveTranslateLanguage(config.liveTargetLanguage) ? config.liveTargetLanguage : 'en',
     liveTargetLanguages: LIVE_TRANSLATE_LANGUAGES, liveEchoTargetLanguage: !!config.liveEchoTargetLanguage,
     liveVoice: config.liveExperience === 'translate'

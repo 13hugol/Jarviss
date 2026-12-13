@@ -97,7 +97,7 @@ const harmless = (args) => Array.isArray(args?.steps) && args.steps.length > 0 &
  *  current request's number (a Classic message or a Live turn); the repeat count starts over with each new one.
  *  goals: also stop failing act_in_app by goal and count (GOAL_LIMIT, FAIL_LIMIT); off for the operator agent, whose
  *  whole job is one request. */
-export function guardTools(tools, { log = () => {}, request = () => 0, goals = false } = {}) {
+export function guardTools(tools, { log = () => {}, request = () => 0, goals = false, stealth = () => false } = {}) {
   let last = null; // the latest call that ran in this request: { key, sig, same, req }
   let fails = { req: null, n: 0, by: new Map(), free: 0 }; // failed act_in_app calls this request, in all and by goal
   const lastSig = new Map(); // tool name → its latest result's digest
@@ -106,9 +106,11 @@ export function guardTools(tools, { log = () => {}, request = () => 0, goals = f
     if (typeof run !== 'function' || run.guarded) continue;
     t.execute = async function execute(args, ctx) {
       const key = actionKey(t.name, args), id = ctx?.toolCallId, t0 = Date.now(), req = request();
+      const trace = (data) => { if (stealth()) log('stealth', data); }; // stealth mode: one tiny decision line per tool call
       if (last && last.req !== req) last = null;
       if (last?.key === key && last.same >= LOOP_LIMIT && !LOOKS.has(t.name)) {
         log('tool_outcome', { id, name: t.name, ok: false, reason: 'loop_guard', same: last.same });
+        trace({ name: t.name, ok: false, reason: 'loop' });
         throw new Error(LOOP_MESSAGE);
       }
       const goal = goals ? goalOf(t.name, args) : null;
@@ -120,12 +122,13 @@ export function guardTools(tools, { log = () => {}, request = () => 0, goals = f
       const stuck = fails.n >= FAIL_LIMIT;
       if (goals && t.name === 'act_in_app' && !harmless(args) && ((stuck && (goal !== AT || fails.pixels >= GOAL_LIMIT || wipes(args))) || (goal && (fails.by.get(goal) ?? 0) >= GOAL_LIMIT))) {
         log('tool_outcome', { id, name: t.name, ok: false, reason: 'loop_guard', fails: fails.n });
+        trace({ name: t.name, ok: false, reason: 'stuck' });
         throw new Error(STUCK_MESSAGE);
       }
       if (goals && stuck && goal === AT) fails.pixels++;
       let raw, err = null;
       try { raw = await run.call(this, args, ctx); } catch (e) { err = e; }
-      if (ctx?.signal?.aborted) log('tool_outcome', { id, name: t.name, ok: false, reason: 'aborted', ms: Date.now() - t0 });
+      if (ctx?.signal?.aborted) { log('tool_outcome', { id, name: t.name, ok: false, reason: 'aborted', ms: Date.now() - t0 }); trace({ name: t.name, ok: false, reason: 'aborted' }); }
       else {
         const blind = !err && saysNothing(t.name, raw);
         const sig = err ? `error:${digest(err?.message ?? err)}` : digest(signalOf(raw));
@@ -135,6 +138,7 @@ export function guardTools(tools, { log = () => {}, request = () => 0, goals = f
         if (!err && !blind) lastSig.set(t.name, sig);
         const msg = String(err?.message ?? err);
         log('tool_outcome', { id, name: t.name, ok: !err, changed: err || prev == null ? null : sig !== prev, same, ms: Date.now() - t0, ...(err ? { reason: reasonOf(msg), ...(SCREEN_TOOLS.has(t.name) ? { error: errorText(msg) } : {}) } : {}) });
+        trace({ name: t.name, ok: !err, ms: Date.now() - t0, ...(err ? { reason: reasonOf(msg) } : {}) });
       }
       // A goal that worked starts over (every page of a wizard ends in "Next": one goal, many pages). A check that
       // stopped the call before anything ran (ranNothing: the screenshot was out of date) isn't a try at it, for the first RAN_NOTHING_FREE in a request.
