@@ -379,6 +379,10 @@ jobs:
           deb=$(ls src/showcase/tauri/src-tauri/target/release/bundle/deb/*.deb | head -1)
           echo "deb: $deb"
           bsdtar -xpf "$deb" -C "$stage"
+          if [ ! -d "$stage/usr" ]; then
+            for f in "$stage"/data.tar.*; do [ -e "$f" ] && tar -xf "$f" -C "$stage"; done
+            rm -f "$stage"/data.tar.* "$stage"/control.tar.* "$stage"/debian-binary
+          fi
           [ -d "$stage/usr" ] || { echo "::error::deb extraction produced no usr/ tree"; ls -R "$stage" | head -50; exit 1; }
           cp src/packaging/arch/jarvis.install "$stage/.INSTALL"
           {
