@@ -1080,6 +1080,48 @@ fn move_sidekick_to(app: &AppHandle, x: f64, y: f64) {
     let _ = w.eval("window.__jarvisMoved&&__jarvisMoved()");
 }
 
+fn build_tray(app: &AppHandle) -> tauri::Result<()> {
+    let starting = MenuItem::with_id(app, "status", "Starting Jarvis…", false, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit Jarvis", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&starting, &quit])?;
+    // Left click opens the panel; right click shows the short menu.
+    let mut tray = TrayIconBuilder::with_id("jarvis")
+        .tooltip("Jarvis")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_tray_icon_event(|tray, e| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, rect, .. } = e {
+                show_panel(tray.app_handle(), Some(rect), true);
+            }
+        });
+    #[cfg(target_os = "macos")]
+    {
+        tray = tray.icon(tray_image()).icon_as_template(true);
+    }
+    #[cfg(not(target_os = "macos"))]
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    tray.build(app)?;
+    Ok(())
+}
+
+/// Stealth hides the tray icon outright (removed, then rebuilt when stealth ends): visibility toggles
+/// proved unreliable, removal is deterministic.
+fn set_tray_hidden(app: &AppHandle, hidden: bool) {
+    if hidden {
+        if app.tray_by_id("jarvis").is_some() {
+            app.remove_tray_by_id("jarvis");
+            eprintln!("stealth: tray icon hidden");
+        }
+    } else if app.tray_by_id("jarvis").is_none() {
+        match build_tray(app) {
+            Ok(()) => eprintln!("stealth: tray icon restored"),
+            Err(e) => eprintln!("stealth: tray rebuild failed: {e}"),
+        }
+    }
+}
+
 fn build_overlays(app: &AppHandle) -> tauri::Result<()> {
     for (label, w) in app.webview_windows() {
         if is_overlay(&label) {
@@ -1883,14 +1925,13 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
                 // Stealth: the helper arms invisible capture on the chord, and the tray icon hides.
                 let stealth = msg.get("stealth").and_then(Value::as_bool) == Some(true);
                 to_voice(app, &json!({ "cmd": "stealth_mode", "on": stealth }));
-                if let Some(tray) = app.tray_by_id("jarvis") {
-                    let _ = tray.set_visible(!stealth);
-                }
+                set_tray_hidden(app, stealth);
                 if let Some(sp) = msg.get("speaker") {
                     to_voice(app, &json!({ "cmd": "speaker", "on": sp.get("on").and_then(Value::as_bool) == Some(true), "model": sp.get("model").and_then(Value::as_str).unwrap_or(""), "centroid": sp.get("centroid").and_then(Value::as_str).unwrap_or(""), "threshold": sp.get("threshold").and_then(Value::as_f64).unwrap_or(0.35) }));
                 }
             } else {
                 stop_voice(app);
+                set_tray_hidden(app, false);
             }
         }
         Some("overlays") => {
@@ -1968,28 +2009,7 @@ fn main() {
                 app.set_menu(Menu::default(app.handle())?)?;
             }
 
-            let starting = MenuItem::with_id(app, "status", "Starting Jarvis…", false, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "Quit Jarvis", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&starting, &quit])?;
-            // Left click opens the panel; right click shows the short menu.
-            let mut tray = TrayIconBuilder::with_id("jarvis")
-                .tooltip("Jarvis")
-                .menu(&menu)
-                .show_menu_on_left_click(false)
-                .on_tray_icon_event(|tray, e| {
-                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, rect, .. } = e {
-                        show_panel(tray.app_handle(), Some(rect), true);
-                    }
-                });
-            #[cfg(target_os = "macos")]
-            {
-                tray = tray.icon(tray_image()).icon_as_template(true);
-            }
-            #[cfg(not(target_os = "macos"))]
-            if let Some(icon) = app.default_window_icon() {
-                tray = tray.icon(icon.clone());
-            }
-            tray.build(app)?;
+            build_tray(app.handle())?;
 
             init_hotkeys(app.handle());
             if let Err(e) = set_hotkey(0, "Control+Alt+KeyS") {

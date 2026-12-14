@@ -866,6 +866,9 @@
         picks('Voice mode', [['classic', 'Classic'], ['live', 'Live']], state.voiceMode ?? 'classic', (x) => act(`voicemode_${x}`), 'voicemode',
           { classic: 'I listen, think, then speak, one sentence at a time.', live: 'A hands-free Gemini Live call: talk over me any time.' })),
       group('Gemini Live', 'Settings used when Voice mode is Live.', null,
+        el('div', { className: 'setting' },
+          el('span', {}, state.liveHeld ? 'Jarvis is muted' : 'Mute Jarvis', el('small', { textContent: state.liveOpen ? (state.liveHeld ? 'Say Jarvis to unmute, or tap Unmute.' : 'Or say “mute” / “hold”.') : 'Available during a Live call.' })),
+          el('span', { className: 'row-btns' }, link(state.liveHeld ? 'Unmute' : 'Mute', () => act('livemute'), { k: 'livemute', disabled: !state.liveOpen }))),
         picks('Live experience', [['assistant', 'Assistant'], ['translate', 'Translate']], state.liveExperience ?? 'assistant', (x) => act(`liveexperience:${x}`), 'liveexperience',
           { assistant: 'A voice assistant with the Jarvis prompt, screen tools and web search.', translate: 'A continuous speech interpreter. It translates ambient speech and does not run tools.' }),
         state.liveExperience === 'translate' ? [

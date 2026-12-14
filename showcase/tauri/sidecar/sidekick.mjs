@@ -100,6 +100,21 @@ const ui = (msg) => {
   if (intro && msg.kind === 'agent') return send({ type: 'onboard', msg: { kind: 'chat', e: msg.e } });
   send({ type: 'ui', msg });
 };
+let stealthBusyState = false, stealthBusyTimer = null;
+function stealthBusyOff() {
+  if (!stealthBusyState) return;
+  stealthBusyState = false;
+  clearTimeout(stealthBusyTimer);
+  send({ type: 'stealth_busy', on: false });
+}
+function stealthBusyOn() {
+  if (stealthBusyState) return;
+  stealthBusyState = true;
+  send({ type: 'stealth_busy', on: true });
+  clearTimeout(stealthBusyTimer);
+  stealthBusyTimer = setTimeout(stealthBusyOff, 45_000);
+  stealthBusyTimer.unref?.();
+}
 const ob = (msg) => send({ type: 'onboard', msg });
 const say = (text, mood) => (onboarding ? ob({ kind: 'say', text, mood }) : ui({ kind: 'say', text, mood }));
 const sayOut = say;
@@ -827,6 +842,67 @@ const hermes = createHermes({
   complete: async (prompt) => (await oneShot({ ...(await sideRoute()), system: HERMES_SYSTEM, text: prompt })).text,
 });
 tools.push(...hermes.tools);
+// Self-awareness and self-configuration: Jarvis can report and change everything about itself.
+tools.push(
+  {
+    name: 'self_status',
+    description: 'Everything about Jarvis itself right now: version, platform/session, voice mode, models, Live settings, stealth, parent, Hermes, speaker gate, wake word, safety toggles, which keys are saved, second brain, busy/call state. Call it when asked about Jarvis\'s own setup or before changing anything with self_configure.',
+    parameters: z.object({}),
+    execute: async () => {
+      const [geminiKey] = await voiceKey('gemini').catch(() => [null, false]);
+      const st = {
+        version: VERSION, platform: PLATFORM, look: config.look, voiceMode: voiceModeOf(config),
+        brain: { provider: config.provider, model: config.model },
+        live: { model: config.liveModel, thinking: config.liveThinking, experience: config.liveExperience, proactiveVideo: proactiveOn(), voice: liveVoiceOf(config, geminiVoice()) },
+        stealth: !!config.stealthMode, speakerGate: !!config.speakerGate, wakeWord: !!config.wakeWord, wakeName: wakeName(config),
+        parent: { on: !!config.opencodeParent, model: config.opencodeParentModel || '(OpenCode default)', agent: config.opencodeParentAgent || '(default)', jobs: parent.list().length },
+        hermes: hermes.statusText(),
+        safety: { allowActions: !!config.allowActions, skipAllow: !!config.skipAllow },
+        tts: tts().id, replies: config.replies,
+        keys: { gemini: !!geminiKey, fish: !!hasVoiceKey('fish') },
+        secondBrain: brain()?.root || '(off)', busy, liveOpen: liveCall.open, liveHeld: liveCall.heldState,
+      };
+      return JSON.stringify(st, null, 1).slice(0, 3000);
+    },
+  },
+  {
+    name: 'self_configure',
+    description: 'Change Jarvis\'s own settings, by name, when the user asks: voiceMode (classic|live), stealthMode, liveProactiveVideo, liveThinking (minimal|low|medium|high), liveModel (e.g. gemini-4-live), liveVoice (a catalog voice id), liveExperience (assistant|translate), wakeWord, wakeName, speakerGate, opencodeParent, opencodeParentModel, opencodeParentAgent, hermesHarness, hermesApprove, allowActions, skipAllow, look, tts (fish|gemini|voicestudio), replies (text|voice). Applies immediately and reports what changed and what was refused.',
+    parameters: z.object({ changes: z.record(z.string(), z.any()) }),
+    execute: async ({ changes }) => {
+      const applied = [], rejected = [];
+      const bool = (k, v) => { if (typeof v !== 'boolean') throw new Error(`${k} needs true/false`); config[k] = v; applied.push(`${k}=${v}`); };
+      for (const [k, v] of Object.entries(changes ?? {})) {
+        try {
+          switch (k) {
+            case 'voiceMode': if (v !== 'classic' && v !== 'live') throw new Error('voiceMode must be classic or live'); switchVoiceMode(v); applied.push(`voiceMode=${v}`); break;
+            case 'stealthMode': bool(k, v); if (v) config.liveProactiveVideo = true; syncLiveVideo(liveCall.open); break;
+            case 'liveProactiveVideo': bool(k, v); syncLiveVideo(liveCall.open); break;
+            case 'liveThinking': if (!['minimal', 'low', 'medium', 'high'].includes(v)) throw new Error('liveThinking must be minimal, low, medium, or high'); config.liveThinking = v; applied.push(`${k}=${v}`); break;
+            case 'liveModel': if (typeof v !== 'string' || !v.trim()) throw new Error('liveModel needs a model name'); config.liveModel = v.trim().slice(0, 120); applied.push(`${k}=${config.liveModel}`); break;
+            case 'liveVoice': if (!setLiveVoice(config, v, [...liveVoiceCatalog, ...GEMINI_VOICES])) throw new Error('liveVoice must be a voice from parent_models-style catalog (see panel voice list)'); applied.push(`${k}=${v}`); break;
+            case 'liveExperience': if (v !== 'assistant' && v !== 'translate') throw new Error('liveExperience must be assistant or translate'); if (v !== config.liveExperience) { liveCall.hangUp('switch'); config.liveExperience = v; } applied.push(`${k}=${v}`); break;
+            case 'wakeWord': bool(k, v); break;
+            case 'wakeName': { const c = cleanWakeName(String(v ?? '')); if (!c) throw new Error('wakeName needs 4-20 letters'); config.wakeName = c; applied.push(`${k}=${c}`); break; }
+            case 'speakerGate': bool(k, v); if (v) ensureSpeakerModel(); break;
+            case 'opencodeParent': bool(k, v); break;
+            case 'opencodeParentModel': config.opencodeParentModel = String(v ?? '').trim().slice(0, 120); applied.push(`${k}=${config.opencodeParentModel || '(default)'}`); break;
+            case 'opencodeParentAgent': config.opencodeParentAgent = String(v ?? '').trim().slice(0, 80); applied.push(`${k}=${config.opencodeParentAgent || '(default)'}`); break;
+            case 'hermesHarness': case 'hermesApprove': bool(k, v); break;
+            case 'allowActions': case 'skipAllow': bool(k, v); break;
+            case 'look': if (!LOOKS.some(([id]) => id === v)) throw new Error(`look must be one of ${LOOKS.map(([id]) => id).join(', ')}`); config.look = v; applied.push(`${k}=${v}`); break;
+            case 'tts': if (!['fish', 'gemini', 'voicestudio'].includes(v)) throw new Error('tts must be fish, gemini, or voicestudio'); config.tts = v; await useTts(v); applied.push(`${k}=${v}`); break;
+            case 'replies': if (v !== 'text' && v !== 'voice') throw new Error('replies must be text or voice'); config.replies = v; applied.push(`${k}=${v}`); break;
+            default: throw new Error(`unknown setting ${k} (see self_status for the full list)`);
+          }
+        } catch (e) { rejected.push(`${k}: ${e.message}`); }
+      }
+      saveConfig(); voiceConfig(); menu(); panel();
+      logLine('self_configure', { applied, rejected });
+      return `Applied: ${applied.join(', ') || '(nothing)'}${rejected.length ? `. Refused: ${rejected.join('; ')}` : ''}.`;
+    },
+  },
+);
 // Connections (mcp.mjs): apps and services through their MCP servers, added only by asking Jarvis. Connected the
 // first time one is needed (or a moment after launch, when some are saved).
 const mcp = createMcp({ secrets, log: (kind, data) => logLine(kind, data) });
@@ -1588,7 +1664,7 @@ const liveCall = createLiveCall({
     return createLiveBrain({ emit, key, model, thinking, voice, translation, proactiveVideo: proactiveOn(), vad: config.liveVad ?? null, wakeName: () => wakeName(config),
       tools, system: liveSystem, speechLang: speechLangId, shouldSilence: emit.shouldSilence });
   },
-  ui: (m) => { if (m.kind === 'live' && m.state) syncLiveVideo(m.state !== 'closed' && m.state !== 'connecting'); ui(m); },
+  ui: (m) => { if (m.kind === 'live' && m.state) syncLiveVideo(m.state !== 'closed' && m.state !== 'connecting'); if (stealthBusyState && m.kind === 'agent' && m.e?.type === 'done') stealthBusyOff(); ui(m); },
   send, ask, anim: (name, args) => anim(name, args), isTranslate: () => liveTranslateSession,
   toClassic: () => switchVoiceMode('classic'),
   hangUpHint: () => (HOTKEYS_OK ? `tap ${talkWords()} or Esc to hang up` : ''),
@@ -2393,6 +2469,7 @@ function menu() {
     { id: 'ask', label: `Ask ${lookName()}…`, enabled: !busy },
     ...(SNAP_OK ? [{ id: 'snap', label: 'Ask About an Area…', accel: keys().snap }] : []),
     { id: 'stop', label: 'Stop', enabled: busy },
+    { id: 'livemute', label: liveCall.heldState ? 'Unmute Jarvis' : 'Mute Jarvis', enabled: liveCall.open },
     { id: 'diagnostics', label: 'Save Diagnostics…', enabled: !diagnosing },
     ...(update.available ? [{ sep: true }, { id: 'install_update', label: update.page ? `Get Jarvis ${update.available}…` : update.installing ? `Installing ${update.available}…` : `Install Update ${update.available} and Restart`, enabled: !update.installing }] : []),
     { sep: true },
@@ -2500,7 +2577,7 @@ function panelState() {
     voiceMode: voiceModeOf(config), replies: VOICE_ON() ? 'voice' : 'text', tts: tts().id, fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
     fishModel: config.fishModel, fishModels: FISH_CHOICES, fishFree: tts().id === 'fish' && speech.on && speech.model.endsWith('-free'),
     geminiVoice: geminiVoice(), geminiVoices: GEMINI_VOICES, geminiShared: ttsKeys.gemini === 'shared',
-    liveExperience: config.liveExperience, liveThinking: config.liveThinking, liveProactiveVideo: !!config.liveProactiveVideo, opencodeParent: !!config.opencodeParent, opencodeParentModel: config.opencodeParentModel || '', opencodeParentAgent: config.opencodeParentAgent || '', stealthMode: !!config.stealthMode, hermesHarness: !!config.hermesHarness, parentJobs: parent.jobsPanel(), parentModels: parent.modelsCache(), parentAgents: parent.agentNames(), speakerGate: !!config.speakerGate, hermesStatus: hermes.statusText(),
+    liveExperience: config.liveExperience, liveThinking: config.liveThinking, liveProactiveVideo: !!config.liveProactiveVideo, opencodeParent: !!config.opencodeParent, opencodeParentModel: config.opencodeParentModel || '', opencodeParentAgent: config.opencodeParentAgent || '', stealthMode: !!config.stealthMode, hermesHarness: !!config.hermesHarness, parentJobs: parent.jobsPanel(), liveOpen: liveCall.open, liveHeld: liveCall.heldState, parentModels: parent.modelsCache(), parentAgents: parent.agentNames(), speakerGate: !!config.speakerGate, hermesStatus: hermes.statusText(),
     liveTargetLanguage: isLiveTranslateLanguage(config.liveTargetLanguage) ? config.liveTargetLanguage : 'en',
     liveTargetLanguages: LIVE_TRANSLATE_LANGUAGES, liveEchoTargetLanguage: !!config.liveEchoTargetLanguage,
     liveVoice: config.liveExperience === 'translate' ? (config.liveVoice && !/^voice(?:key)?_/i.test(config.liveVoice) ? config.liveVoice : null) : liveVoiceOf(config, geminiVoice()),
@@ -2677,6 +2754,7 @@ function switchVoiceMode(mode) {
 async function onMenu(id, via) {
   if (id === 'show') ui({ kind: 'summon', show: true });
   else if (id === 'ask') await typeToAsk();
+  else if (id === 'livemute') { liveCall.setHeld(!liveCall.heldState); menu(); }
   else if (id === 'stop') { const cancelled = busy; if (busy) logLine('stopped', { by: via === 'esc' ? 'esc' : 'stop' }); endIntro(); controller?.abort(); speech.stop(); ink.stop(cancelled); }
   else if (id === 'new') {
     endIntro();
@@ -3077,7 +3155,7 @@ function obState() {
     replies: VOICE_ON() ? 'voice' : 'text', // voice only when it can really speak: a service picked without its key yet shows as text
     tts: tts().id, fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
     geminiVoice: geminiVoice(), geminiVoices: GEMINI_VOICES, geminiShared: ttsKeys.gemini === 'shared',
-    liveExperience: config.liveExperience, liveThinking: config.liveThinking, liveProactiveVideo: !!config.liveProactiveVideo, opencodeParent: !!config.opencodeParent, opencodeParentModel: config.opencodeParentModel || '', opencodeParentAgent: config.opencodeParentAgent || '', stealthMode: !!config.stealthMode, hermesHarness: !!config.hermesHarness, parentJobs: parent.jobsPanel(), parentModels: parent.modelsCache(), parentAgents: parent.agentNames(), speakerGate: !!config.speakerGate, hermesStatus: hermes.statusText(),
+    liveExperience: config.liveExperience, liveThinking: config.liveThinking, liveProactiveVideo: !!config.liveProactiveVideo, opencodeParent: !!config.opencodeParent, opencodeParentModel: config.opencodeParentModel || '', opencodeParentAgent: config.opencodeParentAgent || '', stealthMode: !!config.stealthMode, hermesHarness: !!config.hermesHarness, parentJobs: parent.jobsPanel(), liveOpen: liveCall.open, liveHeld: liveCall.heldState, parentModels: parent.modelsCache(), parentAgents: parent.agentNames(), speakerGate: !!config.speakerGate, hermesStatus: hermes.statusText(),
     liveTargetLanguage: isLiveTranslateLanguage(config.liveTargetLanguage) ? config.liveTargetLanguage : 'en',
     liveTargetLanguages: LIVE_TRANSLATE_LANGUAGES, liveEchoTargetLanguage: !!config.liveEchoTargetLanguage,
     liveVoice: config.liveExperience === 'translate'
@@ -3220,11 +3298,17 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   // Stealth text capture: the typed instruction runs with no UI shown; the busy cursor shows meanwhile.
   else if (m.type === 'stealth_submit' && config.stealthMode && typeof m.text === 'string' && m.text.trim()) {
     const text = m.text.trim().slice(0, 4000);
-    send({ type: 'stealth_busy', on: true });
-    enqueue(text).finally(() => send({ type: 'stealth_busy', on: false }));
+    stealthBusyOn();
+    if (voiceModeOf(config) === 'live') {
+      // Native in Gemini Live: open a call if needed and hand over the typed instruction as a text turn.
+      if (!liveCall.open) { liveCall.toggle().catch((e) => console.error('live', e)).finally(() => liveCall.news(text)); }
+      else liveCall.news(text);
+    } else {
+      enqueue(text).finally(() => stealthBusyOff());
+    }
   }
   // Trigger again while a stealth task runs: drop it wherever it is.
-  else if (m.type === 'stealth_abort' && config.stealthMode) { interruptQuietly('stealth'); send({ type: 'stealth_busy', on: false }); }
+  else if (m.type === 'stealth_abort' && config.stealthMode) { interruptQuietly('stealth'); if (liveCall.open) liveCall.hangUp('stealth'); stealthBusyOff(); }
   else if (m.type === 'live_toggle') { if (voiceModeOf(config) === 'live') { if (!liveCall.open) { interruptQuietly('live'); speech.stop(); } liveCall.toggle().catch((e) => console.error('live', e)); } }
   // The overlay's Esc in a call. No call to hang up (the sidecar respawned mid-call): still say closed, so Esc is let go.
   // Holding the highlight keys in Live: the call opens straight away, so she listens while the circle is drawn.

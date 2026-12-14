@@ -376,7 +376,7 @@ impl Voice {
     // A chord press outside Live mode. Stealth: arm invisible text capture (again cancels, while a task
     // runs it drops the task). Otherwise the usual take arming.
     fn chord_press(&mut self, now: f64) {
-        if self.stealth_mode && !self.live_mode {
+        if self.stealth_mode {
             if stealth::is_armed() {
                 stealth::cancel();
             } else if self.stealth_busy {
@@ -498,7 +498,7 @@ impl Voice {
                     // A tap opens/hangs up the call; a hold draws and sends the circle into it. Both start in Armed.
                     if chord && !prev && !self.blocked {
                         self.live_opened = false;
-                        self.arm(now); // Live's arm() doesn't open the Classic mic
+                        self.chord_press(now); // stealth arms capture instead of a call; otherwise Live's arm
                     } else if self.wake_allowed(now) {
                         self.start_wake(now);
                     }
@@ -515,7 +515,7 @@ impl Voice {
                     if chord && !prev && !self.blocked {
                         self.stop_wake();
                         self.live_opened = false;
-                        self.arm(now);
+                        self.chord_press(now);
                     } else if !self.wake_on || self.wake_hold {
                         self.stop_wake();
                     }

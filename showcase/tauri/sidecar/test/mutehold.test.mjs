@@ -73,4 +73,16 @@ const userSays = (text, done = true) => ({ serverContent: { inputTranscription: 
   call.hangUp('tap');
 }
 
+{ // The button path shares the same state machine: panel button + tray item toggle via setHeld.
+  const { readFileSync } = await import('node:fs');
+  const { fileURLToPath } = await import('node:url');
+  const rd = (p) => readFileSync(fileURLToPath(new URL(p, import.meta.url)), 'utf8');
+  const side = rd('../sidekick.mjs'), panel = rd('../../../panel/panel.js'), call = rd('../livecall.mjs');
+  assert.match(call, /setHeld: \(on\) => applyHeld\(on\)/, 'the call exposes the shared held toggle');
+  assert.match(side, /id === 'livemute'/, 'panel/tray mute action');
+  assert.match(side, /'Mute Jarvis'/, 'tray menu item');
+  assert.match(panel, /act\('livemute'\)/, 'panel mute button');
+  assert.match(panel, /liveHeld/, 'panel button reflects held state');
+}
+
 console.log('mute/hold tests: passed');

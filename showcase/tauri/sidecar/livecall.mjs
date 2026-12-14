@@ -120,6 +120,25 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
     ui({ kind: 'live', state: 'closed' });
   };
 
+  // Mute/hold state, shared by the voice commands ("mute"/"hold" → "Jarvis") and the Mute button
+  // (panel/tray): while held she produces no audio and runs no tools, across turns, until released.
+  const applyHeld = (on) => {
+    if (!!on === voiceHeld) return;
+    voiceHeld = !!on;
+    silenceTurn = voiceHeld;
+    if (voiceHeld) {
+      brain?.silence?.();
+      ui({ kind: 'speech', stop: true });
+      speechId = null;
+      endTurn();
+      log('voice_held', {});
+      ui({ kind: 'live', hint: 'Held — say Jarvis to resume' });
+    } else {
+      log('voice_unheld', {});
+      restoreListenHint();
+    }
+  };
+
   function onEvent(me, e) {
     if (me !== call) return; // a call already hung up
     switch (e.type) {
@@ -182,21 +201,8 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
             endTurn();
           }
           if (!isTranslate()) {
-            if (!voiceHeld && isMuteDirective(e.text)) {
-              voiceHeld = true;
-              silenceTurn = true;
-              brain?.silence?.();
-              ui({ kind: 'speech', stop: true });
-              speechId = null;
-              endTurn();
-              log('voice_held', {});
-              ui({ kind: 'live', hint: 'Held — say Jarvis to resume' });
-            } else if (voiceHeld && isUnholdDirective(e.text)) {
-              voiceHeld = false;
-              silenceTurn = false;
-              log('voice_unheld', {});
-              restoreListenHint();
-            }
+            if (!voiceHeld && isMuteDirective(e.text)) applyHeld(true);
+            else if (voiceHeld && isUnholdDirective(e.text)) applyHeld(false);
           }
           if (!e.done) ui({ kind: 'live', heard: e.text });
           return;
@@ -277,6 +283,8 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
 
   return {
     get open() { return !!brain || opening; },
+    get heldState() { return voiceHeld; },
+    setHeld: (on) => applyHeld(on),
     /** Whether a wake word may open a call now: none is open, and her last voice has had time to play out. */
     wakeOk() { return !brain && !opening && now() >= wakeAfter; },
     /** Opens the call, or hangs up the open one. */
