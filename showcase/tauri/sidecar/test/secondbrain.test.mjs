@@ -16,7 +16,7 @@ const K = await import('../skills.mjs');
 const { createTools, resolveAt } = await import('../tools.mjs');
 const { BLOCK, checkRead, checkWrite } = await import('../safety.mjs');
 
-assert.equal(B.desktopDir(HOME, { platform: 'win32', env: { JARVIS_DESKTOP_DIR: path.join(HOME, 'MyDesktop') } }), path.join(HOME, 'MyDesktop'), 'an explicit Desktop override wins over the Windows registry');
+assert.equal(B.desktopDir(HOME, { platform: 'win32', env: { JARVIS_DESKTOP_DIR: path.win32.join(HOME, 'MyDesktop') } }), path.win32.join(HOME, 'MyDesktop'), 'an explicit Desktop override wins over the Windows registry');
 
 const brain = path.join(HOME, 'SecondBrain');
 fs.mkdirSync(path.join(brain, '_context'), { recursive: true });
