@@ -9,7 +9,7 @@
 // The helper hears {type:'live_capture', on} (through send) to start and stop the call's mic.
 import { createAudioGate } from './audiogate.mjs';
 import { toolLog } from './safety.mjs';
-import { isSilenceDirective } from './nospeech.mjs';
+import { isMuteDirective, isSilenceDirective, isUnholdDirective } from './nospeech.mjs';
 
 const ERRORS = {
   key: 'Live mode needs a Gemini key. Add one on the Speaking page in Settings, or switch to Classic.',
@@ -58,6 +58,7 @@ const frameLevel = (data) => {
  */
 export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () => null, hangUpHint = '', newTurn = () => {}, log = () => {}, inkStarted = () => {}, onEnd = () => {}, isTranslate = () => false, holdMs = DRAW_HOLD_MS, cutIn = CUT_IN, now = Date.now }) {
   let brain = null, call = 0, capturing = false, opening = false, silenceTurn = false;
+  let voiceHeld = false; // "mute"/"hold": silent across turns until addressed by name again ("Jarvis")
   let ready = false, pending = []; // ready: the call is up; pending: crops waiting for it
   let quietMicMs = 0, quietMicShown = false, micMeterAt = -Infinity, lastPcmAt = 0;
   const audioGate = createAudioGate(); // echo/noise gate: her speaker output and room noise never reach Gemini
@@ -109,6 +110,7 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
   };
   const closed = () => {
     flushDraws();
+    voiceHeld = false; silenceTurn = false;
     ready = false; pending = [];
     capture(false);
     ui({ kind: 'speech', stop: true });
@@ -123,7 +125,7 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
     switch (e.type) {
       case 'turn':
         restoreListenHint();
-        silenceTurn = false;
+        silenceTurn = voiceHeld;
         stats.turns++;
         request = newTurn();
         return;
@@ -178,6 +180,23 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
             ui({ kind: 'speech', stop: true });
             speechId = null;
             endTurn();
+          }
+          if (!isTranslate()) {
+            if (!voiceHeld && isMuteDirective(e.text)) {
+              voiceHeld = true;
+              silenceTurn = true;
+              brain?.silence?.();
+              ui({ kind: 'speech', stop: true });
+              speechId = null;
+              endTurn();
+              log('voice_held', {});
+              ui({ kind: 'live', hint: 'Held — say Jarvis to resume' });
+            } else if (voiceHeld && isUnholdDirective(e.text)) {
+              voiceHeld = false;
+              silenceTurn = false;
+              log('voice_unheld', {});
+              restoreListenHint();
+            }
           }
           if (!e.done) ui({ kind: 'live', heard: e.text });
           return;

@@ -12,6 +12,23 @@ export function isSilenceDirective(text) {
     || /^i don't want you to\s+(?:talk|speak|respond|reply|answer)\b/.test(direct);
 }
 
+/** "mute" / "hold": put Jarvis on hold until addressed by name again (see isUnholdDirective). */
+export function isMuteDirective(text) {
+  const s = String(text ?? '').normalize('NFKC').toLowerCase().replace(/[’‘]/g, "'").trim();
+  const direct = s.replace(/^(?:hey\s+)?jarvis[\s,:-]*/, '').trim();
+  return /^(?:please\s+)?mute\b/.test(direct)
+    || /^(?:please\s+)?(?:go\s+)?on\s+hold\b/.test(direct)
+    || /^(?:please\s+)?hold(?:\s+on)?(?:\s*[,\.!?]|$)/.test(direct)
+    || /^put\s+yourself\s+on\s+hold\b/.test(direct);
+}
+
+/** Release from hold: addressed by name again (Jarvis), or an explicit unmute/unhold. */
+export function isUnholdDirective(text, wakeName = 'jarvis') {
+  const s = String(text ?? '').normalize('NFKC').toLowerCase();
+  const name = String(wakeName || 'jarvis').toLowerCase().replace(/[^a-z]/g, '');
+  return (name && new RegExp(`\\b(?:hey\\s+)?${name}\\b`).test(s)) || /\bun(?:mute|hold)\b/.test(s);
+}
+
 /** Buffers only a possible leading marker; normal replies stream immediately after a mismatch. */
 export class NoSpeechFilter {
   #state = 'pending';

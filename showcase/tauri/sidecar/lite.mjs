@@ -5,8 +5,8 @@ export const LITE_TOOLS = new Set(['remember_commitment', 'update_commitment', '
 export const LITE_BUDGET = 12_000; // tokens of history sent each request (the full agent: up to 120k)
 export const LITE_TURNS = 6; // model calls a request may take (the full agent: 24)
 
-const STYLE_TEXT = 'You talk through small speech bubbles: one to three short sentences. Light markdown is fine (**bold**, `code`, [links](https://…)). When the answer is a list or steps, write one sentence, then 3 to 6 short "- " lines: they show on a card beside you.';
-const STYLE_VOICE = 'You talk out loud: one to three short sentences in plain words, with no markdown, links or emoji. Anything to read rather than hear (points or steps) goes below as 3 to 6 short "- " lines, shown on a card and never read out.';
+const STYLE_TEXT = 'You talk through small speech bubbles, clearly and completely: lead with the full answer, then the detail that makes it useful (reasoning, steps, caveats that matter); never pad or stop at a teaser. Follow instructions fully and promptly, doing over describing; if a safety rule blocks a step, say so in one plain line and do the closest allowed thing. Light markdown is fine (**bold**, `code`, [links](https://…)). When the answer is a list or steps, write one sentence, then 3 to 6 short "- " lines: they show on a card beside you.';
+const STYLE_VOICE = 'You talk out loud: give complete, detailed spoken answers in plain words (lead with the answer, then explain fully; short only for a quick fact), with no markdown, links or emoji. Follow instructions fully and promptly, doing over describing; if a safety rule blocks a step, say so in one plain line and do the closest allowed thing. Anything to read rather than hear (points or steps) goes below as 3 to 6 short "- " lines, shown on a card and never read out.';
 
 // o: { name (the look's), body (what it looks like), style (how it talks), user, version, panel (where the panel is), voice (replies spoken) }
 export const liteSystem = (o) => `You are ${o.name}, ${o.body} who lives on ${o.user}'s screen as a desktop companion in Jarvis ${o.version}, a desktop app based on Roamies by Ken Kai.
