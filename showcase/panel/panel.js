@@ -807,9 +807,9 @@
     return [
       el('span', { className: 'px field' }, el('textarea', { id: 'pj-task', rows: 3, placeholder: 'The big job, complete and specific…', 'aria-label': 'Parent job task' })),
       field('pj-dir', 'Project folder (blank = working folder)'),
-      el('span', { className: 'px field' }, el('input', { type: 'text', id: 'pj-model', list: 'pj-models', placeholder: 'Model (provider/model, blank = default)', 'aria-label': 'Parent job model' })),
+      el('span', { className: 'px field' }, (() => { const n = el('input', { type: 'text', id: 'pj-model', placeholder: 'Model (provider/model, blank = default)', 'aria-label': 'Parent job model' }); n.setAttribute('list', 'pj-models'); return n; })()),
       el('datalist', { id: 'pj-models' }, ...(state.parentModels || []).map((m) => el('option', { value: m }))),
-      el('span', { className: 'px field' }, el('input', { type: 'text', id: 'pj-agent', list: 'pj-agents', placeholder: 'Agent (blank = default)', 'aria-label': 'Parent job agent' })),
+      el('span', { className: 'px field' }, (() => { const n = el('input', { type: 'text', id: 'pj-agent', placeholder: 'Agent (blank = default)', 'aria-label': 'Parent job agent' }); n.setAttribute('list', 'pj-agents'); return n; })()),
       el('datalist', { id: 'pj-agents' }, ...(state.parentAgents || []).map((a) => el('option', { value: a }))),
       field('pj-files', 'Attach files, comma-separated paths (optional)'),
       field('pj-session', 'Session to continue or fork (optional)'),

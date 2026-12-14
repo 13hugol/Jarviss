@@ -21,4 +21,6 @@ assert.match(side, /parentnew:/);
 assert.match(panel, /Parent jobs/);
 assert.match(panel, /New parent job/);
 assert.match(panel, /parentfollow:/);
+assert.ok(!/list: 'pj-/.test(panel), 'no read-only list prop through el() (it throws in strict mode and blanks the page)');
+assert.match(panel, /setAttribute\('list', 'pj-models'\)/);
 console.log('speaker gate wiring tests: passed');
