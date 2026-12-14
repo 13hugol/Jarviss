@@ -29,6 +29,11 @@ warn() { printf 'warning: %s\n' "$*" >&2; }
 die()  { printf 'error: %s\n' "$1" >&2; exit "${2:-1}"; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
+# Arch and derivatives (EndeavourOS, Manjaro, ...): /etc/os-release ID or ID_LIKE mentions arch.
+is_arch() {
+  [ -r /etc/os-release ] && grep -Eq '^(ID|ID_LIKE)=[^#]*\barch\b' /etc/os-release
+}
+
 usage() { sed -n '2,21p' "${BASH_SOURCE[0]:-$0}" 2>/dev/null | sed 's/^# \{0,1\}//' || true; }
 
 # Release asset names. Keep in step with the "Attach to a draft release" step in .github/workflows/release.yml.
@@ -104,7 +109,11 @@ Categories=Utility;
 EOF
 
   if ! ldconfig -p 2>/dev/null | grep -q 'libfuse\.so\.2'; then
-    warn "AppImages need FUSE 2 (libfuse2 / fuse-libs). If Jarvis doesn't start, install it with your package manager."
+    if is_arch; then
+      warn "AppImages need FUSE 2 (the fuse2 package on Arch). If Jarvis doesn't start, install it with: sudo pacman -S fuse2"
+    else
+      warn "AppImages need FUSE 2 (libfuse2 / fuse-libs). If Jarvis doesn't start, install it with your package manager."
+    fi
   fi
 
   if [ "$open" -eq 1 ]; then
@@ -151,6 +160,26 @@ main() {
   if [ -z "$url" ]; then
     if [ -n "$version" ]; then url="https://github.com/$repo/releases/download/$version/$name"
     else url="https://github.com/$repo/releases/latest/download/$name"
+    fi
+  fi
+
+  # Arch: prefer the native pacman package when the release has one; hand the user the
+  # pacman command instead of installing with sudo from here.
+  if [ "$os" = Linux ] && [ -z "${JARVIS_URL:-}" ] && is_arch; then
+    local pkg_url pkg_file
+    if [ -n "$version" ]; then pkg_url="https://github.com/$repo/releases/download/$version/Jarvis-linux-x64.pkg.tar.zst"
+    else pkg_url="https://github.com/$repo/releases/latest/download/Jarvis-linux-x64.pkg.tar.zst"
+    fi
+    if curl -fsI "$pkg_url" >/dev/null 2>&1; then
+      pkg_file="${XDG_DOWNLOAD_DIR:-$HOME/Downloads}/Jarvis-linux-x64.pkg.tar.zst"
+      mkdir -p "${XDG_DOWNLOAD_DIR:-$HOME/Downloads}"
+      say "Jarvis installer"
+      say "-> downloading $pkg_url"
+      curl -fL --progress-bar "$pkg_url" -o "$pkg_file" || die "download failed: $pkg_url" 1
+      say "Downloaded $pkg_file"
+      say "Install it with: sudo pacman -U $pkg_file"
+      say "(Wayland screenshots also want xdg-desktop-portal plus a backend such as xdg-desktop-portal-gtk.)"
+      exit 0
     fi
   fi
 

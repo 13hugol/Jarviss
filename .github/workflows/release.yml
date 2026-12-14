@@ -1,5 +1,6 @@
 # Release: tag a version (e.g. `git tag v0.2.0 && git push origin v0.2.0`) or run it by hand.
-# Builds a macOS DMG (Apple silicon and Intel), a Windows installer and the Linux beta (AppImage, .deb and .rpm), then
+# Builds a macOS DMG (Apple silicon and Intel), a Windows installer, the Linux beta (AppImage, .deb, .rpm and an
+# Arch pacman package), then
 # attaches them to a draft GitHub release for you to review and publish. The Linux leg is allowed to fail: the release
 # goes out for macOS and Windows either way, just without Linux files. CI (ci.yml) builds and tests on Linux, macOS and
 # Windows for every push and pull request.
@@ -328,6 +329,74 @@ jobs:
           [ ${#files[@]} -gt 0 ] || { echo "No installers were built"; exit 1; }
           printf 'Uploading %s\n' "${files[@]}"
           gh release upload "$TAG" "${files[@]}" --clobber
+
+  arch:
+    # Arch Linux package: build the deb layout the shell resolves resources against, then repackage that
+    # tree as a native pacman package. Allowed to fail like the Linux leg, and uploaded under the stable
+    # name Jarvis-linux-x64.pkg.tar.zst (see packaging/arch/PKGBUILD for the from-source version).
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    continue-on-error: true
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed git base-devel nodejs npm rust dpkg patchelf librsvg openssl webkit2gtk-4.1 gtk3 libappindicator-gtk3 alsa-lib libsecret libarchive zstd github-cli
+          rustup default stable 2>/dev/null || true
+      - name: Checkout
+        run: |
+          git clone --depth 1 --branch "${GITHUB_REF_NAME:-main}" "https://github.com/$GITHUB_REPOSITORY" src || git clone --depth 1 "https://github.com/$GITHUB_REPOSITORY" src
+      - name: Build the deb layout
+        working-directory: src/showcase/tauri
+        run: |
+          rm -rf dist && mkdir -p dist
+          cp ../desktop.html dist/
+          cp -R ../jarvis ../onboarding ../panel dist/
+          (cd sidecar && npm ci && ./bundle.sh)
+          (cd sidecar && bash ./fetch-node.sh)
+          mkdir -p src-tauri/binaries
+          cargo build --release --locked --manifest-path src-tauri/voice-win/Cargo.toml
+          cp "src-tauri/voice-win/target/release/jarvis-voice" "src-tauri/binaries/jarvis-voice-$(rustc -vV | sed -n 's/^host: //p')"
+          cargo install tauri-cli --version "^2" --locked
+          (cd src-tauri && cargo tauri build --bundles deb)
+      - name: Assemble and upload the pacman package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER=$(node -p "require('./src/showcase/tauri/src-tauri/tauri.conf.json').version")
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "$TAG" == v* ]]; then
+            [ "$TAG" = "v$VER" ] || { echo "::error::Tag $TAG doesn't match the version in tauri.conf.json ($VER)"; exit 1; }
+          else
+            TAG="v$VER"
+          fi
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --draft --title "Jarvis $TAG" || true
+          stage=$(mktemp -d)
+          deb=$(ls src/showcase/tauri/src-tauri/target/release/bundle/deb/*.deb | head -1)
+          bsdtar -xpf "$deb" -C "$stage"
+          cp src/packaging/arch/jarvis.install "$stage/.INSTALL"
+          {
+            printf 'pkgname = jarvis\n'
+            printf 'pkgver = %s-1\n' "$VER"
+            printf 'pkgrel = 1\n'
+            printf 'pkgdesc = Talk to your computer like Jarvis: sees your screen, points, draws, clicks and calls tools\n'
+            printf 'url = https://github.com/13hugol/Jarviss\n'
+            printf 'arch = x86_64\n'
+            printf 'license = AGPL-3.0-or-later\n'
+            printf 'depend = webkit2gtk-4.1\n'
+            printf 'depend = gtk3\n'
+            printf 'depend = libappindicator-gtk3\n'
+            printf 'depend = alsa-lib\n'
+            printf 'depend = xdg-utils\n'
+            printf 'depend = libsecret\n'
+          } > "$stage/.PKGINFO"
+          tar --zstd -cf Jarvis-linux-x64.pkg.tar.zst -C "$stage" .PKGINFO .INSTALL usr
+          gh release upload "$TAG" Jarvis-linux-x64.pkg.tar.zst --clobber
+          echo "Uploaded Jarvis-linux-x64.pkg.tar.zst"
 
   manifest:
     needs: build

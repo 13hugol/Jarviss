@@ -1,0 +1,52 @@
+# Maintainer: Bhugol Gautam <bhugol.gautam1@gmail.com>
+# Jarvis (github.com/13hugol/Jarviss) — a Tauri 2 desktop app: Rust shell in
+# showcase/tauri/src-tauri, Node sidecar in showcase/tauri/sidecar, voice helper in
+# showcase/tauri/src-tauri/voice-win. This package builds from source, bundles with
+# Tauri's deb builder (the layout the shell resolves its resources against), and
+# installs that tree natively under /usr.
+pkgname=jarvis
+epoch=
+pkgver=0.2.12
+pkgrel=1
+pkgdesc='Talk to your computer like Jarvis: sees your screen, points, draws, clicks and calls tools'
+arch=('x86_64')
+url='https://github.com/13hugol/Jarviss'
+license=('AGPL-3.0-or-later')
+depends=('webkit2gtk-4.1' 'gtk3' 'libappindicator-gtk3' 'alsa-lib' 'xdg-utils' 'libsecret')
+makedepends=('rust' 'cargo-tauri' 'nodejs' 'npm' 'dpkg' 'patchelf' 'librsvg' 'openssl' 'base-devel')
+# Optional at runtime: a screenshot portal backend for Wayland (xdg-desktop-portal +
+# xdg-desktop-portal-gnome/-kde/-wlr/-gtk), gnome-keyring or kwallet for saved keys.
+optdepends=('xdg-desktop-portal: screenshots on Wayland'
+            'xdg-desktop-portal-gtk: screenshots on Wayland (generic)'
+            'gnome-keyring: saved API keys on Linux'
+            'libsecret: saved API keys on Linux (secret-tool)')
+install=jarvis.install
+source=("$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "$srcdir/Jarviss-$pkgver/showcase/tauri"
+  # Web files into dist/, the sidecar bundle, the shipped Node runtime.
+  rm -rf dist && mkdir -p dist
+  cp ../desktop.html dist/
+  cp -R ../jarvis ../onboarding ../panel dist/
+  (cd sidecar && npm ci --ignore-scripts=false && ./bundle.sh)
+  (cd sidecar && bash ./fetch-node.sh)
+  # The voice helper (Parakeet speech, ALSA through PipeWire/Pulse).
+  mkdir -p src-tauri/binaries src-tauri/vcruntime
+  cargo build --release --locked \
+    --manifest-path src-tauri/voice-win/Cargo.toml \
+    --target "$(rustc -vV | sed -n 's/^host: //p')"
+  cp "src-tauri/voice-win/target/$(rustc -vV | sed -n 's/^host: //p')/release/jarvis-voice" \
+     "src-tauri/binaries/jarvis-voice-$(rustc -vV | sed -n 's/^host: //p')"
+  (cd src-tauri && cargo tauri build --bundles deb --locked)
+}
+
+package() {
+  cd "$srcdir/Jarviss-$pkgver/showcase/tauri"
+  local deb
+  deb=$(ls src-tauri/target/*/release/bundle/deb/*.deb | head -1)
+  # The deb's usr/ tree is the layout the shell resolves resources and helpers against
+  # (binaries beside the exe, sidecar under lib/<identifier>/), so install it as-is.
+  bsdtar -xpf "$deb" -C "$pkgdir"
+}

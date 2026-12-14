@@ -51,6 +51,16 @@ cd Jarviss/showcase/tauri
 - Windows: run `build.sh` in Git Bash (not PowerShell); in PowerShell use `npm.cmd`/`npx.cmd` instead of `npm`/`npx` (execution policy blocks the `.ps1` shims). The WebView2 runtime must be installed
 - Android APK only: JDK 21 + Android SDK 35 — see [`android/`](android/README.md)
 
+### Arch Linux (pacman package)
+
+Releases carry a native Arch package, `Jarvis-linux-x64.pkg.tar.zst`:
+
+```bash
+sudo pacman -U Jarvis-linux-x64.pkg.tar.zst  # from the release assets, or via get.sh below
+```
+
+Or build it from source with [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD) (`cd packaging/arch && makepkg -si`; needs `dpkg`, Rust, Node, `webkit2gtk-4.1`). Runtime deps: `webkit2gtk-4.1`, `gtk3`, `libappindicator-gtk3`, `alsa-lib`, `xdg-utils`, `libsecret`. For screenshots on Wayland, add `xdg-desktop-portal` plus a backend (`-gtk`, `-gnome`, `-kde` or `-wlr`); on Wayland there are no global hotkeys, so bind your compositor shortcut to `jarvis --talk`. The one-line installer above detects Arch and prefers this package.
+
 ### Android (standalone phone edition)
 
 [`android/`](android/README.md) is a standalone Jarvis for Android — Gemini Live voice on the phone itself (no PC needed): talk, hear replies, captions, camera vision, phone-screen sharing, and on-phone control (open apps, read the screen, tap, type) when you switch control on in Android Settings. Build the debug APK from that folder (needs JDK 21 + Android SDK 35); the same web app also installs from Chrome as a web app.
