@@ -108,10 +108,22 @@ fn to_overlays(app: &AppHandle, msg: &Value) {
         to_voice(app, &json!({ "cmd": "handoff" }));
     }
     let js = format!("window.__jarvisHost&&__jarvisHost({msg})");
+    // Speech plays in one window only: every overlay has a player, so broadcasting it made Jarvis speak
+    // once per monitor. The sidekick's overlay is the speaker; with none tracked, fall back to all.
+    let speech_only = msg.get("kind").and_then(Value::as_str) == Some("speech");
+    let sidekick_label = SIDEKICK_OVERLAY.lock().unwrap().clone();
     for (label, w) in app.webview_windows() {
-        if is_overlay(&label) {
-            let _ = w.eval(&js);
+        if !is_overlay(&label) {
+            continue;
         }
+        if speech_only {
+            if let Some(sl) = &sidekick_label {
+                if label != *sl {
+                    continue;
+                }
+            }
+        }
+        let _ = w.eval(&js);
     }
 }
 
