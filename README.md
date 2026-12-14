@@ -6,25 +6,23 @@
 
 <p><strong>Talk to your computer like Jarvis.</strong></p>
 
-<p>It sees your screen, points, draws, clicks and calls tools, all grounded in your second brain. Also now on Android as a standalone phone edition.</p>
+<p>By <a href="https://github.com/13hugol">Bhugol Gautam</a> — a desktop companion that sees your screen, points, draws, clicks and calls tools, all grounded in your second brain. This fork goes much further: deep <strong>Gemini 4 Live</strong> integration, <strong>proactive video</strong>, a <strong>stealth mode</strong>, an <strong>OpenCode parent</strong> for big jobs, a <strong>self-improving harness</strong>, speaker-verified wake word, and a <strong>standalone Android app</strong>.</p>
 
 <p>
-<img alt="Platforms" src="https://img.shields.io/badge/macOS%20%C2%B7%20Windows%20%C2%B7%20Linux-desktop-1f883d?style=flat-square">
+<img alt="Platforms" src="https://img.shields.io/badge/macOS%20%C2%B7%20Windows%20%C2%B7%20Linux%20%C2%B7%20Android-desktop-1f883d?style=flat-square">
 <img alt="Models" src="https://img.shields.io/badge/Gemini%20%C2%B7%20Claude%20%C2%B7%20ChatGPT%20%C2%B7%20local-models-d97757?style=flat-square">
 <img alt="License" src="https://img.shields.io/badge/license-AGPL--3.0-0969da?style=flat-square">
 </p>
 
-<p>⭐ Star it · <a href="https://www.skool.com/erictech">Join the community →</a></p>
+<p>Built on <a href="https://github.com/EricTechPro/jarvis">Eric Tech's Jarvis</a>, itself based on <a href="https://github.com/KenKaiii/Roamies">Roamies</a> by Ken Kai. Maintained by Bhugol Gautam at <a href="https://github.com/13hugol/Jarviss">13hugol/Jarviss</a>.</p>
 
-<p>🎤 DevFest Vancouver 2026 talk: <a href="slides/Gemini%20Live%20Agents.pdf"><strong>Gemini Live Agents slides (PDF)</strong></a> · <a href="slides/">deck folder</a></p>
-
-<p><a href="#install">Install</a> · <a href="#android-standalone-phone-edition">Android</a> · <a href="#how-it-works">How it works</a> · <a href="#second-brain">Second brain</a> · <a href="#models">Models</a> · <a href="#safety">Safety</a></p>
+<p><a href="#install">Install</a> · <a href="#android-standalone-phone-edition">Android</a> · <a href="#whats-in-this-fork">What's new here</a> · <a href="#how-it-works">How it works</a> · <a href="#second-brain">Second brain</a> · <a href="#models">Models</a> · <a href="#safety">Safety</a></p>
 
 </div>
 
 ## Install
 
-The one-liners below install the latest **upstream** release (EricTechPro/jarvis). For this fork's additions (Android, stealth mode, OpenCode parent), build from source below.
+The one-line installers below install the latest **upstream** release (EricTechPro/jarvis). For this fork's additions — Android, stealth mode, the OpenCode parent, the self-improving harness — build from source:
 
 macOS and Linux:
 
@@ -38,7 +36,7 @@ Windows (PowerShell):
 curl.exe -fsSL https://raw.githubusercontent.com/EricTechPro/jarvis/main/get.ps1 | powershell -NoProfile -ExecutionPolicy Bypass -Command -
 ```
 
-Build from source instead:
+Build from source instead (this fork):
 
 ```bash
 git clone https://github.com/13hugol/Jarviss.git
@@ -48,7 +46,7 @@ cd Jarviss/showcase/tauri
 ```
 
 - Needs Rust, Node.js 22+, [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/)
-- Windows: run `build.sh` in Git Bash (not PowerShell); in PowerShell use `npm.cmd`/`npx.cmd` instead of `npm`/`npx` (execution policy blocks the `.ps1` shims). The WebView2 runtime must be installed
+- Windows: run `build.sh` in Git Bash (not PowerShell); in PowerShell use `npm.cmd`/`npx.cmd` instead of `npm`/`npx`. The WebView2 runtime must be installed.
 - Android APK only: JDK 21 + Android SDK 35 — see [`android/`](android/README.md)
 
 ### Arch Linux (pacman package)
@@ -56,22 +54,50 @@ cd Jarviss/showcase/tauri
 Releases carry a native Arch package, `Jarvis-linux-x64.pkg.tar.zst`:
 
 ```bash
-sudo pacman -U Jarvis-linux-x64.pkg.tar.zst  # from the release assets, or via get.sh below
+sudo pacman -U Jarvis-linux-x64.pkg.tar.zst
 ```
 
-Or build it from source with [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD) (`cd packaging/arch && makepkg -si`; needs `dpkg`, Rust, Node, `webkit2gtk-4.1`). Runtime deps: `webkit2gtk-4.1`, `gtk3`, `libappindicator-gtk3`, `alsa-lib`, `xdg-utils`, `libsecret`. For screenshots on Wayland, add `xdg-desktop-portal` plus a backend (`-gtk`, `-gnome`, `-kde` or `-wlr`); on Wayland there are no global hotkeys, so bind your compositor shortcut to `jarvis --talk`. The one-line installer above detects Arch and prefers this package.
+Or build it from source with [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD) (`cd packaging/arch && makepkg -si`). Runtime deps: `webkit2gtk-4.1`, `gtk3`, `libappindicator-gtk3`, `alsa-lib`, `xdg-utils`, `libsecret`. For screenshots on Wayland, add `xdg-desktop-portal` plus a backend; bind `jarvis --talk` to a shortcut since Wayland has no global hotkeys. The one-line installer above detects Arch and prefers this package.
 
 ### Android (standalone phone edition)
 
-[`android/`](android/README.md) is a standalone Jarvis for Android — Gemini Live voice on the phone itself (no PC needed): talk, hear replies, captions, camera vision, phone-screen sharing, and on-phone control (open apps, read the screen, tap, type) when you switch control on in Android Settings. Build the debug APK from that folder (needs JDK 21 + Android SDK 35); the same web app also installs from Chrome as a web app.
+[`android/`](android/README.md) is a standalone Jarvis for Android — Gemini Live voice on the phone itself, no PC needed: talk, hear replies, captions, camera vision, phone-screen sharing, and on-phone control (open apps, read the screen, tap, type) when you switch control on in Android Settings. Build the debug APK from that folder, or use the same web app from Chrome as an installable web app.
 
-### What this fork adds
+## What's in this fork
 
-- **Gemini 4 Live, fully wired**: `gemini-4-live` is the default Live model, with explicit turn coverage, thinking levels (Minimal/Low/Medium/High), VAD tuning (`liveVad`), session resumption, and a mic gate that silences speaker bleed and steady room noise while keeping barge-in.
-- **Proactive video**: the opt-in continuous screen feed (1 fps, high media resolution) with proactivity enabled on Gemini 4 Live; Windows screenshots now capture the full virtual desktop (every monitor in one frame).
-- **Stealth mode** (Settings → Speaking): proactive feed forced on, actions auto-approved with no prompts — hard safety blocks still refuse, and every tool decision leaves a tiny trace in the log.
-- **OpenCode parent**: hand big jobs to a headless OpenCode parent (`delegate_opencode`, off unless you switch it on): any model/agent/variant, attached files, session follow-ups and forks, git worktrees, status/cancel, results back as news.
-- **Windows fixes**: the safety suite no longer aborts on symlink-less Windows, and a from-source build gets working Live screen capture on Windows.
+Everything below was added by Bhugol Gautam on top of upstream Jarvis. Upstream's core (the shell, second brain, Classic voice, background agents) is credited at the bottom.
+
+### Gemini 4 Live, fully wired
+
+`gemini-4-live` is the default Live model, with explicit turn coverage, session resumption with automatic reconnect, context-window compression, mid-session instruction/tool updates, input/output/interim transcription, barge-in, tool cancellation, thought summaries (never spoken), and configurable reasoning depth: **Minimal** (fast default), **Low**, **Medium**, **High**. The full 2,000+ voice catalog works, including replicated voices. Live Translate (`gemini-4-live-translate`) is built in too.
+
+### Proactive video
+
+With **Continuous proactive screen feed** on, Jarvis streams screen frames (up to 1 fps, high media resolution) during a Live call and may speak up, unprompted, when a meaningful screen change needs attention — Gemini 4 Live watchfulness, handled safely: background speech never gets an answer, and a direct "stay quiet" always wins. On Windows, screenshots capture the full virtual desktop (every monitor in one frame, on ask and in the feed).
+
+### Stealth mode
+
+Settings → Speaking → **Stealth mode**: proactive video forced on, actions taken automatically with no approval windows — ideal for hands-off practice drills and demos. Hard safety blocks (secrets, read-only `_raw`, dangerous commands) still refuse, and every tool decision leaves a tiny trace in the log.
+
+### OpenCode parent
+
+Hand big, long-running coding jobs to a headless OpenCode parent (`delegate_opencode`), only when you switch it on — Jarvis only calls it for large multi-step work. Any model, agent or variant; attached files; session continue/fork; git worktrees; custom timeouts; persistent defaults. Results come back as news, and subagents get the same tools. The panel's **Parent jobs** section shows live cards (status, activity, result), cancel/clear/follow-up controls, and a complete new-job form.
+
+### Animated overlay cards (`show_ui`)
+
+Jarvis can put anything on screen beside itself in an animated card — a plan, a checklist, progress, a result — with springs, a progress bar, and tone colors, using the same live system as the agent trail cards. Parent jobs drive it automatically; `show_ui` lets Jarvis show arbitrary content whenever a visual beats only speaking.
+
+### Self-improving harness (Hermes-style)
+
+An opt-in learning loop after Nous Research's Hermes Agent: episodes are recorded per turn, a background reflection every few turns distils lessons into memory facts and reusable skills (through the same safety-checked stores), proposals can be gated behind approval, and a weekly curator archives stale agent-taught skills. Off by default; toggle it in Settings → Speaking.
+
+### Voice that behaves
+
+- **Mic audio gate**: while Jarvis speaks, speaker bleed is silenced unless you are clearly louder than her recent output — she never hears herself — plus an adaptive noise floor that gates steady room noise. Barge-in still works.
+- **Quiet wake word**: a ~5 dB margin and AGC on wake segments, so a soft "Hey Jarvis" across the room is heard. Inside a call, addressing still requires your wake name.
+- **Voice match only** (speaker-verified wake): the first few successful wakes enroll your voice (WeSpeaker embeddings, hash-checked model download), then wake phrases from other voices are ignored. Fails open on any error.
+- **Mute / hold**: say "mute" or "hold" and Jarvis goes completely silent — no audio, no acknowledgement — until you say "Jarvis" again. Native Gemini Live guidance plus a local guard; no extra TTS or voice detection.
+- **Extremely detailed, super obedient**: full, thorough answers by default in Classic, lite and Live, and a standing directive to follow your instructions fully and promptly — do over describe, closest allowed alternative when a safety rule blocks.
 
 ## How it works
 
@@ -111,6 +137,7 @@ your-notes/
 ```
 
 - Every chat starts with your `AGENTS.md`
+- Past conversations are searchable too (`search_chats`)
 
 ## Shortcuts
 
@@ -122,6 +149,8 @@ highlight  ⌃ + ⌘        (Mac: hold and circle)
 type       ⌥ + ⌘        Ctrl + Shift
 show       ⌃ + ⌥ + S    Ctrl + Shift + S
 ```
+
+On Wayland there are no global hotkeys: bind `jarvis --talk` to a shortcut instead.
 
 ## Models
 
@@ -138,6 +167,7 @@ show       ⌃ + ⌥ + S    Ctrl + Shift + S
 - Local models need vision, tool calls, **32k+ context**
 - Gemini 4 Live reasoning above Minimal (Low/Medium/High) needs a billing-enabled key for tool calls; on free keys they may never fire above Minimal — Minimal always works
 - Live Translate uses its own model (`gemini-4-live-translate`)
+- The OpenCode parent can run any model you have configured in OpenCode
 
 ## Safety
 
@@ -156,6 +186,7 @@ Risky things start off. Defaults:
 - Data goes only to the model you pick ([PRIVACY.md](PRIVACY.md))
 - Stealth mode skips the ask-first step only: Block-level safety rules (secrets, read-only `_raw`, dangerous commands) still stop actions, and each acted tool call is traced in the log
 - The OpenCode parent runs with full OpenCode permissions (`--auto`) in its chosen folder; it only starts when the parent toggle and Allow actions are both on
+- On Android, control (accessibility) and screen sharing need your explicit Android grants; screen sharing asks permission each time
 
 ## Settings
 
@@ -165,14 +196,13 @@ Risky things start off. Defaults:
 
 ## Credits
 
-- Based on [Roamies](https://github.com/KenKaiii/Roamies) by Ken Kai
-- Agent: Ken Kai's [gg-framework](https://github.com/KenKaiii/gg-framework)
-- Modified by Eric Tech, 2026-11-22: renamed, second brain, updater off
-- Fork additions by **Bhugol Gautam ([@13hugol](https://github.com/13hugol))**, 2026: Gemini 4 Live thinking levels, turn coverage and VAD tuning, proactive video end to end on Windows, stealth mode with decision tracing, the OpenCode parent delegate, full-virtual-desktop screenshots, the PC mic echo/noise gate, and the standalone Android app with on-phone control
-- Maintained as [13hugol/Jarviss](https://github.com/13hugol/Jarviss)
+- **This fork — Bhugol Gautam ([@13hugol](https://github.com/13hugol)), 2026**: Gemini 4 Live thinking levels, turn coverage and VAD tuning; proactive video end to end on Windows (including rebuilding the Windows voice helper); stealth mode with decision tracing; the OpenCode parent (any model/agent/variant, files, sessions, worktrees) with its panel UI; animated overlay cards and `show_ui`; the Hermes-style self-improving harness; full-virtual-desktop screenshots; the PC mic echo/noise gate; quiet-wake sensitivity with AGC; speaker-verified wake gating; mute/hold; extremely detailed, obedient replies; the standalone Android app with on-phone control; the Arch pacman package and PKGBUILD; and the Windows build fixes that make Live work at all on this platform.
+- Based on [Eric Tech's Jarvis](https://github.com/EricTechPro/jarvis) (2026-11-22): renamed from Roamies, second brain, updater off
+- Based on [Roamies](https://github.com/KenKaiii/Roamies) by Ken Kai; agent framework: Ken Kai's [gg-framework](https://github.com/KenKaiii/gg-framework)
 - License: [AGPL-3.0](LICENSE). Share source if you ship changes
 - Other licenses: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+- Maintained as [13hugol/Jarviss](https://github.com/13hugol/Jarviss)
 
 <sub>Art by Ken Kai. Not affiliated with Marvel, Disney or Valve. [Takedown request](https://github.com/EricTechPro/jarvis/issues)</sub>
 
-<p align="center"><sub>Made by Eric Tech · Fork additions by Bhugol Gautam</sub></p>
+<p align="center"><sub>Built and extended by Bhugol Gautam · Based on Jarvis by Eric Tech · Roamies by Ken Kai</sub></p>
