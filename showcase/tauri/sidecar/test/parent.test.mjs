@@ -153,4 +153,44 @@ assert.match(resolveOpencodeBin({ env: { LOCALAPPDATA: 'C:\\Users\\sam\\AppData\
   fs.rmSync(home, { recursive: true, force: true });
 }
 
+{ // Panel surface: jobsPanel carries tail + age; clear only finished; followUp rides the job's session/dir/model.
+  const { parent, tools, spawned } = setup();
+  await tools.delegate_opencode.execute({ task: 'panel job', model: 'opencode/x' });
+  const c1 = spawned[0].c;
+  send(c1, { type: 'step_start', sessionID: 'ses_panel', part: { type: 'step-start' } });
+  send(c1, { type: 'tool_use', sessionID: 'ses_panel', part: { type: 'tool', tool: 'bash' } });
+  await tick();
+  c1.emit('close', 0);
+  await tick();
+  const panel = parent.jobsPanel();
+  assert.equal(panel.length, 1);
+  assert.equal(panel[0].status, 'done');
+  assert.ok(panel[0].ageSec >= 0);
+  assert.ok(panel[0].tail.some((l) => l.includes('bash')));
+  const j2 = await parent.followUp('oc1', 'and this too');
+  assert.equal(j2.id, 'oc2');
+  assert.ok(spawned[1].args.includes('--session'));
+  assert.ok(spawned[1].args.includes('ses_panel'));
+  assert.ok(spawned[1].args.includes('opencode/x'));
+  assert.equal(parent.clearJob('oc2'), false, 'running jobs cannot be cleared');
+  assert.equal(parent.clearJob('oc1'), true);
+  assert.equal(parent.clearFinished(), 0, 'oc2 still running');
+}
+
+{ // Models cache + agent names from config dirs.
+  const { parent, spawned } = setup();
+  const p = parent.refreshModels();
+  spawned[0].c.stdout.write('opencode/big-pickle\nanthropic/claude-x\n');
+  spawned[0].c.emit('close', 0);
+  assert.deepEqual(await p, ['opencode/big-pickle', 'anthropic/claude-x']);
+  assert.deepEqual(parent.modelsCache(), ['opencode/big-pickle', 'anthropic/claude-x']);
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'parent-panel-home-'));
+  fs.mkdirSync(path.join(home, '.config', 'opencode', 'agent'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.config', 'opencode', 'agent', 'reviewer.md'), 'x');
+  const withHome = setup({ home });
+  assert.ok(withHome.parent.agentNames().includes('reviewer'));
+  assert.ok(withHome.parent.agentNames().includes('build'));
+  fs.rmSync(home, { recursive: true, force: true });
+}
+
 console.log('parent tests: passed');

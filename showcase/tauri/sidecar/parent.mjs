@@ -39,15 +39,15 @@ const expandDir = (dir, home) => path.resolve(dir.startsWith('~') ? path.join(ho
  * parentOn/allowActions: gates read live. notify(text): a finished job's news (framed by the caller).
  * defaultDir: where a job runs when no directory is given. spawnImpl/killTree/resolveBin are seam for tests.
  */
-export function createParent({ parentOn = () => false, allowActions = () => false, notify = () => {}, log = () => {}, userName = 'the user', defaultDir = () => os.homedir(), modelDefault = () => '', agentDefault = () => '', spawnImpl = spawn, killTree = killTreeDefault, resolveBin = resolveOpencodeBin, timeoutMs = PARENT_TIMEOUT_MS, now = Date.now, home = os.homedir() } = {}) {
+export function createParent({ parentOn = () => false, allowActions = () => false, notify = () => {}, log = () => {}, onProgress = () => {}, userName = 'the user', defaultDir = () => os.homedir(), modelDefault = () => '', agentDefault = () => '', spawnImpl = spawn, killTree = killTreeDefault, resolveBin = resolveOpencodeBin, timeoutMs = PARENT_TIMEOUT_MS, now = Date.now, home = os.homedir() } = {}) {
   const jobs = new Map();
-  let seq = 0;
+  let seq = 0, modelsCache = null, modelsAt = 0, lastProgress = 0;
 
   const view = (j) => ({
     id: j.id, status: j.status, task: clip(j.task, 120), dir: j.dir, session: j.session || null,
     ...(j.model ? { model: j.model } : {}), ...(j.agent ? { agent: j.agent } : {}),
-    ageMin: Math.round(((j.endedAt || now()) - j.startedAt) / 60000), steps: j.steps,
-    ...(j.status === 'done' && j.result ? { result: j.result } : {}),
+    ageMin: Math.round(((j.endedAt || now()) - j.startedAt) / 60000), ageSec: Math.round(((j.endedAt || now()) - j.startedAt) / 1000), steps: j.steps,
+    ...(j.status === 'done' && j.result ? { result: j.result, resultShort: clip(j.result, 800) } : {}),
     ...(j.error ? { error: j.error } : {}),
   });
   const tailLine = (j, s) => { j.tail.push(clip(s, 200)); if (j.tail.length > TAIL_MAX) j.tail.splice(0, j.tail.length - TAIL_MAX); };
@@ -80,6 +80,8 @@ export function createParent({ parentOn = () => false, allowActions = () => fals
     else if (ev.type === 'tool_use') tailLine(j, `tool: ${part.tool || 'tool'}`);
     else if (ev.type === 'error') j.error = clip(part.message || ev.error?.data?.message || ev.error?.message || 'the parent agent reported an error', 300);
     else if (ev.type === 'step_finish' && part.reason === 'error') j.error = j.error || 'the parent agent stopped with an error';
+    const t = now();
+    if (t - lastProgress > 2000) { lastProgress = t; try { onProgress(j.id); } catch {} }
   }
 
   async function start({ task, directory, session, model, variant, agent, files, fork, worktree, continueLast, thinking, archived, title, timeoutMin }) {
@@ -156,6 +158,26 @@ export function createParent({ parentOn = () => false, allowActions = () => fals
   }
 
   const age = (j) => { const m = Math.round(((j.endedAt || now()) - j.startedAt) / 60000); return m < 1 ? 'under a minute' : `${m} min`; };
+  const agentNamesSync = (baseDir) => {
+    const names = new Set(['build', 'plan', 'general', 'explore']);
+    for (const d of [path.join(home, '.config', 'opencode', 'agent'), path.join(home, '.config', 'opencode', 'agents'), path.join(baseDir, '.opencode', 'agent'), path.join(baseDir, '.opencode', 'agents')]) {
+      try { for (const f of fs.readdirSync(d)) if (f.endsWith('.md')) names.add(f.slice(0, -3)); } catch {}
+    }
+    for (const cfg of [path.join(home, '.config', 'opencode', 'opencode.json'), path.join(home, '.config', 'opencode', 'opencode.jsonc')]) {
+      try { const j = JSON.parse(fs.readFileSync(cfg, 'utf8')); for (const n of Object.keys(j.agent ?? {})) names.add(n); } catch {}
+    }
+    return [...names];
+  };
+  const refreshModels = async () => {
+    if (modelsCache && now() - modelsAt < 5 * 60_000) return modelsCache;
+    const out = await listCli(['models'], defaultDir());
+    modelsCache = out.split('\n').map((l) => l.trim()).filter(Boolean);
+    modelsAt = now();
+    return modelsCache;
+  };
+  const clearJob = (id) => { const j = jobs.get(String(id)); if (!j || j.status === 'running') return false; jobs.delete(String(id)); return true; };
+  const clearFinished = () => { let n = 0; for (const [id, j] of jobs) if (j.status !== 'running') { jobs.delete(id); n++; } return n; };
+  const followUp = async (id, task) => { const j = jobs.get(String(id)); if (!j) throw new Error(`No parent job ${id}.`); return start({ task, directory: j.dir, session: j.session || undefined, model: j.model || undefined, agent: j.agent || undefined }); };
   // A short read-only CLI listing (models, sessions), collected to text; stderr rides along only on failure.
   const listCli = (args, cwd, ms = 30_000) => new Promise((resolve, reject) => {
     let child;
@@ -219,14 +241,7 @@ export function createParent({ parentOn = () => false, allowActions = () => fals
       parameters: z.object({ directory: z.string().max(500).optional() }),
       execute: async ({ directory }) => {
         const base = directory ? expandDir(String(directory), home) : defaultDir();
-        const names = new Set(['build', 'plan', 'general', 'explore']);
-        for (const d of [path.join(home, '.config', 'opencode', 'agent'), path.join(home, '.config', 'opencode', 'agents'), path.join(base, '.opencode', 'agent'), path.join(base, '.opencode', 'agents')]) {
-          for (const f of await fs.promises.readdir(d).catch(() => [])) if (f.endsWith('.md')) names.add(f.slice(0, -3));
-        }
-        for (const cfg of [path.join(home, '.config', 'opencode', 'opencode.json'), path.join(home, '.config', 'opencode', 'opencode.jsonc')]) {
-          try { const j = JSON.parse(await fs.promises.readFile(cfg, 'utf8')); for (const n of Object.keys(j.agent ?? {})) names.add(n); } catch {}
-        }
-        return `Parent agents: ${[...names].join(', ')}. Built-ins: build, plan (primary), general, explore (subagents); the rest come from OpenCode config or project .opencode/agent files.`;
+        return `Parent agents: ${agentNamesSync(base).join(', ')}. Built-ins: build, plan (primary), general, explore (subagents); the rest come from OpenCode config or project .opencode/agent files.`;
       },
     },
     {
@@ -248,6 +263,15 @@ export function createParent({ parentOn = () => false, allowActions = () => fals
     tools,
     get: (id) => (get(id) ? view(get(id)) : null),
     list: () => [...jobs.values()].map(view),
+    jobsPanel: () => [...jobs.values()].map((j) => ({ ...view(j), tail: j.tail.slice(-6) })),
+    agentNames: () => agentNamesSync(defaultDir()),
+    refreshModels,
+    modelsCache: () => modelsCache || [],
+    cancelJob: stop,
+    clearJob,
+    clearFinished,
+    followUp,
+    startJob: start,
     stopAll: () => { for (const j of jobs.values()) if (j.status === 'running') { j.cancelled = true; killTree(j.child); finish(j, null); } },
   };
 }

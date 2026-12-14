@@ -785,9 +785,10 @@ let turnImage = null; // the picture sent with the request being answered, for s
 const skillsUsed = new Set(); // skills followed during the request being answered (the learning pass may improve one)
 const agents = createAgents({
   fork, ui, root: agentsRoot(), userName, runner: fileURLToPath(new URL('./agentrun.mjs', import.meta.url)),
-  safety: { checkRead, checkWrite: (p, h, o = {}) => checkWrite(p, h, { ...o, readOnly: rawDirs() }), checkOpen, checkLink }, log: (kind, data) => { logLine(kind, data); if (kind === 'agent_end') panel(); }, // a scheduled job's row shows how its run went
+  safety: { checkRead, checkWrite: (p, h, o = {}) => checkWrite(p, h, { ...o, readOnly: rawDirs() }), checkOpen, checkLink }, log: (kind, data) => { logLine(kind, data); if (kind === 'agent_end') panel(); },
+  parentNews: (text) => { const framed = `(System, not ${userName}: news from a background agent's parent job (OpenCode). Tell ${userName} briefly what it did or found; don't repeat it word for word.)\n${text}`; if (liveCall.open) liveCall.news(framed); else enqueue(framed, { news: [] }); }, // a scheduled job's row shows how its run went
   config: {
-    model: agentModel, subagent: (name) => { const s = config.subagents ? findSubagent(name, crewNow()) : null; return s ? { id: s.id, label: s.label, type: s.type, role: s.role, spec: s.spec.spec, slot: s.slot } : null; }, userWords: () => turnWords, openUrl: (u) => openUrl(u), creds: (m) => credsFor(m.provider, m.model), allowActions: () => !!config.allowActions || !!config.stealthMode, skipAllow: () => !!config.stealthMode || (!!config.allowActions && !!config.skipAllow), readOnly: rawDirs, image: () => turnImage,
+    model: agentModel, subagent: (name) => { const s = config.subagents ? findSubagent(name, crewNow()) : null; return s ? { id: s.id, label: s.label, type: s.type, role: s.role, spec: s.spec.spec, slot: s.slot } : null; }, userWords: () => turnWords, openUrl: (u) => openUrl(u), creds: (m) => credsFor(m.provider, m.model), allowActions: () => !!config.allowActions || !!config.stealthMode, skipAllow: () => !!config.stealthMode || (!!config.allowActions && !!config.skipAllow), parentOn: () => !!config.opencodeParent, hermesHarness: () => !!config.hermesHarness, stealth: () => !!config.stealthMode, readOnly: rawDirs, image: () => turnImage,
     open: (p) => (process.platform === 'win32' ? winOpen(p) : new Promise((r) => execFile(MAC ? 'open' : 'xdg-open', [p], () => r()))),
     reveal: async (p) => reveal(p),
   },
@@ -802,6 +803,7 @@ const parent = createParent({
   allowActions: () => !!config.allowActions || !!config.stealthMode,
   userName,
   log: (kind, data) => logLine(kind, data),
+  onProgress: () => { if (panelOpen) panel(); },
   defaultDir: () => brainDir() || WORKDIR,
   notify: (text) => {
     const framed = `(System, not ${userName}: news from your parent agent (OpenCode). Tell ${userName} in one or two short sentences what it did or found; don't repeat it word for word.)\n${text}`;
@@ -2495,7 +2497,7 @@ function panelState() {
     voiceMode: voiceModeOf(config), replies: VOICE_ON() ? 'voice' : 'text', tts: tts().id, fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
     fishModel: config.fishModel, fishModels: FISH_CHOICES, fishFree: tts().id === 'fish' && speech.on && speech.model.endsWith('-free'),
     geminiVoice: geminiVoice(), geminiVoices: GEMINI_VOICES, geminiShared: ttsKeys.gemini === 'shared',
-    liveExperience: config.liveExperience, liveThinking: config.liveThinking, liveProactiveVideo: !!config.liveProactiveVideo, opencodeParent: !!config.opencodeParent, opencodeParentModel: config.opencodeParentModel || '', opencodeParentAgent: config.opencodeParentAgent || '', stealthMode: !!config.stealthMode, hermesHarness: !!config.hermesHarness, speakerGate: !!config.speakerGate, hermesStatus: hermes.statusText(),
+    liveExperience: config.liveExperience, liveThinking: config.liveThinking, liveProactiveVideo: !!config.liveProactiveVideo, opencodeParent: !!config.opencodeParent, opencodeParentModel: config.opencodeParentModel || '', opencodeParentAgent: config.opencodeParentAgent || '', stealthMode: !!config.stealthMode, hermesHarness: !!config.hermesHarness, parentJobs: parent.jobsPanel(), parentModels: parent.modelsCache(), parentAgents: parent.agentNames(), speakerGate: !!config.speakerGate, hermesStatus: hermes.statusText(),
     liveTargetLanguage: isLiveTranslateLanguage(config.liveTargetLanguage) ? config.liveTargetLanguage : 'en',
     liveTargetLanguages: LIVE_TRANSLATE_LANGUAGES, liveEchoTargetLanguage: !!config.liveEchoTargetLanguage,
     liveVoice: config.liveExperience === 'translate' ? (config.liveVoice && !/^voice(?:key)?_/i.test(config.liveVoice) ? config.liveVoice : null) : liveVoiceOf(config, geminiVoice()),
@@ -2771,6 +2773,18 @@ async function onMenu(id, via) {
   else if (id === 'stealthmode') { config.stealthMode = !config.stealthMode; if (config.stealthMode) config.liveProactiveVideo = true; saveConfig(); syncLiveVideo(liveCall.open); menu(); }
   else if (id === 'hermesself') { config.hermesHarness = !config.hermesHarness; saveConfig(); menu(); }
   else if (id === 'speakergate') { config.speakerGate = !config.speakerGate; saveConfig(); if (config.speakerGate) ensureSpeakerModel(); voiceConfig(); menu(); }
+  else if (id.startsWith('parentcancel:')) { parent.cancelJob(id.slice(13)); panel(); }
+  else if (id.startsWith('parentclear:')) { parent.clearJob(id.slice(12)); panel(); }
+  else if (id === 'parentcleardone') { parent.clearFinished(); panel(); }
+  else if (id.startsWith('parentfollow:')) {
+    const rest = id.slice(13), sep = rest.indexOf(':');
+    try { const j = await parent.followUp(rest.slice(0, sep), decodeURIComponent(rest.slice(sep + 1))); panelNote(`Parent job ${j.id} started.`, false); } catch (e) { panelNote(String(e?.message ?? e).slice(0, 160), true); }
+    panel();
+  }
+  else if (id.startsWith('parentnew:')) {
+    try { const j = await parent.startJob(JSON.parse(decodeURIComponent(id.slice(10)))); panelNote(`Parent job ${j.id} started.`, false); } catch (e) { panelNote(String(e?.message ?? e).slice(0, 160), true); }
+    panel();
+  }
   else if (id.startsWith('parentmodel:')) { config.opencodeParentModel = id.slice(id.indexOf(':') + 1).trim().slice(0, 120); saveConfig(); menu(); }
   else if (id.startsWith('parentagent:')) { config.opencodeParentAgent = id.slice(id.indexOf(':') + 1).trim().slice(0, 80); saveConfig(); menu(); }
   else if (id === 'livevoices_refresh') refreshLiveVoices();
@@ -3060,7 +3074,7 @@ function obState() {
     replies: VOICE_ON() ? 'voice' : 'text', // voice only when it can really speak: a service picked without its key yet shows as text
     tts: tts().id, fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
     geminiVoice: geminiVoice(), geminiVoices: GEMINI_VOICES, geminiShared: ttsKeys.gemini === 'shared',
-    liveExperience: config.liveExperience, liveThinking: config.liveThinking, liveProactiveVideo: !!config.liveProactiveVideo, opencodeParent: !!config.opencodeParent, opencodeParentModel: config.opencodeParentModel || '', opencodeParentAgent: config.opencodeParentAgent || '', stealthMode: !!config.stealthMode, hermesHarness: !!config.hermesHarness, speakerGate: !!config.speakerGate, hermesStatus: hermes.statusText(),
+    liveExperience: config.liveExperience, liveThinking: config.liveThinking, liveProactiveVideo: !!config.liveProactiveVideo, opencodeParent: !!config.opencodeParent, opencodeParentModel: config.opencodeParentModel || '', opencodeParentAgent: config.opencodeParentAgent || '', stealthMode: !!config.stealthMode, hermesHarness: !!config.hermesHarness, parentJobs: parent.jobsPanel(), parentModels: parent.modelsCache(), parentAgents: parent.agentNames(), speakerGate: !!config.speakerGate, hermesStatus: hermes.statusText(),
     liveTargetLanguage: isLiveTranslateLanguage(config.liveTargetLanguage) ? config.liveTargetLanguage : 'en',
     liveTargetLanguages: LIVE_TRANSLATE_LANGUAGES, liveEchoTargetLanguage: !!config.liveEchoTargetLanguage,
     liveVoice: config.liveExperience === 'translate'
@@ -3172,7 +3186,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   let m;
   try { m = JSON.parse(line); } catch { return; }
   if (m.type === 'menu') onMenu(m.id, m.via).catch((e) => console.error('menu', e));
-  else if (m.type === 'panel_open') { panelOpen = true; panelAt = Date.now(); logLine('panel_open', {}); if (VOICE_OK) send({ type: 'voice_mics' }); Promise.all([refreshAuth(), signedIn.get('local') && syncLocal(), tts().local && speech.checkLocal()]).catch(() => {}).finally(() => { panel(); refreshCatalogs(); if (voiceModeOf(config) === 'live' && !liveVoiceCatalog.length) refreshLiveVoices(); }); refreshCodex(); }
+  else if (m.type === 'panel_open') { panelOpen = true; panelAt = Date.now(); logLine('panel_open', {}); if (VOICE_OK) send({ type: 'voice_mics' }); Promise.all([refreshAuth(), signedIn.get('local') && syncLocal(), tts().local && speech.checkLocal()]).catch(() => {}).finally(() => { panel(); refreshCatalogs(); if (voiceModeOf(config) === 'live' && !liveVoiceCatalog.length) refreshLiveVoices(); }); refreshCodex(); parent.refreshModels().catch(() => {}); }
   else if (m.type === 'diagnostics') { shellInfo?.(m); shellInfo = null; }
   else if (m.type === 'panel_closed') { panelOpen = false; logLine('panel_closed', { why: String(m.why ?? ''), ms: Date.now() - panelAt }); }
   else if (m.type === 'panel_key' && typeof m.provider === 'string' && typeof m.key === 'string') {

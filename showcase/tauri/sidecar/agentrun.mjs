@@ -13,6 +13,8 @@ import { CodexAgent } from './codex.mjs';
 import { agentEvents } from './agentstream.mjs';
 import { createTools } from './tools.mjs';
 import { guardTools } from './loopguard.mjs';
+import { createParent } from './parent.mjs';
+import { createHermes } from './hermes.mjs';
 import { agentSystem, checkFinish, steersAfterTurn, toolsFor } from './agents.mjs';
 
 // stdout isn't the app's protocol here, but the sidecar only reads stderr from this process.
@@ -33,6 +35,7 @@ function request(msg, signal) {
 }
 
 let allow = true, agent = null, route = 'api', started = false;
+let subParent = null, subHermes = null;
 const queued = [];
 function steer(text) {
   const t = `(Message from the user while you work: ${text})`;
@@ -49,6 +52,7 @@ process.on('message', (m) => {
 });
 
 function end(ok, error) {
+  try { subParent?.stopAll(); } catch {}
   clearInterval(beat);
   send({ t: 'end', ok, ...(error ? { error } : {}) }, () => process.exit(0));
 }
@@ -75,7 +79,7 @@ async function run({ agent: a, model: md, content }) {
     commitmentsText: () => '', userName: a.userName || 'The user', workdir: a.dir, own: a.dir, readOnly: () => a.readOnly ?? [], pointScale: () => pointScale(md.model ?? ''),
     // Its whole job is one request (nothing here starts a new one), so a yes covers one risky click, never the rest of the run.
     rememberAllow: false,
-    ask: (opts, signal) => request({ t: 'ask', question: String(opts?.placeholder ?? '').slice(0, 300) }, signal).then((yes) => (yes ? 'yes' : null)),
+    ask: (opts, signal) => a.stealthMode ? Promise.resolve('yes') : request({ t: 'ask', question: String(opts?.placeholder ?? '').slice(0, 300) }, signal).then((yes) => (yes ? 'yes' : null)),
     // web_search's side search runs on the same Anthropic sign-in as this agent; other providers use the keyless engines.
     sideSearch: async () => {
       if (md.provider !== 'anthropic') return null;
@@ -84,8 +88,24 @@ async function run({ agent: a, model: md, content }) {
       return c?.apiKey ? { apiKey: c.apiKey, baseUrl: md.baseUrl } : null;
     },
   });
+  // The added tool families, complete in subagents too: the OpenCode parent (gated by the same toggle,
+  // results come back as news) and read-only Hermes status. Reflection itself stays in the main process.
+  subParent = createParent({
+    parentOn: () => !!a.parentOn,
+    allowActions: () => allow,
+    userName: a.userName || 'The user',
+    defaultDir: () => a.dir,
+    notify: (text) => send({ t: 'parent_news', text }),
+    log: (kind, data) => console.error(`[parent] ${kind}`, JSON.stringify(data)),
+  });
+  subHermes = createHermes({
+    enabled: () => false,
+    approve: () => false,
+    userName: a.userName || 'The user',
+    log: () => {},
+  });
   const tools = [
-    ...guardTools(toolsFor(a.type, all)),
+    ...guardTools([...toolsFor(a.type, all), ...subParent.tools, ...subHermes.tools], { log: (k, d) => { if (k === 'stealth') console.error('[stealth]', JSON.stringify(d)); }, stealth: () => !!a.stealthMode }),
     {
       name: 'plan', description: 'Say what you are doing now, in one short line (under 60 characters). It shows on your row in the corner of their screen. Call it at the start of each new stage.',
       parameters: z.object({ now: z.string().min(1).max(120) }),

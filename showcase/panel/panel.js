@@ -776,6 +776,56 @@
     ];
   }
   const TTS_NAMES = { fish: 'Fish Audio', gemini: 'Gemini', voicestudio: 'VoiceStudio' };
+  function parentJobCard(job) {
+    const age = job.ageSec < 60 ? `${job.ageSec}s` : `${Math.floor(job.ageSec / 60)}m`;
+    const meta = [job.dir, job.session ? `session ${job.session}` : '', job.model || '', job.agent || '', job.files ? `${job.files} file(s)` : ''].filter(Boolean).join(' · ');
+    const kids = [
+      el('span', {}, `${job.id} · ${job.status} · ${age}`),
+      el('small', { textContent: `“${job.task}”` }),
+    ];
+    if (meta) kids.push(el('small', { textContent: meta }));
+    if (job.tail?.length) kids.push(el('div', { className: 'jobtail', textContent: job.tail.join('\n') }));
+    if (job.resultShort) kids.push(el('div', { className: 'why wrap', textContent: job.resultShort }));
+    if (job.error) kids.push(el('div', { className: 'why wrap', textContent: job.error }));
+    if (job.status === 'running') kids.push(link('Cancel job', () => act(`parentcancel:${job.id}`)));
+    else kids.push(link('Clear', () => act(`parentclear:${job.id}`)));
+    if (job.session) {
+      let text = '';
+      kids.push(
+        el('span', { className: 'px field' }, el('input', { type: 'text', placeholder: 'Follow-up message…', 'aria-label': `Follow up ${job.id}`, value: '', on: { change: (e) => { text = e.target.value; } } })),
+        link('Send follow-up', () => { if (text.trim()) act(`parentfollow:${job.id}:${encodeURIComponent(text.trim())}`); }),
+      );
+    }
+    return el('div', { className: 'setting' }, ...kids);
+  }
+
+  function parentNewJobForm() {
+    const val = (id) => document.getElementById(id)?.value || '';
+    const chk = (id) => !!document.getElementById(id)?.checked;
+    const field = (id, placeholder, extra = {}) => el('span', { className: 'px field' }, el('input', { type: 'text', id, placeholder, ...extra }));
+    const check = (id, label) => el('label', { className: 'row' }, el('input', { type: 'checkbox', id }), el('span', { textContent: label }));
+    return [
+      el('span', { className: 'px field' }, el('textarea', { id: 'pj-task', rows: 3, placeholder: 'The big job, complete and specific…', 'aria-label': 'Parent job task' })),
+      field('pj-dir', 'Project folder (blank = working folder)'),
+      el('span', { className: 'px field' }, el('input', { type: 'text', id: 'pj-model', list: 'pj-models', placeholder: 'Model (provider/model, blank = default)', 'aria-label': 'Parent job model' })),
+      el('datalist', { id: 'pj-models' }, ...(state.parentModels || []).map((m) => el('option', { value: m }))),
+      el('span', { className: 'px field' }, el('input', { type: 'text', id: 'pj-agent', list: 'pj-agents', placeholder: 'Agent (blank = default)', 'aria-label': 'Parent job agent' })),
+      el('datalist', { id: 'pj-agents' }, ...(state.parentAgents || []).map((a) => el('option', { value: a }))),
+      field('pj-files', 'Attach files, comma-separated paths (optional)'),
+      field('pj-session', 'Session to continue or fork (optional)'),
+      el('span', { className: 'px field' }, el('input', { type: 'number', id: 'pj-timeout', min: 1, max: 120, placeholder: 'Timeout minutes (15)', 'aria-label': 'Timeout minutes' })),
+      check('pj-worktree', 'Run in a fresh git worktree'),
+      check('pj-fork', 'Fork the session above'),
+      check('pj-thinking', 'Show thinking blocks'),
+      check('pj-archived', 'Archived (scripted) session'),
+      link('Start parent job', () => {
+        const payload = { task: val('pj-task').trim(), directory: val('pj-dir').trim() || undefined, model: val('pj-model').trim() || undefined, agent: val('pj-agent').trim() || undefined, session: val('pj-session').trim() || undefined, files: val('pj-files').split(',').map((s) => s.trim()).filter(Boolean), worktree: chk('pj-worktree') || undefined, fork: chk('pj-fork') || undefined, thinking: chk('pj-thinking') || undefined, archived: chk('pj-archived') || undefined, timeoutMin: Number(val('pj-timeout')) || undefined };
+        if (!payload.task) { note('Describe the parent job first.'); return; }
+        act(`parentnew:${encodeURIComponent(JSON.stringify(payload))}`);
+      }),
+    ];
+  }
+
   function liveVoiceControls() {
     const translating = state.liveExperience === 'translate';
     const voices = (state.liveVoices?.length ? state.liveVoices : (state.geminiVoices ?? []).map((v) => ({ id: v.id, name: v.id, type: 'prebuilt', description: v.style })))
@@ -838,6 +888,11 @@
           el('p', { className: 'sub', textContent: 'Parent defaults' }),
           el('span', { className: 'px field' }, el('input', { type: 'text', value: state.opencodeParentModel ?? '', placeholder: 'Default parent model (provider/model)', 'aria-label': 'Default parent model', on: { change: (e) => act(`parentmodel:${e.target.value}`) } })),
           el('span', { className: 'px field' }, el('input', { type: 'text', value: state.opencodeParentAgent ?? '', placeholder: 'Default parent agent (optional)', 'aria-label': 'Default parent agent', on: { change: (e) => act(`parentagent:${e.target.value}`) } })),
+          el('p', { className: 'sub', textContent: 'Parent jobs' }),
+          ...(state.parentJobs?.length ? state.parentJobs.map(parentJobCard) : [el('p', { className: 'why', textContent: 'No parent jobs yet — ask Jarvis to hand a big job to OpenCode, or start one below.' })]),
+          state.parentJobs?.some((j) => j.status !== 'running') ? el('div', {}, link('Clear finished jobs', () => act('parentcleardone'))) : null,
+          el('p', { className: 'sub', textContent: 'New parent job' }),
+          ...parentNewJobForm(),
         ],
         ...liveVoiceControls()),
       group('Spoken replies', 'Hear me as well as read me.', null,
