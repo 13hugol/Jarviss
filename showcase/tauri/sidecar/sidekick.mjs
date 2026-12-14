@@ -162,6 +162,7 @@ const DEFAULTS = {
   hermesHarness: false, // self-improving loop (hermes.mjs): periodic reflection into memory + skills, weekly curator
   hermesApprove: false, // stage reflection proposals for hermes_apply instead of writing skills/memory directly
   hermesEvery: 10, // turns between reflections
+  speakerGate: false, // only the enrolled voice's wake phrase opens a call/take (speaker.rs in the voice helper)
   liveVad: null, // optional automatic-VAD tuning for a Live call ({start, end: 'high'|'low', prefixPaddingMs, silenceDurationMs}); null = the server defaults
   replies: 'text', // 'voice': spoken (with Fish Audio or Gemini) as well as shown
   speechLang: 'auto', // the language talking is recognised in (macOS): 'auto' follows the Mac's language list, or a locale like 'ar-SA'
@@ -220,6 +221,24 @@ const NEEDS_MODEL = needsVoiceModel(process.platform);
 const WAKE_OK = hasWakeWord(process.platform);
 const MODEL_DIR = modelDir();
 const voiceModel = { status: !NEEDS_MODEL || isReady(MODEL_DIR) ? 'ready' : 'missing', done: 0, total: totalBytes(), error: null };
+const SPEAKER_MODEL = { file: 'wespeaker-resnet34-lm.onnx', url: 'https://huggingface.co/onnx-community/wespeaker-voxceleb-resnet34-LM/resolve/main/onnx/model.onnx', sha256: '3955447b0499dc9e0a4541a895df08b03c69098eba4e56c02b5603e9f7f4fcbb' };
+const speakerModelPath = () => path.join(MODEL_DIR, SPEAKER_MODEL.file);
+// The speaker-verification model (25 MB), fetched once when the gate is switched on and hash-checked.
+async function ensureSpeakerModel() {
+  const dest = speakerModelPath();
+  if (existsSync(dest)) return;
+  try {
+    const res = await fetch(SPEAKER_MODEL.url);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const buf = Buffer.from(await res.arrayBuffer());
+    const { createHash } = await import('node:crypto');
+    if (createHash('sha256').update(buf).digest('hex') !== SPEAKER_MODEL.sha256) throw new Error('hash mismatch');
+    await fs.mkdir(MODEL_DIR, { recursive: true });
+    await fs.writeFile(dest + '.tmp', buf);
+    await fs.rename(dest + '.tmp', dest);
+    logLine('speaker_model', { ok: true, mb: Math.round(buf.length / 1048576) });
+  } catch (e) { logLine('speaker_model_failed', { error: String(e?.message ?? e).slice(0, 200) }); }
+}
 const voiceReady = () => voiceModel.status === 'ready';
 let config = { ...DEFAULTS };
 let brainMigrated = false; // the old second brain setting was changed to today's shape (saved once saveConfig is there)
@@ -794,6 +813,7 @@ tools.push(...parent.tools);
 // Self-improving harness (hermes.mjs): episodes recorded per turn, a background reflection every N turns
 // distils lessons into memory facts and skills (the same one-shot model path as the memory/skill passes), and
 // a weekly curator archives stale agent-taught skills. Off unless switched on in Settings.
+if (config.speakerGate) ensureSpeakerModel();
 const hermes = createHermes({
   enabled: () => !!config.hermesHarness,
   approve: () => !!config.hermesApprove,
@@ -2475,7 +2495,7 @@ function panelState() {
     voiceMode: voiceModeOf(config), replies: VOICE_ON() ? 'voice' : 'text', tts: tts().id, fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
     fishModel: config.fishModel, fishModels: FISH_CHOICES, fishFree: tts().id === 'fish' && speech.on && speech.model.endsWith('-free'),
     geminiVoice: geminiVoice(), geminiVoices: GEMINI_VOICES, geminiShared: ttsKeys.gemini === 'shared',
-    liveExperience: config.liveExperience, liveThinking: config.liveThinking, liveProactiveVideo: !!config.liveProactiveVideo, opencodeParent: !!config.opencodeParent, opencodeParentModel: config.opencodeParentModel || '', opencodeParentAgent: config.opencodeParentAgent || '', stealthMode: !!config.stealthMode, hermesHarness: !!config.hermesHarness, hermesStatus: hermes.statusText(),
+    liveExperience: config.liveExperience, liveThinking: config.liveThinking, liveProactiveVideo: !!config.liveProactiveVideo, opencodeParent: !!config.opencodeParent, opencodeParentModel: config.opencodeParentModel || '', opencodeParentAgent: config.opencodeParentAgent || '', stealthMode: !!config.stealthMode, hermesHarness: !!config.hermesHarness, speakerGate: !!config.speakerGate, hermesStatus: hermes.statusText(),
     liveTargetLanguage: isLiveTranslateLanguage(config.liveTargetLanguage) ? config.liveTargetLanguage : 'en',
     liveTargetLanguages: LIVE_TRANSLATE_LANGUAGES, liveEchoTargetLanguage: !!config.liveEchoTargetLanguage,
     liveVoice: config.liveExperience === 'translate' ? (config.liveVoice && !/^voice(?:key)?_/i.test(config.liveVoice) ? config.liveVoice : null) : liveVoiceOf(config, geminiVoice()),
@@ -2506,7 +2526,7 @@ let langInfo = null; // what the voice helper settled on for it: { id, engine, o
 // speech model (in Live the helper has no takes; its wake word opens a call, live_wake).
 const liveTalk = () => MAC && voiceModeOf(config) === 'live';
 const voiceConfig = () => {
-  send({ type: 'voice_config', enabled: VOICE_OK && (liveTalk() || (config.voice && voiceReady())), mute: config.muteWhileTalking !== false, sound: !!config.sound, wake: WAKE_OK && !!config.wakeWord, wakeName: config.wakeName || '', lang: MAC ? speechLangId() : 'auto', live: voiceModeOf(config) === 'live', ...(NEEDS_MODEL ? { model: MODEL_DIR } : {}) });
+  send({ type: 'voice_config', enabled: VOICE_OK && (liveTalk() || (config.voice && voiceReady())), mute: config.muteWhileTalking !== false, sound: !!config.sound, wake: WAKE_OK && !!config.wakeWord, wakeName: config.wakeName || '', lang: MAC ? speechLangId() : 'auto', live: voiceModeOf(config) === 'live', ...(config.speakerGate ? { speaker: { on: true, model: speakerModelPath(), centroid: path.join(MODEL_DIR, 'speaker_centroid.json'), threshold: 0.35 } } : {}), ...(NEEDS_MODEL ? { model: MODEL_DIR } : {}) });
   // The native listening pill beside the cursor stays hidden while the notch capsule is where I appear.
   send({ type: 'pill', on: notchMode() === 'off' });
 };
@@ -2750,6 +2770,7 @@ async function onMenu(id, via) {
   else if (id === 'opencodeparent') { config.opencodeParent = !config.opencodeParent; saveConfig(); menu(); }
   else if (id === 'stealthmode') { config.stealthMode = !config.stealthMode; if (config.stealthMode) config.liveProactiveVideo = true; saveConfig(); syncLiveVideo(liveCall.open); menu(); }
   else if (id === 'hermesself') { config.hermesHarness = !config.hermesHarness; saveConfig(); menu(); }
+  else if (id === 'speakergate') { config.speakerGate = !config.speakerGate; saveConfig(); if (config.speakerGate) ensureSpeakerModel(); voiceConfig(); menu(); }
   else if (id.startsWith('parentmodel:')) { config.opencodeParentModel = id.slice(id.indexOf(':') + 1).trim().slice(0, 120); saveConfig(); menu(); }
   else if (id.startsWith('parentagent:')) { config.opencodeParentAgent = id.slice(id.indexOf(':') + 1).trim().slice(0, 80); saveConfig(); menu(); }
   else if (id === 'livevoices_refresh') refreshLiveVoices();
@@ -3039,7 +3060,7 @@ function obState() {
     replies: VOICE_ON() ? 'voice' : 'text', // voice only when it can really speak: a service picked without its key yet shows as text
     tts: tts().id, fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
     geminiVoice: geminiVoice(), geminiVoices: GEMINI_VOICES, geminiShared: ttsKeys.gemini === 'shared',
-    liveExperience: config.liveExperience, liveThinking: config.liveThinking, liveProactiveVideo: !!config.liveProactiveVideo, opencodeParent: !!config.opencodeParent, opencodeParentModel: config.opencodeParentModel || '', opencodeParentAgent: config.opencodeParentAgent || '', stealthMode: !!config.stealthMode, hermesHarness: !!config.hermesHarness, hermesStatus: hermes.statusText(),
+    liveExperience: config.liveExperience, liveThinking: config.liveThinking, liveProactiveVideo: !!config.liveProactiveVideo, opencodeParent: !!config.opencodeParent, opencodeParentModel: config.opencodeParentModel || '', opencodeParentAgent: config.opencodeParentAgent || '', stealthMode: !!config.stealthMode, hermesHarness: !!config.hermesHarness, speakerGate: !!config.speakerGate, hermesStatus: hermes.statusText(),
     liveTargetLanguage: isLiveTranslateLanguage(config.liveTargetLanguage) ? config.liveTargetLanguage : 'en',
     liveTargetLanguages: LIVE_TRANSLATE_LANGUAGES, liveEchoTargetLanguage: !!config.liveEchoTargetLanguage,
     liveVoice: config.liveExperience === 'translate'

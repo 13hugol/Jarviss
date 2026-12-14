@@ -19,6 +19,7 @@
 //                                                         a take (tests/wake_e2e.rs runs it on a spoken recording)
 
 mod audio;
+mod speaker;
 mod ink;
 mod keys;
 mod wake;
@@ -286,6 +287,14 @@ struct Voice {
     // This take was started by the phrase, which took this many words: they aren't part of what was said.
     woke: bool,
     wake_words: usize,
+    // Speaker verification: only the enrolled voice's wake phrase opens anything (fail-open on any error).
+    speaker_on: bool,
+    speaker_threshold: f32,
+    speaker_centroid: Vec<f32>,
+    speaker_samples: usize,
+    speaker_centroid_path: String,
+    speaker_session: Option<ort::session::Session>,
+    wake_segment: Vec<f32>,
     tx: Sender<Ev>,
     t0: Instant,
 }
@@ -338,6 +347,13 @@ impl Voice {
             wake_reading: false,
             woke: false,
             wake_words: 0,
+            speaker_on: false,
+            speaker_threshold: 0.35,
+            speaker_centroid: Vec::new(),
+            speaker_samples: 0,
+            speaker_centroid_path: String::new(),
+            speaker_session: None,
+            wake_segment: Vec::new(),
             tx,
             t0: Instant::now(),
         }
@@ -931,12 +947,13 @@ impl Voice {
         if let Some(start) = self.utter {
             if !self.utter_read && !self.wake_reading && (quiet || now - self.utter_at >= WAKE_LONGEST) {
                 self.utter_read = true;
-                let audio = {
+                let audio = Self::agc_wake({
                     let buf = self.buf.lock().unwrap();
                     buf[start.min(buf.len())..].to_vec()
-                };
+                });
+                self.wake_segment = audio.clone();
                 if let Some(engine) = &self.engine {
-                    self.wake_reading = engine.send(Job { take: self.take, audio: Self::agc_wake(audio), last: false, wake: true }).is_ok();
+                    self.wake_reading = engine.send(Job { take: self.take, audio, last: false, wake: true }).is_ok();
                 }
                 return;
             }
@@ -955,6 +972,44 @@ impl Voice {
         }
     }
 
+    fn set_speaker(&mut self, msg: &Value) {
+        self.speaker_on = msg.get("on").and_then(Value::as_bool) == Some(true);
+        self.speaker_threshold = msg.get("threshold").and_then(Value::as_f64).unwrap_or(0.35) as f32;
+        if !self.speaker_on { return; }
+        let model = msg.get("model").and_then(Value::as_str).unwrap_or("");
+        self.speaker_centroid_path = msg.get("centroid").and_then(Value::as_str).unwrap_or("").to_string();
+        if self.speaker_session.is_none() && !model.is_empty() {
+            match speaker::load_session(model) {
+                Some(s) => { self.speaker_session = Some(s); log("speaker: model loaded"); }
+                None => { log("speaker: model load failed, gate off"); self.speaker_on = false; return; }
+            }
+        }
+        if !self.speaker_centroid_path.is_empty() {
+            if let Ok(text) = std::fs::read_to_string(&self.speaker_centroid_path) {
+                if let Ok(j) = serde_json::from_str::<Value>(&text) {
+                    self.speaker_centroid = j.get("centroid").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_f64).map(|x| x as f32).collect()).unwrap_or_default();
+                    self.speaker_samples = j.get("samples").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    log(&format!("speaker: enrolled samples={}", self.speaker_samples));
+                }
+            }
+        }
+    }
+
+    fn enroll_speaker(&mut self, emb: Vec<f32>) {
+        let n = (self.speaker_samples + 1) as f32;
+        if self.speaker_centroid.len() != emb.len() {
+            self.speaker_centroid = emb.clone();
+        } else {
+            for i in 0..emb.len() { self.speaker_centroid[i] += (emb[i] - self.speaker_centroid[i]) / n; }
+        }
+        self.speaker_samples += 1;
+        log(&format!("speaker: enrolled sample {}/3", self.speaker_samples));
+        if !self.speaker_centroid_path.is_empty() {
+            let j = json!({ "centroid": self.speaker_centroid, "samples": self.speaker_samples });
+            let _ = std::fs::write(&self.speaker_centroid_path, j.to_string());
+        }
+    }
+
     fn on_wake_text(&mut self, take: u64, text: String) {
         if take != self.take || self.phase != Phase::Wake {
             return;
@@ -968,6 +1023,21 @@ impl Voice {
             return;
         };
         log(&format!("wake: heard the phrase (distance {})", scan.distance.unwrap_or(0)));
+        if self.speaker_on && self.speaker_session.is_some() {
+            let seg = self.wake_segment.clone();
+            match speaker::embed(self.speaker_session.as_mut().unwrap(), &seg) {
+                Some(e) => {
+                    if self.speaker_samples >= 2 && !self.speaker_centroid.is_empty() && speaker::cosine(&e, &self.speaker_centroid) < self.speaker_threshold {
+                        log("wake: speaker mismatch, ignored");
+                        self.wake_cooldown_until = self.now() + WAKE_COOLDOWN;
+                        self.utter = None;
+                        return;
+                    }
+                    if self.speaker_samples < 3 { self.enroll_speaker(e); }
+                }
+                None => log("speaker: embedding failed, letting it through"),
+            }
+        }
         let now = self.now();
         // Live mode: no Classic take; the sidecar opens a call, whose own mic takes over from here.
         if self.live_mode {
@@ -1027,6 +1097,7 @@ impl Voice {
                 // Live mode: the chord taps open the call, and the open call's mic streams raw PCM out.
                 Some("live_mode") => self.set_live_mode(msg.get("on").and_then(Value::as_bool) == Some(true)),
                 Some("live_capture") => self.set_live_capture(msg.get("on").and_then(Value::as_bool) == Some(true)),
+                Some("speaker") => self.set_speaker(&msg),
                 // Muting the speakers while listening is macOS-only for now.
                 _ => {}
             },

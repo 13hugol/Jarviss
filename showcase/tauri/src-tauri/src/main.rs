@@ -1867,6 +1867,9 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
                 // Live mode: the chord's tap opens or hangs up a Gemini Live call (macOS helper only).
                 let live = msg.get("live").and_then(Value::as_bool) == Some(true);
                 to_voice(app, &json!({ "cmd": "live_mode", "on": live }));
+                if let Some(sp) = msg.get("speaker") {
+                    to_voice(app, &json!({ "cmd": "speaker", "on": sp.get("on").and_then(Value::as_bool) == Some(true), "model": sp.get("model").and_then(Value::as_str).unwrap_or(""), "centroid": sp.get("centroid").and_then(Value::as_str).unwrap_or(""), "threshold": sp.get("threshold").and_then(Value::as_f64).unwrap_or(0.35) }));
+                }
             } else {
                 stop_voice(app);
             }
