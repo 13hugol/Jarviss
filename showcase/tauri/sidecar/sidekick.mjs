@@ -804,6 +804,7 @@ const parent = createParent({
   userName,
   log: (kind, data) => logLine(kind, data),
   onProgress: () => { if (panelOpen) panel(); },
+  onCard: (e) => ui({ kind: 'agent', e: { type: 'notice', ...e } }),
   defaultDir: () => brainDir() || WORKDIR,
   notify: (text) => {
     const framed = `(System, not ${userName}: news from your parent agent (OpenCode). Tell ${userName} in one or two short sentences what it did or found; don't repeat it word for word.)\n${text}`;

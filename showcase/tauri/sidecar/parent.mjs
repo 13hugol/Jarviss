@@ -39,7 +39,7 @@ const expandDir = (dir, home) => path.resolve(dir.startsWith('~') ? path.join(ho
  * parentOn/allowActions: gates read live. notify(text): a finished job's news (framed by the caller).
  * defaultDir: where a job runs when no directory is given. spawnImpl/killTree/resolveBin are seam for tests.
  */
-export function createParent({ parentOn = () => false, allowActions = () => false, notify = () => {}, log = () => {}, onProgress = () => {}, userName = 'the user', defaultDir = () => os.homedir(), modelDefault = () => '', agentDefault = () => '', spawnImpl = spawn, killTree = killTreeDefault, resolveBin = resolveOpencodeBin, timeoutMs = PARENT_TIMEOUT_MS, now = Date.now, home = os.homedir() } = {}) {
+export function createParent({ parentOn = () => false, allowActions = () => false, notify = () => {}, log = () => {}, onProgress = () => {}, onCard = () => {}, userName = 'the user', defaultDir = () => os.homedir(), modelDefault = () => '', agentDefault = () => '', spawnImpl = spawn, killTree = killTreeDefault, resolveBin = resolveOpencodeBin, timeoutMs = PARENT_TIMEOUT_MS, now = Date.now, home = os.homedir() } = {}) {
   const jobs = new Map();
   let seq = 0, modelsCache = null, modelsAt = 0, lastProgress = 0;
 
@@ -65,6 +65,7 @@ export function createParent({ parentOn = () => false, allowActions = () => fals
       : j.status === 'stopped' ? 'was stopped before it finished'
       : j.status === 'timeout' ? j.error
       : `${j.error || 'failed'}${j.result ? `\nLast thing it said: ${j.result}` : ''}`;
+    try { onCard({ title: `Parent ${j.id}`, status: j.status, text: clip(j.task, 140), lines: j.tail.slice(-3), result: j.result || j.error || what, tone: j.status === 'done' ? 'ok' : j.status === 'stopped' ? 'now' : 'bad', done: true }); } catch {}
     notify(`Parent agent ${j.id} (${j.status}) in ${j.dir}${j.session ? `, session ${j.session}` : ''}: ${what}`);
   }
 
@@ -81,7 +82,11 @@ export function createParent({ parentOn = () => false, allowActions = () => fals
     else if (ev.type === 'error') j.error = clip(part.message || ev.error?.data?.message || ev.error?.message || 'the parent agent reported an error', 300);
     else if (ev.type === 'step_finish' && part.reason === 'error') j.error = j.error || 'the parent agent stopped with an error';
     const t = now();
-    if (t - lastProgress > 2000) { lastProgress = t; try { onProgress(j.id); } catch {} }
+    if (t - lastProgress > 2000) {
+      lastProgress = t;
+      try { onProgress(j.id); } catch {}
+      try { onCard({ title: `Parent ${j.id}`, status: 'working', text: clip(j.task, 140), lines: j.tail.slice(-4), tone: 'now' }); } catch {}
+    }
   }
 
   async function start({ task, directory, session, model, variant, agent, files, fork, worktree, continueLast, thinking, archived, title, timeoutMin }) {
@@ -144,6 +149,7 @@ export function createParent({ parentOn = () => false, allowActions = () => fals
     j.timer = setTimeout(() => { j.timedOut = true; killTree(j.child); }, jobTimeoutMs);
     j.timer.unref?.();
     log('parent_start', { id, dir, session: j.session || null, model: modelEff || null, agent: agentEff || null });
+    try { onCard({ title: `Parent ${id}`, status: 'working', text: clip(task, 160), lines: [`in ${dir}`], tone: 'now' }); } catch {}
     return j;
   }
 
@@ -203,6 +209,15 @@ export function createParent({ parentOn = () => false, allowActions = () => fals
         const j = await start(args);
         return `Started parent job ${j.id} in ${j.dir}${j.session ? `, continuing session ${j.session}` : ''}${j.model ? ` on ${j.model}` : ''}${j.agent ? ` as ${j.agent}` : ''}. It runs in the background in OpenCode with full permissions. Say briefly that it's handed off and keep talking; its result will arrive as news. Use parent_status if ${userName} asks how it's going.`;
       },
+    },
+    {
+      name: 'show_ui',
+      description: 'Show anything on the user screen in an animated overlay card beside Jarvis: a plan, a progress note, a result, a list. Give title, optional status, text, lines, progress (0-1), tone (now/ok/bad), and seconds to stay (or done to fade after a moment). Use when a live visual is better than only speaking.',
+      parameters: z.object({
+        title: z.string().min(1).max(60), status: z.string().max(30).optional(), text: z.string().max(500).optional(), lines: z.array(z.string().max(160)).max(8).optional(),
+        progress: z.number().min(0).max(1).optional(), tone: z.enum(['now', 'ok', 'bad']).optional(), seconds: z.number().min(1).max(3600).optional(), done: z.boolean().optional(),
+      }),
+      execute: async (args) => { onCard(args); return `Shown: ${args.title}.`; },
     },
     {
       name: 'parent_status',

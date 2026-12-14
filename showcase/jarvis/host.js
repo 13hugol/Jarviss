@@ -400,6 +400,8 @@
       }
       // The parts of a "do this, then that" request, ticking off.
       case 'trail': a.cards?.trail(e); break;
+      // A generic animated notice card: parent jobs, plans, results, anything Jarvis wants to show.
+      case 'notice': a.cards?.notice(e); break;
       case 'emote':
         nextMood = MOODS[e.action] ?? null;
         if (!capR()) a.act(e.action);

@@ -108,20 +108,85 @@
     }
   }
 
+  // A generic notice: anything Jarvis wants to show on screen (parent job progress, a plan, a result, a
+  // reminder). Same springs and open-from-the-corner animation as the trail card, flexible content.
+  class Notice extends Card {
+    set(e, k) {
+      const fresh = !this.open || this.closing;
+      this.show(k);
+      this.title = String(e.title ?? 'Jarvis').slice(0, 60);
+      this.status = String(e.status ?? '').slice(0, 30);
+      this.tone = e.tone ?? (e.status === 'failed' || e.status === 'error' ? 'bad' : e.status === 'done' ? 'ok' : 'now');
+      this.progress = typeof e.progress === 'number' ? clamp(e.progress, 0, 1) : null;
+      this.text = String(e.text ?? '').slice(0, 500);
+      this.lines = (Array.isArray(e.lines) ? e.lines : []).slice(-8).map((s) => String(s).slice(0, 160));
+      this.result = String(e.result ?? '').slice(0, 600);
+      this.lay = null;
+      if (e.seconds) this.close(k, Math.max(1, Math.min(3600, Number(e.seconds) || 8)));
+      else if (e.done) this.close(k, 10);
+      k.S(fresh ? 'page' : 'tick');
+    }
+    width() { return Math.round(clamp(innerWidth * 0.26, 290, 390)); }
+    layout() {
+      const w = this.width(), tw = w - 36, rows = [];
+      let y = 34;
+      const put = (text, font, color, max) => {
+        for (const ln of G.wrapRows(String(text), tw, font, max)) { rows.push({ text: ln, font, color, y }); y += 19; }
+      };
+      if (this.status) put(this.status.toUpperCase(), HEAD, G.ACC, 1);
+      if (this.text) put(this.text, NOW, G.TEXT, 4);
+      for (const l of this.lines) put(l, SMALL, G.DIM, 2);
+      if (this.result) { y += 4; put(this.result, BODY, this.tone === 'bad' ? G.CORAL : G.MID, 5); }
+      return (this.lay = { w, h: y + 14 + (this.progress == null ? 0 : 10), rows });
+    }
+    size() { const L = this.layout(); return { w: L.w, h: L.h }; }
+    box() { return this.open && this.geo ? [this.geo.x, this.geo.y, this.geo.x + this.geo.w, this.geo.y + this.geo.h] : null; }
+    draw(ctx) {
+      if (!this.open || !this.geo) return;
+      const { x, y } = this.geo, L = this.layout(), w = L.w, t = now(), fade = this.fade();
+      const e = 1 - (1 - clamp(this.age / 0.3, 0, 1)) ** 3, a = this.age - 0.3;
+      ctx.save(); ctx.globalAlpha *= fade;
+      G.chrome(ctx, x, y, Math.max(16, w * e), Math.max(16, L.h * e));
+      if (a > 0) {
+        const warm = this.tone === 'bad' ? 'rgba(255,120,120,0.08)' : this.tone === 'ok' ? 'rgba(120,255,190,0.07)' : 'rgba(120,255,226,0.06)';
+        ctx.fillStyle = warm; ctx.fillRect(x + 2, y + 2, w - 4, 24);
+        ctx.fillStyle = G.DEEP; ctx.fillRect(x + 2, y + 26, w - 4, 1);
+        const c = this.tone === 'bad' ? G.CORAL : this.tone === 'ok' ? G.HOT : G.ACC;
+        G.pen(ctx, G.ringPts(x + 15, y + 14, 5, t * 2), c, 2.2, clamp(a / 0.3, 0, 1));
+        G.typed(ctx, this.title, x + w / 2, y + 15, HEAD, G.DIM, clamp(a / 0.4, 0, 1), { anchor: 'middle' });
+        ctx.save(); ctx.beginPath(); ctx.rect(x + 2, y + 27, w - 4, L.h - 29); ctx.clip();
+        L.rows.forEach((r, n) => {
+          const ra = a - 0.12 - n * 0.05;
+          if (ra > 0) G.typed(ctx, r.text, x + 16, r.y + 14, r.font, r.color, clamp(ra / 0.4, 0, 1));
+        });
+        if (this.progress != null) {
+          const py = y + L.h - 18, pw = w - 32;
+          ctx.fillStyle = 'rgba(120,255,226,0.12)'; ctx.fillRect(x + 16, py, pw, 4);
+          ctx.fillStyle = this.tone === 'bad' ? G.CORAL : G.ACC;
+          ctx.fillRect(x + 16, py, pw * this.progress, 4);
+        }
+        ctx.restore();
+      }
+      ctx.restore();
+    }
+  }
+
   const orig = R.agentPlugin;
   R.agentPlugin = (k) => {
     const p = orig(k);
     if (!p) return p;
-    const trail = new Trail();
+    const trail = new Trail(), notice = new Notice();
     const shown = () => k.presence === 'shown' || (k.presence === 'in' && k.presU > 0.72);
     const { over, update, quiet, extent } = p;
-    p.quiet = () => !!quiet?.() && !trail.open;
+    p.quiet = () => !!quiet?.() && !trail.open && !notice.open;
+    const boxes = () => [shown() ? trail.box() : null, shown() ? notice.box() : null].filter(Boolean);
     p.extent = () => {
-      const e = extent?.(), t = shown() ? trail.box() : null;
-      if (!t) return e ?? null;
+      const e = extent?.(), bs = boxes();
+      if (!bs.length) return e ?? null;
+      const t = [Math.min(...bs.map((b) => b[0])), Math.min(...bs.map((b) => b[1])), Math.max(...bs.map((b) => b[2])), Math.max(...bs.map((b) => b[3]))];
       return e ? [Math.min(e[0], t[0]), Math.min(e[1], t[1]), Math.max(e[2], t[2]), Math.max(e[3], t[3])] : t;
     };
-    p.over = (ctx, env) => { over(ctx, env); if (shown()) trail.draw(ctx); };
+    p.over = (ctx, env) => { over(ctx, env); if (shown()) { trail.draw(ctx); notice.draw(ctx); } };
     p.update = (dt, env) => {
       update(dt, env);
       // The trail on the roomier side, away from a speech bubble beside it.
@@ -130,12 +195,15 @@
       const bs = p.api?.bubble && !p.api.bubble.closing ? p.api.bubble.side : null;
       if (bs === side) side = side === 'right' ? 'left' : 'right';
       trail.update(dt, k, side, 0);
+      notice.update(dt, k, trail.open ? (side === 'right' ? 'left' : 'right') : side, trail.open ? 110 : 0);
     };
     if (p.api) {
       const keep = () => p.api.show?.({ summoned: true });
       p.api.cards = {
         trail: (e) => { keep(); trail.set(e, k); },
-        get open() { return trail.open; },
+        // Anything Jarvis wants on screen: {title, status, text, lines, progress, result, tone, seconds, done}.
+        notice: (e) => { keep(); notice.set(e || {}, k); },
+        get open() { return trail.open || notice.open; },
       };
     }
     return p;
