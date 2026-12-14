@@ -374,10 +374,12 @@ jobs:
           else
             TAG="v$VER"
           fi
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --draft --title "Jarvis $TAG" || true
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create "$TAG" -R "$GITHUB_REPOSITORY" --draft --title "Jarvis $TAG" || true
           stage=$(mktemp -d)
           deb=$(ls src/showcase/tauri/src-tauri/target/release/bundle/deb/*.deb | head -1)
+          echo "deb: $deb"
           bsdtar -xpf "$deb" -C "$stage"
+          [ -d "$stage/usr" ] || { echo "::error::deb extraction produced no usr/ tree"; ls -R "$stage" | head -50; exit 1; }
           cp src/packaging/arch/jarvis.install "$stage/.INSTALL"
           {
             printf 'pkgname = jarvis\n'
@@ -395,7 +397,7 @@ jobs:
             printf 'depend = libsecret\n'
           } > "$stage/.PKGINFO"
           tar --zstd -cf Jarvis-linux-x64.pkg.tar.zst -C "$stage" .PKGINFO .INSTALL usr
-          gh release upload "$TAG" Jarvis-linux-x64.pkg.tar.zst --clobber
+          gh release upload "$TAG" Jarvis-linux-x64.pkg.tar.zst -R "$GITHUB_REPOSITORY" --clobber
           echo "Uploaded Jarvis-linux-x64.pkg.tar.zst"
 
   manifest:
