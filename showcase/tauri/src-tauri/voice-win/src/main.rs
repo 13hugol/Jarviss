@@ -20,6 +20,7 @@
 
 mod audio;
 mod speaker;
+mod stealth;
 mod ink;
 mod keys;
 mod wake;
@@ -57,6 +58,10 @@ pub enum Ev {
     Level(f64),
     /// One 16 kHz / s16le / mono mic frame for an open Gemini Live call, base64.
     LivePcm(String),
+    /// Stealth capture finished: the typed instruction, ready to run with no UI shown.
+    StealthSubmit(String),
+    /// Stealth capture dropped (Esc, chord again, or timeout).
+    StealthCancel,
     AudioFailed(MicError),
     Text { take: u64, text: String, last: bool, wake: bool },
     EngineFailed(String),
@@ -287,6 +292,9 @@ struct Voice {
     // This take was started by the phrase, which took this many words: they aren't part of what was said.
     woke: bool,
     wake_words: usize,
+    // Stealth mode: the chord arms invisible text capture; busy mirrors the task-running cursor state.
+    stealth_mode: bool,
+    stealth_busy: bool,
     // Speaker verification: only the enrolled voice's wake phrase opens anything (fail-open on any error).
     speaker_on: bool,
     speaker_threshold: f32,
@@ -347,6 +355,8 @@ impl Voice {
             wake_reading: false,
             woke: false,
             wake_words: 0,
+            stealth_mode: false,
+            stealth_busy: false,
             speaker_on: false,
             speaker_threshold: 0.35,
             speaker_centroid: Vec::new(),
@@ -361,6 +371,22 @@ impl Voice {
 
     fn now(&self) -> f64 {
         self.t0.elapsed().as_secs_f64()
+    }
+
+    // A chord press outside Live mode. Stealth: arm invisible text capture (again cancels, while a task
+    // runs it drops the task). Otherwise the usual take arming.
+    fn chord_press(&mut self, now: f64) {
+        if self.stealth_mode && !self.live_mode {
+            if stealth::is_armed() {
+                stealth::cancel();
+            } else if self.stealth_busy {
+                emit(json!({ "type": "stealth_abort" }));
+            } else {
+                stealth::arm(self.tx.clone());
+            }
+        } else {
+            self.arm(now);
+        }
     }
 
     // Live mode (the twin of voice/main.swift): the talk chord reports a tap as live_toggle instead of starting a
@@ -479,7 +505,7 @@ impl Voice {
                     return;
                 }
                 if chord && !prev && !self.blocked {
-                    self.arm(now);
+                    self.chord_press(now);
                 } else if self.wake_allowed(now) {
                     self.start_wake(now);
                 }
@@ -497,7 +523,7 @@ impl Voice {
                 }
                 if chord && !prev && !self.blocked {
                     self.stop_wake();
-                    self.arm(now);
+                    self.chord_press(now);
                 } else if !self.wake_on || self.wake_hold {
                     self.stop_wake();
                 }
@@ -1097,6 +1123,11 @@ impl Voice {
                 // Live mode: the chord taps open the call, and the open call's mic streams raw PCM out.
                 Some("live_mode") => self.set_live_mode(msg.get("on").and_then(Value::as_bool) == Some(true)),
                 Some("live_capture") => self.set_live_capture(msg.get("on").and_then(Value::as_bool) == Some(true)),
+                Some("stealth_mode") => self.stealth_mode = msg.get("on").and_then(Value::as_bool) == Some(true),
+                Some("stealth_busy") => {
+                    self.stealth_busy = msg.get("on").and_then(Value::as_bool) == Some(true);
+                    stealth::busy_cursor(self.stealth_busy);
+                }
                 Some("speaker") => self.set_speaker(&msg),
                 // Muting the speakers while listening is macOS-only for now.
                 _ => {}
@@ -1104,6 +1135,8 @@ impl Voice {
             Ev::StdinClosed => return true,
             Ev::Level(v) => self.on_level(v),
             Ev::LivePcm(data) => emit(json!({ "type": "pcm", "data": data })),
+            Ev::StealthSubmit(text) => emit(json!({ "type": "stealth_submit", "text": text })),
+            Ev::StealthCancel => emit(json!({ "type": "stealth_cancel" })),
             Ev::AudioFailed(e) => {
                 log(&format!("audio stream: {} ({})", e.detail, e.reason));
                 if self.phase == Phase::Wake {

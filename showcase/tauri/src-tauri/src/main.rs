@@ -1845,6 +1845,7 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
         // Live mode (a Gemini Live call, switched on by voice_config's live): live_capture streams the open call's mic
         // (echo-cancelled 16 kHz PCM, back as live_pcm). macOS helper only.
         Some("live_capture") => to_voice(app, &json!({ "cmd": "live_capture", "on": msg.get("on").and_then(Value::as_bool) == Some(true) })),
+        Some("stealth_busy") => to_voice(app, &json!({ "cmd": "stealth_busy", "on": msg.get("on").and_then(Value::as_bool) == Some(true) })),
         // `jarvis --talk` (Linux): start a take, or send the one under way.
         Some("talk_toggle") => to_voice(app, &json!({ "cmd": "toggle" })),
         // Jarvis is answering or speaking: the wake word waits, so it can't wake itself.
@@ -1879,6 +1880,12 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
                 // Live mode: the chord's tap opens or hangs up a Gemini Live call (macOS helper only).
                 let live = msg.get("live").and_then(Value::as_bool) == Some(true);
                 to_voice(app, &json!({ "cmd": "live_mode", "on": live }));
+                // Stealth: the helper arms invisible capture on the chord, and the tray icon hides.
+                let stealth = msg.get("stealth").and_then(Value::as_bool) == Some(true);
+                to_voice(app, &json!({ "cmd": "stealth_mode", "on": stealth }));
+                if let Some(tray) = app.tray_by_id("jarvis") {
+                    let _ = tray.set_visible(!stealth);
+                }
                 if let Some(sp) = msg.get("speaker") {
                     to_voice(app, &json!({ "cmd": "speaker", "on": sp.get("on").and_then(Value::as_bool) == Some(true), "model": sp.get("model").and_then(Value::as_str).unwrap_or(""), "centroid": sp.get("centroid").and_then(Value::as_str).unwrap_or(""), "threshold": sp.get("threshold").and_then(Value::as_f64).unwrap_or(0.35) }));
                 }

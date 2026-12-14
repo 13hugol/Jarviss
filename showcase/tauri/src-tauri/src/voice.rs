@@ -331,6 +331,10 @@ fn handle_voice(app: &AppHandle, msg: Value) {
             m["type"] = json!("voice_lang");
             to_sidecar(app, &m);
         }
+        // Stealth text capture: the typed instruction (and the drop-it request) reach the sidecar silently.
+        Some("stealth_submit") => to_sidecar(app, &json!({ "type": "stealth_submit", "text": msg.get("text") })),
+        Some("stealth_abort") => to_sidecar(app, &json!({ "type": "stealth_abort" })),
+        Some("stealth_cancel") => {}
         // The mic list, for the panel's picker.
         Some("mics") => {
             let mut m = msg.clone();

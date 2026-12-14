@@ -38,4 +38,9 @@ assert.match(side, /id === 'stealthmode'\) \{ config\.stealthMode = !config\.ste
 assert.match(side, /stealthMode: !!config\.stealthMode/, 'panel state reports it');
 assert.match(panel, /toggle\('Stealth mode',/);
 assert.match(panel, /act\('stealthmode'\)/);
+assert.match(side, /if \(config\.stealthMode && !onboarding && !intro\) return;/, 'stealth shows no UI at all');
+assert.match(side, /stealth: !!config\.stealthMode, speaker:/, 'the helper hears stealth mode');
+assert.match(side, /m\.type === 'stealth_submit'/, 'typed stealth instructions run');
+assert.match(side, /send\(\{ type: 'stealth_busy', on: true \}\)/, 'busy cursor while the task runs');
+assert.match(side, /m\.type === 'stealth_abort'/, 'trigger again drops the running task');
 console.log('stealth tests: passed');

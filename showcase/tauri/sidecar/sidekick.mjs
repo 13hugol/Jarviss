@@ -92,6 +92,7 @@ let intro = null; // the get-to-know-you chat, while it's on
 // A reply's voice keeps going where it started, even after the chat ends mid-sentence; "stop" goes to both.
 const guideVoices = new Set();
 const ui = (msg) => {
+  if (config.stealthMode && !onboarding && !intro) return; // stealth: no UI at all, work happens silently
   if (msg.kind === 'speech') {
     if (msg.stop) { send({ type: 'onboard', msg }); return send({ type: 'ui', msg }); }
     if (guideVoices.has(msg.id)) { if (msg.end) guideVoices.delete(msg.id); return send({ type: 'onboard', msg }); }
@@ -2530,7 +2531,7 @@ let langInfo = null; // what the voice helper settled on for it: { id, engine, o
 // speech model (in Live the helper has no takes; its wake word opens a call, live_wake).
 const liveTalk = () => MAC && voiceModeOf(config) === 'live';
 const voiceConfig = () => {
-  send({ type: 'voice_config', enabled: VOICE_OK && (liveTalk() || (config.voice && voiceReady())), mute: config.muteWhileTalking !== false, sound: !!config.sound, wake: WAKE_OK && !!config.wakeWord, wakeName: config.wakeName || '', lang: MAC ? speechLangId() : 'auto', live: voiceModeOf(config) === 'live', speaker: { on: !!config.speakerGate, model: speakerModelPath(), centroid: path.join(MODEL_DIR, 'speaker_centroid.json'), threshold: 0.35 }, ...(NEEDS_MODEL ? { model: MODEL_DIR } : {}) });
+  send({ type: 'voice_config', enabled: VOICE_OK && (liveTalk() || (config.voice && voiceReady())), mute: config.muteWhileTalking !== false, sound: !!config.sound, wake: WAKE_OK && !!config.wakeWord, wakeName: config.wakeName || '', lang: MAC ? speechLangId() : 'auto', live: voiceModeOf(config) === 'live', stealth: !!config.stealthMode, speaker: { on: !!config.speakerGate, model: speakerModelPath(), centroid: path.join(MODEL_DIR, 'speaker_centroid.json'), threshold: 0.35 }, ...(NEEDS_MODEL ? { model: MODEL_DIR } : {}) });
   // The native listening pill beside the cursor stays hidden while the notch capsule is where I appear.
   send({ type: 'pill', on: notchMode() === 'off' });
 };
@@ -3216,6 +3217,14 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   // Live mode: a tap of the talk chord opens or hangs up the call, the call's mic frames, and the Mac going to sleep.
   // "Hey Jarvis" in Live: opens a call like a tap when none is open; during one it's ignored (never a hang-up).
   else if (m.type === 'live_wake') { if (voiceModeOf(config) === 'live' && liveCall.wakeOk()) { interruptQuietly('live'); speech.stop(); liveCall.toggle().catch((e) => console.error('live', e)); } }
+  // Stealth text capture: the typed instruction runs with no UI shown; the busy cursor shows meanwhile.
+  else if (m.type === 'stealth_submit' && config.stealthMode && typeof m.text === 'string' && m.text.trim()) {
+    const text = m.text.trim().slice(0, 4000);
+    send({ type: 'stealth_busy', on: true });
+    enqueue(text).finally(() => send({ type: 'stealth_busy', on: false }));
+  }
+  // Trigger again while a stealth task runs: drop it wherever it is.
+  else if (m.type === 'stealth_abort' && config.stealthMode) { interruptQuietly('stealth'); send({ type: 'stealth_busy', on: false }); }
   else if (m.type === 'live_toggle') { if (voiceModeOf(config) === 'live') { if (!liveCall.open) { interruptQuietly('live'); speech.stop(); } liveCall.toggle().catch((e) => console.error('live', e)); } }
   // The overlay's Esc in a call. No call to hang up (the sidecar respawned mid-call): still say closed, so Esc is let go.
   // Holding the highlight keys in Live: the call opens straight away, so she listens while the circle is drawn.
