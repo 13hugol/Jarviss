@@ -87,6 +87,20 @@ pub fn virtual_px() -> RECT {
     RECT { left: x, top: y, right: x + w, bottom: y + h }
 }
 
+/// The one screen Jarvis works on: the monitor the foreground window is on (primary when there is none).
+/// Screen captures use this instead of the whole virtual desktop, so the model sees one screen at a time
+/// and every coordinate it clicks is on the screen it is looking at.
+pub fn active_px() -> RECT {
+    let fg = unsafe { GetForegroundWindow() };
+    let mut pt = POINT { x: 0, y: 0 };
+    if !fg.0.is_null() {
+        let mut r = RECT::default();
+        let _ = unsafe { GetWindowRect(fg, &mut r) };
+        pt = POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 };
+    }
+    mon_info(unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) }).map(|m| m.px).unwrap_or_else(|| primary().px)
+}
+
 pub fn scale_at_px(x: i32, y: i32) -> f64 {
     mon_info(unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) }).map_or(1.0, |m| m.scale)
 }

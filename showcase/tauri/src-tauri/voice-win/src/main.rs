@@ -262,6 +262,7 @@ struct Voice {
     // Live mode: the talk chord opens/hangs up a call (live_toggle), and the open call's mic streams PCM.
     live_mode: bool,
     live_capture: bool,
+    live_wanted: bool, // a Live call wants the mic (capture itself pauses while stealth is on)
     live_stream: Option<Source>,
     /// This Live hold opened a call; a shortcut/cancel must hang it up (live_cancel).
     live_opened: bool,
@@ -330,6 +331,7 @@ impl Voice {
             source: None,
             live_mode: false,
             live_capture: false,
+            live_wanted: false,
             live_stream: None,
             live_opened: false,
             engine,
@@ -383,6 +385,7 @@ impl Voice {
                 emit(json!({ "type": "stealth_abort" }));
             } else {
                 stealth::arm(self.tx.clone());
+                stealth::cursor_state(Some("listening"));
             }
         } else {
             self.arm(now);
@@ -411,10 +414,30 @@ impl Voice {
     }
 
     fn set_live_capture(&mut self, on: bool) {
-        if !on {
-            self.live_capture = false;
-            self.live_stream = None;
-            log("live mic: closed");
+        self.live_wanted = on;
+        self.apply_live_capture();
+    }
+
+    // The mic itself: opened only when a call wants it and stealth is off. In stealth the stream closes at
+    // once (no capture, no tray mic indicator) and reopens when stealth ends if the call is still open.
+    fn apply_live_capture(&mut self) {
+        if self.stealth_mode {
+            if self.live_stream.is_some() {
+                self.live_capture = false;
+                self.live_stream = None;
+                log("live mic: muted in stealth");
+            }
+            return;
+        }
+        if !self.live_wanted {
+            if self.live_stream.is_some() {
+                self.live_capture = false;
+                self.live_stream = None;
+                log("live mic: closed");
+            }
+            return;
+        }
+        if self.live_stream.is_some() {
             return;
         }
         if !self.live_mode {
@@ -432,6 +455,7 @@ impl Voice {
             }
             Err(e) => {
                 log(&format!("live mic: {} ({})", e.detail, e.reason));
+                self.live_capture = false;
                 let mut msg = mic_error(&e);
                 msg["code"] = json!("live_mic");
                 emit(msg);
@@ -900,6 +924,10 @@ impl Voice {
         if self.live_mode && self.live_capture {
             return false;
         }
+        // Stealth: no mic at all, wake listening included (the chord still arms typing capture).
+        if self.stealth_mode {
+            return false;
+        }
         if !self.wake_on || self.wake_hold || self.engine.is_none() || now < self.wake_cooldown_until || now < self.wake_retry_at {
             return false;
         }
@@ -1123,10 +1151,18 @@ impl Voice {
                 // Live mode: the chord taps open the call, and the open call's mic streams raw PCM out.
                 Some("live_mode") => self.set_live_mode(msg.get("on").and_then(Value::as_bool) == Some(true)),
                 Some("live_capture") => self.set_live_capture(msg.get("on").and_then(Value::as_bool) == Some(true)),
-                Some("stealth_mode") => self.stealth_mode = msg.get("on").and_then(Value::as_bool) == Some(true),
+                Some("stealth_mode") => {
+                    self.stealth_mode = msg.get("on").and_then(Value::as_bool) == Some(true);
+                    self.apply_live_capture(); // mic closes in stealth, reopens after if a call is still open
+                    // No mic in stealth: wake listening (the open mic) stops at once; the chord keeps working.
+                    if self.stealth_mode && self.phase == Phase::Wake { self.stop_wake(); }
+                    if !self.stealth_mode { stealth::cursor_state(None); }
+                }
                 Some("stealth_busy") => {
-                    self.stealth_busy = msg.get("on").and_then(Value::as_bool) == Some(true);
-                    stealth::busy_cursor(self.stealth_busy);
+                    let st = msg.get("state").and_then(Value::as_str).map(str::to_owned)
+                        .or_else(|| if msg.get("on").and_then(Value::as_bool) == Some(true) { Some("working".to_string()) } else { None });
+                    self.stealth_busy = st.as_deref() == Some("working");
+                    stealth::cursor_state(st.as_deref());
                 }
                 Some("speaker") => self.set_speaker(&msg),
                 // Muting the speakers while listening is macOS-only for now.
@@ -1135,8 +1171,8 @@ impl Voice {
             Ev::StdinClosed => return true,
             Ev::Level(v) => self.on_level(v),
             Ev::LivePcm(data) => emit(json!({ "type": "pcm", "data": data })),
-            Ev::StealthSubmit(text) => emit(json!({ "type": "stealth_submit", "text": text })),
-            Ev::StealthCancel => emit(json!({ "type": "stealth_cancel" })),
+            Ev::StealthSubmit(text) => { stealth::cursor_state(Some("working")); emit(json!({ "type": "stealth_submit", "text": text })); }
+            Ev::StealthCancel => { stealth::cursor_state(None); emit(json!({ "type": "stealth_cancel" })); }
             Ev::AudioFailed(e) => {
                 log(&format!("audio stream: {} ({})", e.detail, e.reason));
                 if self.phase == Phase::Wake {
@@ -1165,6 +1201,7 @@ fn arg(args: &[String], name: &str) -> Option<String> {
 }
 
 fn main() {
+    stealth::restore_cursor(); // a previous run may have died with a stealth cursor set system-wide
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--perms") {
         emit(json!({ "type": "perms", "mic": if keys::mic_allowed() { "granted" } else { "denied" }, "input": audio::has_input() }));

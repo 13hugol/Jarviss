@@ -1,7 +1,8 @@
 // Stealth text capture: the talk chord arms an invisible capture instead of opening any UI. Keystrokes are
 // swallowed by a low-level keyboard hook (they never reach the foreground app), Enter submits the instruction,
-// Esc or the chord again cancels. While the instruction's task runs, the system cursor shows the busy
-// (app-starting) animation so the user can see Jarvis is working; the scheme cursor is restored afterwards.
+// Esc or the chord again cancels. The system cursor is stealth's only face, all stock Windows cursors:
+// a flipping hourglass while it listens for typing, the spinning app-starting cursor while the task runs,
+// a pointing hand briefly when done, then the arrow back. Nothing announces Jarvis.
 // Windows only; other platforms no-op (the chord keeps its usual behaviour there). No UI, no TTS, no extra
 // detection: the hook thread is the whole mechanism.
 
@@ -87,6 +88,16 @@ pub fn key_char(vk: u32, shift: bool, caps: bool) -> Option<char> {
     }
 }
 
+/// The cursor animations by name (0 off, 1 working, 2 listening, 3 done), kept pure for tests.
+pub fn state_code(state: Option<&str>) -> u8 {
+    match state {
+        Some("working") => 1,
+        Some("listening") => 2,
+        Some("done") => 3,
+        _ => 0,
+    }
+}
+
 static ARMED: AtomicBool = AtomicBool::new(false);
 static FINISHED: AtomicBool = AtomicBool::new(false);
 static CAPTURE: Mutex<Capture> = Mutex::new(Capture { text: String::new() });
@@ -107,16 +118,17 @@ pub fn cancel() {
 mod imp {
     use super::*;
     use std::sync::mpsc::Sender;
-    use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HGDIOBJ, RGBQUAD};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, DispatchMessageW, LoadCursorW, PeekMessageW, SetSystemCursor, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK,
-        IDC_APPSTARTING, IDC_ARROW, KBDLLHOOKSTRUCT, MSG, OCR_NORMAL, PM_REMOVE, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN,
+        CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, LoadCursorW, PeekMessageW, RegisterClassW, SetCursor, SetSystemCursor, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, UpdateLayeredWindow, HHOOK, HWND_TOPMOST,
+        IDC_ARROW, KBDLLHOOKSTRUCT, MSG, OCR_NORMAL, PM_REMOVE, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, ULW_ALPHA, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WNDCLASSW,
     };
 
     static HOOK: Mutex<Option<usize>> = Mutex::new(None);
-    static CURSOR_BUSY: AtomicBool = AtomicBool::new(false);
+    static CURSOR_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
     unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if code >= 0 && (wparam == WM_KEYDOWN as usize || wparam == WM_SYSKEYDOWN as usize) {
@@ -187,30 +199,251 @@ mod imp {
         });
     }
 
-    pub fn busy_cursor(on: bool) {
+    /// Force the scheme cursor back to the arrow, whatever the state machine thinks: a previous helper that
+    /// died mid-task (app restart) leaves the busy cursor set system-wide, and the dedupe in cursor_state
+    /// would never re-apply the arrow because this process's state starts at off.
+    pub fn restore_cursor() {
+        CURSOR_STATE.store(0, Ordering::SeqCst);
         unsafe {
-            if on && !CURSOR_BUSY.swap(true, Ordering::SeqCst) {
-                let c = LoadCursorW(std::ptr::null_mut(), IDC_APPSTARTING);
-                if !c.is_null() {
-                    let _ = SetSystemCursor(c, OCR_NORMAL);
+            let c = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
+            if !c.is_null() {
+                SetCursor(c);
+                let _ = SetSystemCursor(c, OCR_NORMAL);
+            }
+        }
+    }
+
+    // The stealth cursor animations are drawn by a small layered window that follows the mouse; the system
+    // cursor (and the user's scheme) is never changed — the real cursor is only hidden while the follower
+    // is up, and it comes back the moment stealth ends. Shown only while a stealth state is active.
+    const CS_W: i32 = 48;
+    const CS_H: i32 = 48;
+    static CURSOR_THREAD: AtomicBool = AtomicBool::new(false);
+    static CURSOR_HWND: Mutex<Option<usize>> = Mutex::new(None);
+    static CURSOR_LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+    pub fn cursor_state(state: Option<&str>) {
+        *CURSOR_LAST.lock().unwrap() = Some(std::time::Instant::now());
+        CURSOR_STATE.store(state_code(state), Ordering::SeqCst);
+        if state_code(state) != 0 && !CURSOR_THREAD.swap(true, Ordering::SeqCst) {
+            std::thread::spawn(cursor_thread);
+        }
+    }
+
+    unsafe extern "system" fn def_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        DefWindowProcW(hwnd, msg, wp, lp)
+    }
+
+    fn blend_px(bits: &mut [u8], x: i32, y: i32, r: u8, g: u8, b: u8, a: f32) {
+        if x < 0 || y < 0 || x >= CS_W || y >= CS_H { return; }
+        let i = ((y * CS_W + x) * 4) as usize;
+        let da = bits[i + 3] as f32 / 255.0;
+        let oa = a + da * (1.0 - a);
+        if oa <= 0.0 { return; }
+        let mix = |dc: u8, sc: u8| ((sc as f32 * a + dc as f32 * da * (1.0 - a)) / oa).round() as u8;
+        bits[i] = mix(bits[i], b);
+        bits[i + 1] = mix(bits[i + 1], g);
+        bits[i + 2] = mix(bits[i + 2], r);
+        bits[i + 3] = (oa * 255.0).round() as u8;
+    }
+
+    fn draw_disc(bits: &mut [u8], cx: f64, cy: f64, rad: f64, col: [u8; 3], alpha: f32) {
+        let r = rad.ceil() as i32;
+        for y in (cy as i32 - r)..=(cy as i32 + r) {
+            for x in (cx as i32 - r)..=(cx as i32 + r) {
+                let dx = x as f64 + 0.5 - cx;
+                let dy = y as f64 + 0.5 - cy;
+                if dx * dx + dy * dy <= rad * rad {
+                    blend_px(bits, x, y, col[0], col[1], col[2], alpha);
                 }
-            } else if !on && CURSOR_BUSY.swap(false, Ordering::SeqCst) {
-                let c = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
-                if !c.is_null() {
-                    let _ = SetSystemCursor(c, OCR_NORMAL);
+            }
+        }
+    }
+
+    fn draw_frame(bits: &mut [u8], code: u8, t: f64) {
+        for p in bits.chunks_exact_mut(4) { p.copy_from_slice(&[0, 0, 0, 0]); }
+        // The arrow itself: white fill, black edge (two point-in-polygon passes, the inner scaled to its centre).
+        let arrow: [(f64, f64); 7] = [(6.0, 3.0), (26.0, 14.0), (16.0, 14.0), (21.0, 30.0), (15.0, 32.0), (11.0, 18.0), (6.0, 22.0)];
+        let inside = |x: f64, y: f64, pts: &[(f64, f64); 7]| {
+            let mut c = false;
+            for i in 0..7 {
+                let (x1, y1) = pts[i];
+                let (x2, y2) = pts[(i + 1) % 7];
+                if ((y1 > y) != (y2 > y)) && (x < (x2 - x1) * (y - y1) / (y2 - y1) + x1) { c = !c; }
+            }
+            c
+        };
+        let inner: [(f64, f64); 7] = arrow.map(|(x, y)| (11.0 + (x - 11.0) * 0.84, 16.0 + (y - 16.0) * 0.84));
+        for y in 0..CS_H {
+            for x in 0..CS_W {
+                let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
+                if inside(px, py, &arrow) {
+                    if inside(px, py, &inner) { blend_px(bits, x, y, 255, 255, 255, 1.0); }
+                    else { blend_px(bits, x, y, 0, 0, 0, 1.0); }
                 }
+            }
+        }
+        // The badge at the arrow's tail: dark disc, teal ring, and the state's glyph.
+        let (bcx, bcy) = (36.0f64, 36.0f64);
+        for y in 0..CS_H {
+            for x in 0..CS_W {
+                let d = ((x as f64 + 0.5 - bcx).powi(2) + (y as f64 + 0.5 - bcy).powi(2)).sqrt();
+                if d <= 11.0 { blend_px(bits, x, y, 8, 20, 22, 0.92); }
+                if d > 9.6 && d <= 11.4 { blend_px(bits, x, y, 120, 255, 226, 0.85); }
+            }
+        }
+        let teal: [u8; 3] = [120, 255, 226];
+        match code {
+            1 => { // working: dots chase each other around the badge (spinning)
+                for i in 0..8 {
+                    let ang = t * 5.0 - i as f64 * 0.785;
+                    let a = 1.0 - i as f32 / 8.0;
+                    draw_disc(bits, bcx + ang.cos() * 6.0, bcy + ang.sin() * 6.0, 1.9, teal, 0.25 + 0.75 * a);
+                }
+            }
+            2 => { // listening: a ring breathing in and out, dot in the middle
+                let r = 6.5 + 1.8 * (t * 3.4).sin();
+                for y in 0..CS_H {
+                    for x in 0..CS_W {
+                        let d = ((x as f64 + 0.5 - bcx).powi(2) + (y as f64 + 0.5 - bcy).powi(2)).sqrt();
+                        if (d - r).abs() < 1.7 { blend_px(bits, x, y, teal[0], teal[1], teal[2], 0.9); }
+                    }
+                }
+                let pulse = 0.55 + 0.45 * (t * 3.4).sin() as f32;
+                draw_disc(bits, bcx, bcy, 2.2, teal, pulse.abs().clamp(0.15, 1.0));
+            }
+            3 => { // done: a check drawn in one stroke
+                let seg = |x: f64, y: f64, a: (f64, f64), b: (f64, f64)| {
+                    let (vx, vy) = (b.0 - a.0, b.1 - a.1);
+                    let u = ((x - a.0) * vx + (y - a.1) * vy) / (vx * vx + vy * vy);
+                    let u = u.clamp(0.0, 1.0);
+                    ((x - (a.0 + u * vx)).powi(2) + (y - (a.1 + u * vy)).powi(2)).sqrt()
+                };
+                for y in 0..CS_H {
+                    for x in 0..CS_W {
+                        let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
+                        if seg(px, py, (29.0, 36.0), (34.0, 41.0)) < 2.0 || seg(px, py, (34.0, 41.0), (42.0, 29.0)) < 2.0 {
+                            blend_px(bits, x, y, teal[0], teal[1], teal[2], 1.0);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn cursor_thread() {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(cursor_thread_inner));
+        if r.is_err() {
+            // The draw loop died: never leave the follower window up or the real cursor hidden.
+            CURSOR_STATE.store(0, Ordering::SeqCst);
+            CURSOR_THREAD.store(false, Ordering::SeqCst);
+            if let Some(h) = CURSOR_HWND.lock().unwrap().take() {
+                let hwnd = h as HWND;
+                unsafe {
+                    ShowWindow(hwnd, SW_HIDE);
+                    let arrow = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
+                    if !arrow.is_null() { SetCursor(arrow); }
+                    DestroyWindow(hwnd);
+                }
+            }
+        }
+    }
+
+    fn cursor_thread_inner() {
+        unsafe {
+            let hmod = GetModuleHandleW(std::ptr::null());
+            let cls_name: Vec<u16> = "JarvisStealthCursor\0".encode_utf16().collect();
+            let wc = WNDCLASSW {
+                style: 0,
+                lpfnWndProc: Some(def_wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hmod,
+                hIcon: std::ptr::null_mut(),
+                hCursor: std::ptr::null_mut(),
+                hbrBackground: std::ptr::null_mut(),
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: cls_name.as_ptr(),
+            };
+            RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, cls_name.as_ptr(), cls_name.as_ptr(), WS_POPUP, 0, 0, CS_W, CS_H, std::ptr::null_mut(), std::ptr::null_mut(), hmod, std::ptr::null());
+            if hwnd.is_null() {
+                CURSOR_THREAD.store(false, Ordering::SeqCst);
+                return;
+            }
+            *CURSOR_HWND.lock().unwrap() = Some(hwnd as usize);
+            let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            let screen_dc = GetDC(std::ptr::null_mut());
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: CS_W, biHeight: -CS_H, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, biSizeImage: 0, biXPelsPerMeter: 0, biYPelsPerMeter: 0, biClrUsed: 0, biClrImportant: 0 },
+                bmiColors: [RGBQUAD { rgbBlue: 0, rgbGreen: 0, rgbRed: 0, rgbReserved: 0 }],
+            };
+            let dib = CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+            if dib.is_null() || bits.is_null() {
+                DestroyWindow(hwnd);
+                CURSOR_THREAD.store(false, Ordering::SeqCst);
+                return;
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            let old = SelectObject(mem_dc, dib as HGDIOBJ);
+            let arrow = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
+            let blend = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: 1 };
+            let t0 = std::time::Instant::now();
+            let mut shown = false;
+            let mut msg = MSG::default();
+            loop {
+                while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    DispatchMessageW(&msg);
+                }
+                let code = CURSOR_STATE.load(Ordering::SeqCst);
+                if code != 0 {
+                    let stale = CURSOR_LAST.lock().unwrap().map(|t| t.elapsed().as_secs() > 30).unwrap_or(false);
+                    if stale {
+                        // No heartbeat from the sidecar (it died or restarted): turn off instead of stranding.
+                        crate::log("stealth cursor: watchdog off (no heartbeat)");
+                        CURSOR_STATE.store(0, Ordering::SeqCst);
+                        continue;
+                    }
+                }
+                if code == 0 {
+                    if shown {
+                        ShowWindow(hwnd, SW_HIDE);
+                        if !arrow.is_null() { SetCursor(arrow); }
+                        shown = false;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    continue;
+                }
+                let mut pt = POINT::default();
+                GetCursorPos(&mut pt);
+                let slice = std::slice::from_raw_parts_mut(bits as *mut u8, (CS_W * CS_H * 4) as usize);
+                draw_frame(slice, code, t0.elapsed().as_secs_f64());
+                let dst = POINT { x: pt.x - 6, y: pt.y - 4 };
+                let size = SIZE { cx: CS_W, cy: CS_H };
+                let src = POINT { x: 0, y: 0 };
+                let _ = UpdateLayeredWindow(hwnd, screen_dc, &dst, &size, mem_dc, &src, 0, &blend, ULW_ALPHA);
+                if !shown {
+                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    shown = true;
+                }
+                SetCursor(std::ptr::null_mut());
+                std::thread::sleep(std::time::Duration::from_millis(16));
             }
         }
     }
 }
 
 #[cfg(windows)]
-pub use imp::{arm, busy_cursor};
+pub use imp::{arm, cursor_state, restore_cursor};
 
 #[cfg(not(windows))]
 pub fn arm(_tx: std::sync::mpsc::Sender<crate::Ev>) {}
 #[cfg(not(windows))]
-pub fn busy_cursor(_on: bool) {}
+pub fn cursor_state(_state: Option<&str>) {}
+#[cfg(not(windows))]
+pub fn restore_cursor() {}
 
 #[cfg(test)]
 mod tests {
@@ -247,5 +480,14 @@ mod tests {
         assert_eq!(c.apply(0x0D, false, false), Act::Submit);
         assert_eq!(c.apply(0x1B, false, false), Act::Cancel);
         assert_eq!(c.apply(0x10, true, false), Act::Ignore, "bare Shift is not captured");
+    }
+
+    #[test]
+    fn cursor_states_are_distinct() {
+        assert_eq!(state_code(Some("working")), 1);
+        assert_eq!(state_code(Some("listening")), 2);
+        assert_eq!(state_code(Some("done")), 3);
+        assert_eq!(state_code(Some("bogus")), 0);
+        assert_eq!(state_code(None), 0);
     }
 }

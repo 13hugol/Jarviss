@@ -1,6 +1,6 @@
 // Pictures of a window (its own pixels, even under other windows) or of part of the screen, and saving them.
 use crate::logic::{fit_rect, Rect, Win};
-use crate::win::{frame_px, hwnd, px_to_pt, rect_to_px, virtual_px, window_rect_px};
+use crate::win::{active_px, frame_px, hwnd, px_to_pt, rect_to_px, window_rect_px};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::RgbaImage;
@@ -99,13 +99,13 @@ pub fn grab_window(h: HWND) -> Option<(Shot, RECT)> {
     grab_screen(fr).map(|s| (s, fr))
 }
 
-/// A window's pixels and the area they cover in screen points, or the whole virtual desktop's when `win` is None.
+/// A window's pixels and the area they cover in screen points, or the active screen's (one monitor) when `win` is None.
 pub fn pixels_of(win: Option<&Win>) -> Option<(Shot, Rect)> {
     match win {
         Some(w) => grab_window(hwnd(w.id)).map(|(s, r)| (s, px_to_pt(r))),
         None => {
-            let r = virtual_px();
-            grab_screen(r).map(|s| (s, px_to_pt(r)))
+            let r = active_px();
+            grab_screen(r).map(| s| (s, px_to_pt(r)))
         }
     }
 }

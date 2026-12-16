@@ -1810,6 +1810,11 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
     match msg.get("type").and_then(Value::as_str) {
         Some("update") => update(app, msg.get("install").and_then(Value::as_bool) == Some(true)),
         Some("login_item") => login_item(app, msg.get("on").and_then(Value::as_bool)),
+        Some("tray_tooltip") => {
+            if let (Some(tray), Some(text)) = (app.tray_by_id("jarvis"), msg.get("text").and_then(Value::as_str)) {
+                let _ = tray.set_tooltip(Some(text.to_string()));
+            }
+        }
         Some("menu") => {
             if let Some(items) = msg.get("items").and_then(Value::as_array) {
                 set_menu(app, items);
@@ -1840,7 +1845,7 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
         }
         Some("onboarding") => open_onboarding(app, msg.get("mode").and_then(Value::as_str)),
         Some("keybinds") => {
-            for (slot, which) in [(0usize, "summon"), (1, "snap"), (2, "list")] {
+            for (slot, which) in [(0usize, "summon"), (1, "snap"), (2, "list"), (3, "stealth")] {
                 if let Some(accel) = msg.get(which).and_then(Value::as_str) {
                     if let Err(e) = set_hotkey(slot, accel) {
                         eprintln!("{which} shortcut {accel}: {e}");
@@ -1887,7 +1892,7 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
         // Live mode (a Gemini Live call, switched on by voice_config's live): live_capture streams the open call's mic
         // (echo-cancelled 16 kHz PCM, back as live_pcm). macOS helper only.
         Some("live_capture") => to_voice(app, &json!({ "cmd": "live_capture", "on": msg.get("on").and_then(Value::as_bool) == Some(true) })),
-        Some("stealth_busy") => to_voice(app, &json!({ "cmd": "stealth_busy", "on": msg.get("on").and_then(Value::as_bool) == Some(true) })),
+        Some("stealth_busy") => to_voice(app, &json!({ "cmd": "stealth_busy", "state": msg.get("state") })),
         // `jarvis --talk` (Linux): start a take, or send the one under way.
         Some("talk_toggle") => to_voice(app, &json!({ "cmd": "toggle" })),
         // Jarvis is answering or speaking: the wake word waits, so it can't wake itself.
@@ -2017,6 +2022,9 @@ fn main() {
             }
             if let Err(e) = set_hotkey(1, "Control+Alt+KeyA") {
                 eprintln!("could not register the area shortcut: {e}");
+            }
+            if let Err(e) = set_hotkey(3, "Control+Alt+KeyT") {
+                eprintln!("could not register the stealth shortcut: {e}");
             }
             #[cfg(target_os = "macos")]
             refresh_screen_notches();

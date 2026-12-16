@@ -136,7 +136,7 @@ fn windows_main(cmd: &str, args: &[String]) -> ! {
             let thumb = arg(4);
             let thumb_max = arg(5).and_then(|m| m.parse().ok()).unwrap_or(900);
             let (shot, mut o) = if target == "screen" {
-                let r = win::virtual_px();
+                let r = win::active_px();
                 let Some(s) = capture::grab_screen(r) else { fail("Screen capture failed.") };
                 (s, json!({ "ok": true, "file": file, "what": "screen", "bounds": win::px_to_pt(r).ints() }))
             } else {
