@@ -185,6 +185,11 @@
 .nc-text.end { -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 14px); }
 .nc-text.short, .nc-text.top.end { -webkit-mask-image: none; }
 .nc-heard { color: var(--ink-3); }
+.nc-clock { margin-left: 8px; color: var(--ink-3); font-size: 11px; letter-spacing: .04em; white-space: nowrap; }
+.nc.no-clock .nc-clock { display: none; }
+.nc-video { display: block; width: 100%; max-height: 320px; border-radius: 10px; background: #000; margin-bottom: 10px; }
+.nc-video[hidden] { display: none; }
+.nc.has-video .nc-text { display: none; }
 /* Each line is its own paragraph with its own direction (Arabic and Hebrew run right to left, in the Arabic font). */
 .nc-line:dir(rtl) { font-family: "Jarvis Arabic RTL", "Martian Mono", "Jarvis Arabic", ui-monospace, Menlo, monospace; }
 .nc-choices { display: flex; gap: 8px; margin-top: 12px; }
@@ -215,8 +220,8 @@
   const announce = (t) => { sr.textContent = ''; setTimeout(() => { sr.textContent = String(t ?? '').replace(/\*\*|__|`|^#+\s*/gm, ''); }, 60); };
   el.innerHTML = '<div class="nc-skin" aria-hidden="true"><i class="nc-glow l"></i><i class="nc-glow r"></i></div>'
     + '<div class="nc-row"><span class="nc-mark">JARVIS</span><canvas class="nc-globe" aria-hidden="true"></canvas>'
-    + '<div class="nc-status"><canvas class="nc-wave" aria-hidden="true"></canvas><span class="nc-label"></span></div></div>'
-    + '<div class="nc-body"><p class="nc-text"></p><div class="nc-choices" hidden></div></div>';
+    + '<div class="nc-status"><canvas class="nc-wave" aria-hidden="true"></canvas><span class="nc-label"></span><span class="nc-clock" aria-hidden="true"></span></div></div>'
+    + '<div class="nc-body"><video class="nc-video" playsinline controls hidden></video><p class="nc-text"></p><div class="nc-choices" hidden></div></div>';
   // The goo: blurred, then its alpha thresholded, so shapes that touch melt into one (metaballs). The notch, a tongue,
   // the pill and two droplets live in it while it pours out or melts back. It's drawn twice from the same shapes:
   // - fill: the capsule's black, faded by a vertical mask so the bridge is black where it leaves the notch, clear in
@@ -281,7 +286,7 @@
   };
   // The shape it should have now: open for a prompt or a reply (unless folded), else the slim one.
   // The card waits for the pill to split off the notch, and goes back in before the pill does.
-  const want = () => (!st.retractT && st.liq?.dir !== 'out' && (st.prompt || (st.text && !st.folded)) ? 'full' : 'compact');
+  const want = () => (!st.retractT && st.liq?.dir !== 'out' && (st.prompt || st.video || (st.text && !st.folded)) ? 'full' : 'compact');
   const apply = (s) => {
     if (drop()) return applyDrop(s);
     el.style.setProperty('--y', '0px');
@@ -431,6 +436,7 @@
       if (st.open) return;
       el.classList.remove('on', 'closing');
       st.liq = null; goo.style.display = 'none'; el.classList.remove('liquid'); st.folded = false; st.minW = 0; st.statusW = null;
+      clearVideo();
       st.text = ''; st.heard = ''; st.follow = true; textEl.textContent = ''; choicesEl.hidden = true; choicesEl.textContent = ''; setMode(null, '');
     }, reduced() ? 200 : 760);
   };
@@ -459,7 +465,7 @@
     if (st.follow) textEl.scrollTop = textEl.scrollHeight;
     edges();
     // The card eases to its new height as lines arrive, instead of jumping a line at a time.
-    const body = $('.nc-body'); body.style.setProperty('--bh', `${Math.ceil(textEl.offsetHeight + (choicesEl.hidden ? 0 : choicesEl.offsetHeight + 12) + 30)}px`);
+    const body = $('.nc-body'); body.style.setProperty('--bh', `${Math.ceil(textEl.offsetHeight + (st.video ? $('.nc-video').offsetHeight + 10 : 0) + (choicesEl.hidden ? 0 : choicesEl.offsetHeight + 12) + 30)}px`);
     apply(want()); } }); };
   const render = () => {
     const words = st.text || st.heard;
@@ -580,6 +586,12 @@
     const dt = Math.min(0.05, (now - last) / 1000); last = now;
     if (!el.classList.contains('on')) { raf = 0; return; }
     drawGlobe(dt);
+    // The clock in the status slot, kept to the minute.
+    el.classList.toggle('no-clock', R.clockOn === false);
+    if (typeof Date !== 'undefined') {
+      const d = new Date(), min = d.getHours() * 60 + d.getMinutes();
+      if (st.clockMin !== min) { st.clockMin = min; const c = $('.nc-clock'); if (c) c.textContent = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }); }
+    }
     if (drop()) dropStep();
     else if (st.liq || goo.style.display === 'block') { st.liq = null; goo.style.display = 'none'; el.classList.remove('liquid'); }
     // The glows, one each end:
@@ -724,7 +736,7 @@
     return within(el.getBoundingClientRect(), x, y) || (drop() && shape === 'full' && within($('.nc-body').getBoundingClientRect(), x, y));
   };
   // Clicks go to the app below unless there's something to act on: Allow buttons, or a reply to fold or open.
-  const takes = () => !!st.prompt || !!st.text;
+  const takes = () => !!st.prompt || !!st.text || !!st.video;
   R.notchHit = (x, y, sample = true) => {
     if (!sample) return inside(x, y) && takes();
     st.px = x; st.py = y;
@@ -759,7 +771,15 @@
 
   // ---------- API ----------
   // A new turn starts clean: anything left from the last one (a reply still lingering, or one folding away) goes.
+  const clearVideo = () => {
+    if (!st.video) return;
+    st.video = null;
+    const v = $('.nc-video');
+    v.pause?.(); v.removeAttribute?.('src'); v.load?.();
+    v.hidden = true; el.classList.remove('has-video');
+  };
   const fresh = () => {
+    clearVideo();
     st.text = ''; st.heard = ''; st.prompt = null; st.folded = false; st.lingerAt = 0; st.speech = null; st.minW = 0; st.statusW = null; st.follow = true;
     textEl.textContent = ''; choicesEl.hidden = true; choicesEl.textContent = '';
     if (st.open) refit();
@@ -811,6 +831,7 @@
     },
     tool(words) { if (closing() || st.lingerAt) fresh(); st.lingerAt = 0; setMode('tool', words || 'Working'); show(); },
     text(chunk) {
+      clearVideo();
       if (closing()) fresh();
       st.lingerAt = 0;
       if (!st.text) chunk = String(chunk).replace(/^\s+/, '');
@@ -822,7 +843,7 @@
       // A turn cut short by talking again ends while the mic is already on: the capsule stays listening.
       if (st.mode === 'listen' && st.open) return;
       st.speech = speech ?? null;
-      if (!st.text && !st.prompt) { close(); return; }
+      if (!st.text && !st.prompt && !st.video) { close(); return; }
       if (!st.prompt && !st.folded && st.mode !== 'talk' && st.mode !== 'error') setMode('done', '');
       if (st.text && !st.prompt && st.mode !== 'error') announce(st.text);
       linger();
@@ -837,6 +858,21 @@
     say(text) { if (R.notch._busy?.() && st.text) return; st.text = ''; this.text(text); this.done(); },
     // The reply moved to the research card: the capsule stops showing it.
     reset() { st.text = ''; st.heard = ''; render(); },
+    // A video in the reply (a clip or a YouTube link Jarvis spoke): it plays in the capsule, controls and all;
+    // the words stay underneath for when it is folded away. The same clip again (streamed chunks re-detect it)
+    // is a no-op, so playback never restarts mid-stream.
+    video(src) {
+      src = String(src ?? '');
+      if (!src) return;
+      if (st.video === src) { show(); return; }
+      const v = $('.nc-video');
+      st.video = src; st.lingerAt = 0; st.folded = false; st.speech = null;
+      setMode('reply', '');
+      v.src = src; v.hidden = false; el.classList.add('has-video');
+      hot(true);
+      const p = v.play?.(); p?.catch?.(() => {});
+      show(); refit();
+    },
     // Allow / Don't allow. onChoose(i): the first answers yes. The host's hidden field still takes Y, N, Tab, Enter.
     prompt(question, choices, onChoose) {
       if (closing()) fresh();

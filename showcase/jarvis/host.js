@@ -259,6 +259,16 @@
   // bubble doesn't ride along on the drawing cursor. Drawings themselves, and a new request or an error, never wait.
   let deferred = null;
   const PASS = new Set(['draw', 'ink_clear', 'ink_stale', 'start', 'error', 'tool_target', 'tool_image', 'list_items']);
+  // A clip or a YouTube link in what Jarvis is saying: the capsule plays it (notch.video). At the cursor the
+  // bubble keeps the link as text, as it always has.
+  const mediaUrl = (t) => {
+    for (const u of String(t).match(/https?:\/\/[^\s)'"<>]+/gi) ?? []) {
+      const yt = u.match(/(?:youtube\.com\/(?:watch\?v=|shorts\/)|youtu\.be\/)([\w-]{6,})/i);
+      if (yt) return `https://www.youtube.com/embed/${yt[1]}?autoplay=1&rel=0`;
+      if (/\.(mp4|webm|mov|m4v)(\?.*)?$/i.test(u)) return u;
+    }
+    return null;
+  };
   function onAgent(e) {
     if (e.type === 'start' || e.type === 'error') flushDeferred();
     // Notch mode: the words and the end of the turn go to the capsule, never held behind a drawing.
@@ -321,6 +331,8 @@
           nextMood = null;
           spoken += e.text;
           N().text(e.text);
+          const vid = mediaUrl(spoken);
+          if (vid) N().video?.(vid);
           break;
         }
         if (speech && LISTY.test(spoken + e.text)) {
@@ -542,6 +554,7 @@
     if (m.kind === 'speech') { Jarvis.voiceOut?.handle(m); return; } // plays on, even while it changes screens
     if (held) { held.q.push(m); return; }
     if (m.kind === 'notch') { if (Jarvis.notch) { Jarvis.notch.enabled = !!m.on; if (m.style) Jarvis.notch.style = m.style; if (!m.on) Jarvis.notch.close(); } return; }
+    if (m.kind === 'clock') { Jarvis.clockOn = !!m.on; return; }
     if (m.kind === 'sound') { if (Jarvis.sfx) Jarvis.sfx.enabled = m.on; return; }
     if (m.kind === 'size') { for (const t of Jarvis.tiles ?? []) t.creature.setForm?.(m.size); return; }
     if (m.kind === 'look') {
@@ -575,7 +588,7 @@
     if (m.kind === 'summon') {
       // ⌃⌥S toggles; the menu's Show Sidekick only ever shows.
       const a = getAgent();
-      if (m.show || !a.visible) { if (a.show({ summoned: true })) a.act('wave'); }
+      if (m.show || !a.visible) { if (capR()) N().close(); if (a.show({ summoned: true })) a.act('wave'); }
       else {
         // Sent away mid-answer: it stops talking too, like Esc (#108).
         if (responding || Jarvis.voiceOut?.playing()) { send({ type: 'menu', id: 'stop', via: 'hide' }); Jarvis.voiceOut?.stop(); }

@@ -539,7 +539,7 @@
       // The text holds still to be read: the body's small drifts while it idles and talks don't move the bubble
       // (each one jumped the text a whole cell). It moves once the body really has, or rides with it while it's
       // carried along with the cursor.
-      if (bb.ax == null || m.drive || Math.hypot(m.x - bb.ax, m.y - bb.ay) > k.R * 0.6) { bb.ax = m.x; bb.ay = m.y; }
+      if (bb.ax == null || m.drive || m.dragging || m.flung || Math.hypot(m.x - bb.ax, m.y - bb.ay) > k.R * 0.6) { bb.ax = m.x; bb.ay = m.y; }
       const ax = bb.ax, ay = bb.ay;
       const skew = clamp((ax - W / 2) * -0.15, -w * 0.3, w * 0.3);
       const place = {
@@ -570,7 +570,7 @@
       bb.below = bb.side === 'below';
       const tgt = place[bb.side], maxX = Math.max(L0, R0 - w), maxY = Math.max(T0, B0 - h);
       // Following the cursor: carry the bubble along with the body exactly, so it can't trail or wobble.
-      if (m.drive && bb.mx != null) {
+      if ((m.drive || m.dragging || m.flung) && bb.mx != null) {
         const ddx = m.x - bb.mx, ddy = m.y - bb.my;
         bb.x.x += ddx; bb.y.x += ddy; bb.tail.x.x += ddx; bb.tail.y.x += ddy;
       }
@@ -800,6 +800,14 @@
       const g = tagPlace({ w, h: TAG_H }, { x: b?.ax ?? m.x, y: b?.ay ?? m.y, r: k.R }, bounds(), b && { side: b.side, x: b.x.x, y: b.y.x, w: b.w.x, h: b.h.x }, b?.tagSpot);
       if (b) b.tagSpot = g.spot;
       return g;
+    };
+    // The clock tag: with a speech bubble open and no tool running, the tag under the body shows the time. It is
+    // placed from the bubble's anchor like every tag, so it stays with the words wherever they are carried.
+    let clockCache = null;
+    const clockTag = () => {
+      const s = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      if (!clockCache || clockCache.detail !== s) clockCache = { label: '', detail: s, age: 99, out: 0, status: 'tick' };
+      return clockCache;
     };
     const drawTag = (ctx, st) => {
       const g = tagBox(st), { verb, thing } = tagWords(st), fail = st.status === 'fail';
@@ -1302,6 +1310,7 @@
         const add = (x0, y0, x1, y1) => { e = e ? [Math.min(e[0], x0), Math.min(e[1], y0), Math.max(e[2], x1), Math.max(e[3], y1)] : [x0, y0, x1, y1]; };
         for (const bb of [b, ...dying]) if (bb) { add(bb.x.x - 8, bb.y.x - 8, bb.x.x + bb.w.x * 1.08 + 8, bb.y.x + bb.h.x * 1.08 + 8); add(bb.tail.x.x - 8, bb.tail.y.x - 8, bb.tail.x.x + 8, bb.tail.y.x + 8); }
         if (tool) { const g = tagBox(tool); add(g.x, g.y - 10, g.x + g.w, g.y + g.h); }
+        else if (b && !b.input && b.kind === 'speech' && !b.closing && R.clockOn !== false) { const g = tagBox(clockTag()); add(g.x, g.y - 10, g.x + g.w, g.y + g.h); }
         return e;
       },
       // The body is drawn snapped to its grid cell while it follows (10-dither.js): bubbles riding with it move too.
@@ -1320,6 +1329,7 @@
         // The tag goes under every bubble, so it can never cover the words or the Allow and Don't allow buttons of the
         // open one, nor sit on one that's fading out (the tag takes its usual spot back as soon as a bubble closes).
         if (tool) drawTag(ctx, tool);
+        else if (b && !b.input && b.kind === 'speech' && !b.closing && R.clockOn !== false) drawTag(ctx, clockTag());
         for (const bb of dying) { drawBubble(ctx, bb); drawText(ctx, env, bb); }
         if (b) { drawBubble(ctx, b); drawText(ctx, env, b); }
       },
