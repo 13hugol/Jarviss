@@ -121,4 +121,17 @@ R.notch.close(); flush(); frames();
   R.notch.close(); flush(); frames(); R.notch.text('a new reply'); frames();
   assert.equal(t.scrollTop, 1000, 'a new reply starts at its newest line');
 }
+// Videos play in the capsule: a clip Jarvis speaks is handed to the video element (autoplay attempted, controls
+// always there), the capsule takes clicks while it plays, the same clip re-detected mid-stream does not restart
+// it, and the next words clear it.
+{
+  R.notch.video('https://example.com/clip.mp4'); frames();
+  const vid = els.find((e) => e.src === 'https://example.com/clip.mp4');
+  assert.ok(vid, 'the clip reaches the video element');
+  assert.equal(R.notchTakes(), true, 'the capsule takes clicks while a video plays');
+  R.notch.video('https://example.com/clip.mp4'); frames();
+  assert.equal(els.filter((e) => e.src === 'https://example.com/clip.mp4').length, 1, 'the same clip again does not reload');
+  R.notch.text('words again'); frames();
+  assert.equal(vid.hidden, true, 'new words clear the video');
+}
 console.log('notch tests: passed');

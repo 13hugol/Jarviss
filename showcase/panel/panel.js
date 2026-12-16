@@ -884,7 +884,7 @@
             { minimal: 'Fastest replies; tools answer right away. The default.', low: 'Background reasoning with thought summaries; slower replies. Tool calls above Minimal need a billing-enabled Gemini key: on free keys they may never fire.', medium: 'More background reasoning; slower still. Needs a billing-enabled key for tool calls; on free keys use Minimal.', high: 'Deepest background reasoning; slowest. Needs a billing-enabled key for tool calls; on free keys use Minimal.' }),
           toggle('Continuous proactive screen feed', 'Stream screen frames to Gemini at up to 1 per second during an active Live call. With this opt-in, Gemini may speak without the wake word when a meaningful screen change needs attention. Starts next call and uses extra tokens.', !!state.liveProactiveVideo, () => act('liveproactivevideo'), 'liveproactivevideo'),
           toggle('Parent agent (OpenCode)', 'Hand big, long-running coding jobs to OpenCode as a background parent. Jarvis only calls it for large multi-step tasks, never routine questions, and the result comes back as news. Needs "Allow File Edits and Commands" on. Changes apply after restart.', !!state.opencodeParent, () => act('opencodeparent'), 'opencodeparent'),
-          toggle('Stealth mode', 'Proactive screen feed only, with actions taken automatically and no approval windows. Hard safety blocks (secrets, read-only notes, dangerous commands) still stop actions. Decisions leave a tiny trace in the log. Applies to the next call.', !!state.stealthMode, () => act('stealthmode'), 'stealthmode'),
+          toggle('Stealth mode', 'Hides every visual and sound: Jarvis works invisibly (the pointer spins while working, animates differently while listening for your typing, and finishes with a brief animation). Typing still works (sent to Jarvis Live as silent text, no audio); the mic stays off. Press the shortcut again and everything comes straight back.', !!state.stealthMode, () => act('stealthmode'), 'stealthmode'),
           toggle('Self-improving harness', 'Hermes-style learning loop: every few turns a background review distils lessons from recent work into your skills and memory (capped, safety-checked, traced in the log). Uses extra model calls when on.', !!state.hermesHarness, () => act('hermesself'), 'hermesself'),
           toggle('Voice match only', 'Only your voice can wake Jarvis: the first few successful wakes enroll your voice, after that a wake phrase from another voice is ignored. Downloads a 25 MB speaker model the first time.', !!state.speakerGate, () => act('speakergate'), 'speakergate'),
           el('p', { className: 'why', textContent: state.hermesStatus || '' }),
@@ -1001,7 +1001,7 @@
           link('Change', () => act('wakename'), { k: 'wakename', aria: 'Change the wake word name' })) : null))];
   }
   // The keys that work from anywhere. On Wayland no app may hold its own, so it lists the commands to bind instead.
-  const SHORTCUT_LABELS = { summon: 'Show or hide me', snap: 'Ask about an area', list: 'Your list' };
+  const SHORTCUT_LABELS = { summon: 'Show or hide me', snap: 'Ask about an area', list: 'Your list', stealth: 'Stealth mode on/off' };
   function shortcutsPage() {
     const b = state.bind, sc = state.shortcuts, w = state.writeKeys;
     if (b) {
@@ -1085,6 +1085,8 @@
     return [
       group('General', 'What I may do, and when I start.', null,
         toggle('Sound effects', null, state.sound, () => act('sound'), 'sound'),
+        toggle('Overlay clock', 'Show the time beside Jarvis in the overlay (bubble tag and capsule).', state.overlayClock !== false, () => act('overlayclock'), 'overlayclock'),
+        toggle('Save conversation logs', 'Every conversation in full — your words, replies, tool calls and timings — in ~/Jarvis/Data/logs (daily .jsonl and .md files).', state.conversationLog !== false, () => act('convlog'), 'convlog'),
         state.notch != null ? group('Where I appear', 'Beside your cursor, or from the top of the screen.', null,
           picks('Where I appear', [['off', 'Beside the cursor'], ['drop', 'Capsule'], ...(state.notchReal ? [['spread', 'Notch']] : [])], state.notch, (x) => act(`notch_${x}`), 'notch',
             { off: 'Everything beside your cursor, as usual.', spread: 'Everything in the notch, widening sideways.', drop: state.notchReal ? 'Everything in a capsule that drops from the notch.' : 'Everything in a capsule at the top of the screen.' })) : null,

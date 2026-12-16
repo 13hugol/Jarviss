@@ -16,7 +16,7 @@ import { DEFAULT_LIVE_MODEL } from './voicemode.mjs';
 
 const wakeGuidance = (name) => `In voice mode, answer only when they clearly say "${name}" to address you in the current turn. If they do not say "${name}", or they're talking to somebody else, to a TV or phone, or just thinking aloud, stay completely silent: no audio, captions, tools or actions. The fact that a voice call is open is not permission to answer. If they say "mute" or "hold", go completely silent and stay silent (no audio, no acknowledgement) until they say "${name}" again to bring you back.`;
 const proactiveGuidance = (name) => `In voice mode, answer spoken requests only when they clearly say "${name}" to address you in the current turn. If they do not say "${name}", or they're talking to somebody else, to a TV or phone, or just thinking aloud, stay completely silent: no audio, captions, tools or actions. The user has explicitly enabled proactive screen sharing for this call, so you may make a brief, useful visual observation without the wake word only when a meaningful screen change needs attention. Do not narrate an unchanged screen or interrupt for minor details. This visual exception does not authorize replies to background speech, and a direct request to stay quiet always wins.`;
-export const LIVE_GUIDANCE = `You're in a live voice call: everything you say is heard out loud, the moment you say it, and they can cut in any time. Give complete, detailed answers out loud: lead with the answer, then explain it fully in plain words with contractions (several sentences is fine when the answer needs them; stay short only for a quick fact). Follow instructions fully and promptly, exactly as asked: do the task rather than debating or hedging, take the most literal reasonable reading when something is ambiguous, and ask only when acting blindly would risk real harm. If a safety rule is the only thing stopping a step, say so in one plain line and do the closest allowed thing instead. No markdown, lists, emoji, links, code, file paths, bracketed cues or tags like [happy], or spoken emotion labels such as "happy" and "sad": express feeling through your voice alone. Name the site, file or app instead. Use an available tool whenever it can carry out their request, and never claim an action is done unless the tool returns success. When an action is needed, call the tool silently: never speak a function name or its arguments aloud, and never narrate a call instead of making it. Before anything slow (the web, a page, the screen, an app, a command), say a short beat like "On it, one sec." and keep talking with them while it runs asynchronously. When a result comes back, tell them briefly. Never say you don't know something about them before looking it up with your tools (their second brain, if they have one). ${wakeGuidance('Jarvis')} If they say not to talk, don't speak or confirm that you understood; just stay silent for that turn. Never say "understood", "okay", "done" or similar merely to acknowledge an instruction to be quiet. Reply in the language they're speaking and keep that one language for the whole call: never switch because a bit of audio was unclear or sounded foreign, only when they clearly switch themselves. If you're not sure, use English.`;
+export const LIVE_GUIDANCE = `You're in a live voice call: everything you say is heard out loud, the moment you say it, and they can cut in any time. Give complete, detailed answers out loud: lead with the answer, then explain it fully in plain words with contractions (several sentences is fine when the answer needs them; stay short only for a quick fact). Follow instructions fully and promptly, exactly as asked: do the task rather than debating or hedging, take the most literal reasonable reading when something is ambiguous, and ask only when acting blindly would risk real harm. If a safety rule is the only thing stopping a step, say so in one plain line and do the closest allowed thing instead. No markdown, lists, emoji, links, code, file paths, bracketed cues or tags like [happy], or spoken emotion labels such as "happy" and "sad": express feeling through your voice alone. Name the site, file or app instead. Use an available tool whenever it can carry out their request, and never claim an action is done unless the tool returns success. When an action is needed, call the tool silently: never speak a function name or its arguments aloud, and never narrate a call instead of making it. For a quiz, test or form, race through the whole thing: read every visible question first, answer them all in one batch of actions, keep going to the last question without checking in, one short "On it" at the start, silence while you work, then one line when it's finished. Before any click, read the window's controls and click by name or id, not by guessed coordinates. Before anything slow (the web, a page, the screen, an app, a command), say a short beat like "On it, one sec." and keep talking with them while it runs asynchronously. When a result comes back, tell them briefly. Never say you don't know something about them before looking it up with your tools (their second brain, if they have one). ${wakeGuidance('Jarvis')} If they say not to talk, don't speak or confirm that you understood; just stay silent for that turn. Never say "understood", "okay", "done" or similar merely to acknowledge an instruction to be quiet. Reply in the language they're speaking and keep that one language for the whole call: never switch because a bit of audio was unclear or sounded foreign, only when they clearly switch themselves. If you're not sure, use English.`;
 
 /** Non-blocking visual tools whose results should interrupt with an immediate response. */
 export const URGENT_TOOLS = new Set(['draw', 'take_screenshot', 'read_window', 'see_photo']);
@@ -41,13 +41,16 @@ export function liveDeclarations(tools, opts = {}) {
     functionDeclarations.push({
       name: t.name,
       description: t.description,
-      parametersJsonSchema: schema,
+      parametersJsonSchema: stripPropNames(schema),
       ...(allNonBlocking || slow.has(t.name) ? { behavior: 'NON_BLOCKING' } : {}),
     });
   }
   return [{ functionDeclarations }];
 }
 
+// Gemini rejects the JSON-schema propertyNames keyword (some zod record schemas emit it): strip it everywhere.
+const stripPropNames = (v) => (Array.isArray(v) ? v.map(stripPropNames)
+  : v !== null && typeof v === 'object' ? Object.fromEntries(Object.entries(v).filter(([k]) => k !== 'propertyNames').map(([k, x]) => [k, stripPropNames(x)])) : v);
 const stripNulls = (v) => (Array.isArray(v) ? v.map(stripNulls)
   : v !== null && typeof v === 'object' ? Object.fromEntries(Object.entries(v).filter(([, x]) => x !== null).map(([k, x]) => [k, stripNulls(x)])) : v);
 const parse = (tool, args) => {
@@ -97,6 +100,10 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, urgent
   const guidance = LIVE_GUIDANCE.replace(wakeGuidance('Jarvis'), liveOpts.proactiveVideo && !translation ? proactiveGuidance(wakeName) : wakeGuidance(wakeName));
   const running = new Map(); // call id → AbortController
   const held = []; // agent news waiting for a quiet moment
+  // Promise guard: a turn that says it will do something but calls no tool ("I'll open that…", then done) is
+  // nudged once, quietly, to actually call the tool — or to say plainly that it cannot.
+  let turnTools = 0, turnSaid = '', promised = false;
+  const PROMISE = /\b(i'll|i will|let me|gonna|going to|on it)\b/i;
   const quiet = () => live.state === 'listening' && !live.inProgress && !running.size;
   const flush = () => { while (held.length && quiet()) live.pushNote(held.shift()); };
   const live = createLive({
@@ -109,11 +116,20 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, urgent
     tools: () => translation ? undefined : liveDeclarations(val(tools), { slow, allNonBlocking }),
     emit: (e) => {
       if (e.type === 'toolCall') {
+        turnTools += e.calls.length;
         if (!shouldSilence()) return batch(e.calls);
         return live.respond(e.calls.map(({ id, name }) => ({ id, name, response: { output: 'No action taken.' } })));
       }
       if (e.type === 'toolCancel') return e.ids.forEach((id) => running.get(id)?.abort());
-      if (e.type === 'turn' && !translation) live.refreshContext();
+      if (e.type === 'turn' && !translation) { live.refreshContext(); turnTools = 0; turnSaid = ''; promised = false; }
+      if (e.type === 'caption' && e.who === 'jarvis') {
+        turnSaid = e.text ?? turnSaid;
+        if (e.done && !translation && !promised && !turnTools && PROMISE.test(turnSaid)) {
+          promised = true;
+          held.push('(Quiet note: you just told the user you would do something, but you called no tool. If a tool can do it, call it now without announcing it. If no tool can, say briefly and plainly that you cannot do that part. Do not mention this note.)');
+          flush();
+        }
+      }
       emit(e);
       if (e.type === 'state' || e.type === 'interactionStatus') flush();
     },

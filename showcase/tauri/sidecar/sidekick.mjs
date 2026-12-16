@@ -92,7 +92,13 @@ let intro = null; // the get-to-know-you chat, while it's on
 // A reply's voice keeps going where it started, even after the chat ends mid-sentence; "stop" goes to both.
 const guideVoices = new Set();
 const ui = (msg) => {
-  if (config.stealthMode && !onboarding && !intro) return; // stealth: no UI at all, work happens silently
+  if (config.stealthMode && !onboarding && !intro) {
+    // Stealth: no UI or sound at all. A failed turn drops the pointer straight back (no finishing
+    // animation), so failure reads differently from completion even with everything hidden.
+    if (msg.kind === 'agent' && msg.e?.type === 'error') { stealthTurnFailed = true; stealthCursor(null); }
+    else if (msg.kind === 'say' && stealthCursorState === 'working') { stealthTurnFailed = true; stealthCursor(null); }
+    return;
+  }
   if (msg.kind === 'speech') {
     if (msg.stop) { send({ type: 'onboard', msg }); return send({ type: 'ui', msg }); }
     if (guideVoices.has(msg.id)) { if (msg.end) guideVoices.delete(msg.id); return send({ type: 'onboard', msg }); }
@@ -100,21 +106,51 @@ const ui = (msg) => {
   if (intro && msg.kind === 'agent') return send({ type: 'onboard', msg: { kind: 'chat', e: msg.e } });
   send({ type: 'ui', msg });
 };
-let stealthBusyState = false, stealthBusyTimer = null;
-function stealthBusyOff() {
-  if (!stealthBusyState) return;
-  stealthBusyState = false;
-  clearTimeout(stealthBusyTimer);
-  send({ type: 'stealth_busy', on: false });
+let stealthCursorState = null, stealthCursorTimer = null;
+let stealthTurnFailed = false; // set when a stealth turn fails, so it gets no finishing animation
+let stealthOpenedCall = false; // a Live call stealth itself opened for a typed turn (hung up when stealth ends)
+// The pointer is stealth's only face: spinning while a task runs, a different animation while it listens for
+// typed instructions, a brief finishing animation when done. Stock system cursors, drawn by the helper:
+// application-side only, nothing to do with the model.
+function stealthCursor(state) {
+  if (stealthCursorState === state && state !== null) return; // off always goes out: a restarted helper/sidecar pair can disagree
+  stealthCursorState = state;
+  clearTimeout(stealthCursorTimer);
+  send({ type: 'stealth_busy', state, on: state === 'working' });
+  if (state === 'working') { stealthCursorTimer = setTimeout(stealthCursorDone, 45_000); stealthCursorTimer.unref?.(); }
+  else if (state === 'done') { stealthCursorTimer = setTimeout(() => stealthCursor(null), 1400); stealthCursorTimer.unref?.(); }
 }
-function stealthBusyOn() {
-  if (stealthBusyState) return;
-  stealthBusyState = true;
-  send({ type: 'stealth_busy', on: true });
-  clearTimeout(stealthBusyTimer);
-  stealthBusyTimer = setTimeout(stealthBusyOff, 45_000);
-  stealthBusyTimer.unref?.();
+function stealthCursorDone() { if (stealthCursorState === 'working') stealthCursor('done'); }
+// Heartbeat: while a stealth animation is up, re-state it every 10 s. If this sidecar dies, the helper's
+// watchdog turns the animation (and the hidden real cursor) off instead of stranding it.
+setInterval(() => { if (stealthCursorState) send({ type: 'stealth_busy', state: stealthCursorState, on: stealthCursorState === 'working' }); }, 10000).unref?.();
+// Stealth is a presentation mode, fully application-side: every visual and sound stops, the mic is never used,
+// and typed instructions still run (as plain text turns). Leaving brings the UI, audio and tray straight back.
+// Shortcut, panel, tray and self_configure all come through here.
+function setStealth(on) {
+  on = !!on;
+  if (on === !!config.stealthMode) return;
+  config.stealthMode = on;
+  saveConfig();
+  stealthCursor(null);
+  if (on) {
+    // No mic in stealth: PCM frames are dropped at the gate below, so nothing the mic hears ever reaches
+    // the model. A Live call may stay open for typed turns; Classic simply stays Classic.
+  } else if (stealthOpenedCall) {
+    stealthOpenedCall = false;
+    if (liveCall.open) liveCall.hangUp('stealth-off');
+  }
+  voiceConfig(); // helper: capture arm/disarm, wake listening off, tray hide/show follow this flag
+  logLine('stealth_mode', { on });
+  menu();
+  if (!on) {
+    // Fresh start, not just unhide: clear whatever was frozen on screen (Esc stops/hides it), then pop the
+    // sidekick back in beside the cursor a beat later. A plain summon would toggle it away if it was visible.
+    ui({ kind: 'esc' });
+    setTimeout(() => { if (!config.stealthMode) ui({ kind: 'summon', show: true }); }, 350).unref?.();
+  }
 }
+
 const ob = (msg) => send({ type: 'onboard', msg });
 const say = (text, mood) => (onboarding ? ob({ kind: 'say', text, mood }) : ui({ kind: 'say', text, mood }));
 const sayOut = say;
@@ -146,8 +182,8 @@ const FAST = { anthropic: 'claude-haiku-5-5', openai: 'gpt-6-luna', gemini: 'gem
 // ---------- config ----------
 // On Windows, Ctrl+Alt is AltGr on many keyboards (Ctrl+Alt+S types "ś" in Polish), so it uses Ctrl+Shift.
 const DEFAULT_KEYS = process.platform === 'win32'
-  ? { talk: ['control', 'option'], summon: 'Control+Shift+KeyS', snap: 'Control+Shift+KeyA', list: 'Control+Shift+KeyL' }
-  : { talk: ['control', 'option'], summon: 'Control+Alt+KeyS', snap: 'Control+Alt+KeyA', list: 'Control+Alt+KeyL', ...(process.platform === 'darwin' ? { highlight: ['control', 'command'] } : {}) };
+  ? { talk: ['control', 'option'], summon: 'Control+Shift+KeyS', snap: 'Control+Shift+KeyA', list: 'Control+Shift+KeyL', stealth: 'Control+Shift+KeyT' }
+  : { talk: ['control', 'option'], summon: 'Control+Alt+KeyS', snap: 'Control+Alt+KeyA', list: 'Control+Alt+KeyL', stealth: 'Control+Alt+KeyT', ...(process.platform === 'darwin' ? { highlight: ['control', 'command'] } : {}) };
 // The look a fresh install starts with (sidekick LOOKS below).
 const DEFAULT_LOOK = 'jarvis';
 const DEFAULTS = {
@@ -177,6 +213,8 @@ const DEFAULTS = {
   stealthMode: false, // proactive video only + actions auto-approved (hard safety blocks still stop them); decisions leave a tiny 'stealth' trace in the log
   hermesHarness: false, // self-improving loop (hermes.mjs): periodic reflection into memory + skills, weekly curator
   hermesApprove: false, // stage reflection proposals for hermes_apply instead of writing skills/memory directly
+  overlayClock: true,
+  conversationLog: true, // save every conversation in full (logs/conversations-*.jsonl + .md) // the time shown in the overlay (speech-bubble clock tag + capsule clock); off hides both
   hermesEvery: 10, // turns between reflections
   speakerGate: false, // only the enrolled voice's wake phrase opens a call/take (speaker.rs in the voice helper)
   liveVad: null, // optional automatic-VAD tuning for a Live call ({start, end: 'high'|'low', prefixPaddingMs, silenceDurationMs}); null = the server defaults
@@ -452,10 +490,10 @@ function applyKeys(m) {
     }
     next.write = m.write === 'off' ? null : m.write;
   }
-  for (const which of ['summon', 'snap', 'list']) {
+  for (const which of ['summon', 'snap', 'list', 'stealth']) {
     if (m[which] === undefined) continue;
     if (!validSummon(m[which])) return 'Use at least one of Control, Option or Command, plus a key.';
-    if (['summon', 'snap', 'list'].some((o) => o !== which && m[which] === next[o])) return 'That shortcut is already used for something else here.';
+    if (['summon', 'snap', 'list', 'stealth'].some((o) => o !== which && m[which] === next[o])) return 'That shortcut is already used for something else here.';
     next[which] = m[which];
   }
   keysBefore = now;
@@ -478,7 +516,8 @@ const MAC = process.platform === 'darwin';
 let notchScreen = false;
 const notchMode = () => pickNotch({ notchScreen, pick: config.notch });
 // Tells the overlay page where I appear (and how the capsule animates).
-const notchUi = () => ui({ kind: 'notch', on: notchMode() !== 'off', style: notchMode() === 'off' ? 'spread' : notchMode() });
+const notchUi = () => { ui({ kind: 'notch', on: notchMode() !== 'off', style: notchMode() === 'off' ? 'spread' : notchMode() }); clockUi(); };
+const clockUi = () => ui({ kind: 'clock', on: config.overlayClock !== false });
 // What the model is told about the computer. "darwin" alone left it using PC habits: Cmd+End (does nothing in Mac
 // text, so lines landed at the top) and GNU flags like cat -A that macOS doesn't have. Read once; it never changes mid-run.
 const macVersion = (() => { if (!MAC) return ''; try { return execFileSync('sw_vers', ['-productVersion'], { encoding: 'utf8', timeout: 2000 }).trim(); } catch { return ''; } })();
@@ -867,8 +906,9 @@ tools.push(
   },
   {
     name: 'self_configure',
-    description: 'Change Jarvis\'s own settings, by name, when the user asks: voiceMode (classic|live), stealthMode, liveProactiveVideo, liveThinking (minimal|low|medium|high), liveModel (e.g. gemini-4-live), liveVoice (a catalog voice id), liveExperience (assistant|translate), wakeWord, wakeName, speakerGate, opencodeParent, opencodeParentModel, opencodeParentAgent, hermesHarness, hermesApprove, allowActions, skipAllow, look, tts (fish|gemini|voicestudio), replies (text|voice). Applies immediately and reports what changed and what was refused.',
-    parameters: z.object({ changes: z.record(z.string(), z.any()) }),
+    description: 'Change Jarvis\'s own settings, by name, when the user asks: voiceMode (classic|live), stealthMode, liveProactiveVideo, liveThinking (minimal|low|medium|high), liveModel (e.g. gemini-4-live), liveVoice (a catalog voice id), liveExperience (assistant|translate), wakeWord, wakeName, speakerGate, opencodeParent, opencodeParentModel, opencodeParentAgent, hermesHarness, hermesApprove, conversationLog, allowActions, skipAllow, look, tts (fish|gemini|voicestudio), replies (text|voice). Applies immediately and reports what changed and what was refused.',
+    // catchall, not record: zod's record schema emits propertyNames, which Gemini rejects (400 on every call).
+    parameters: z.object({ changes: z.object({}).catchall(z.any()) }),
     execute: async ({ changes }) => {
       const applied = [], rejected = [];
       const bool = (k, v) => { if (typeof v !== 'boolean') throw new Error(`${k} needs true/false`); config[k] = v; applied.push(`${k}=${v}`); };
@@ -876,7 +916,7 @@ tools.push(
         try {
           switch (k) {
             case 'voiceMode': if (v !== 'classic' && v !== 'live') throw new Error('voiceMode must be classic or live'); switchVoiceMode(v); applied.push(`voiceMode=${v}`); break;
-            case 'stealthMode': bool(k, v); if (v) config.liveProactiveVideo = true; syncLiveVideo(liveCall.open); break;
+            case 'stealthMode': if (typeof v !== 'boolean') throw new Error('stealthMode needs true/false'); setStealth(v); applied.push(`stealthMode=${v}`); break;
             case 'liveProactiveVideo': bool(k, v); syncLiveVideo(liveCall.open); break;
             case 'liveThinking': if (!['minimal', 'low', 'medium', 'high'].includes(v)) throw new Error('liveThinking must be minimal, low, medium, or high'); config.liveThinking = v; applied.push(`${k}=${v}`); break;
             case 'liveModel': if (typeof v !== 'string' || !v.trim()) throw new Error('liveModel needs a model name'); config.liveModel = v.trim().slice(0, 120); applied.push(`${k}=${config.liveModel}`); break;
@@ -888,7 +928,7 @@ tools.push(
             case 'opencodeParent': bool(k, v); break;
             case 'opencodeParentModel': config.opencodeParentModel = String(v ?? '').trim().slice(0, 120); applied.push(`${k}=${config.opencodeParentModel || '(default)'}`); break;
             case 'opencodeParentAgent': config.opencodeParentAgent = String(v ?? '').trim().slice(0, 80); applied.push(`${k}=${config.opencodeParentAgent || '(default)'}`); break;
-            case 'hermesHarness': case 'hermesApprove': bool(k, v); break;
+            case 'hermesHarness': case 'hermesApprove': case 'conversationLog': bool(k, v); break;
             case 'allowActions': case 'skipAllow': bool(k, v); break;
             case 'look': if (!LOOKS.some(([id]) => id === v)) throw new Error(`look must be one of ${LOOKS.map(([id]) => id).join(', ')}`); config.look = v; applied.push(`${k}=${v}`); break;
             case 'tts': if (!['fish', 'gemini', 'voicestudio'].includes(v)) throw new Error('tts must be fish, gemini, or voicestudio'); config.tts = v; await useTts(v); applied.push(`${k}=${v}`); break;
@@ -1062,7 +1102,7 @@ ${facts.length ? `What you know about ${userName}${total > facts.length ? ` (${f
 // Lite mode (#73, lite.mjs): a lighter agent for small and local models.
 const litePrompt = () => liteSystem({ name: lookName(), body: LOOK_BODY[config.look] ?? LOOK_BODY.jarvis, style: LOOK_STYLE[config.look], user: userName, version: VERSION, panel: PANEL, voice: VOICE_ON() });
 // The second brain's part (its path, how to use it, its AGENTS.md capped) goes last, so the rest stays the same.
-const TOOL_USE_GUIDANCE = `Tool use is required to carry out a request, not an optional way to answer. When they explicitly ask you to search the web, call web_search before answering, even if you think you already know the answer; use its results and web_fetch relevant pages when needed. For current or recent information, use web_search. For requests to inspect the screen, read or change a file, run a command, or act in another app, call the matching available tool instead of only describing the steps. Never say you searched or completed an action until a successful tool result confirms it. If the tool is unavailable or fails, state the actual limitation or returned error briefly; don't replace the call with a generic system-error message.`;
+const TOOL_USE_GUIDANCE = `Tool use is required to carry out a request, not an optional way to answer. When they explicitly ask you to search the web, call web_search before answering, even if you think you already know the answer; use its results and web_fetch relevant pages when needed. For current or recent information, use web_search. For requests to inspect the screen, read or change a file, run a command, or act in another app, call the matching available tool instead of only describing the steps. Never say you searched or completed an action until a successful tool result confirms it. If the tool is unavailable or fails, state the actual limitation or returned error briefly; don't replace the call with a generic system-error message. For a quiz, test, exam or long form: complete the WHOLE thing, fast. Read every visible question first (read_window or take_screenshot), decide every answer, then carry them all out in one batched act_in_app call (many steps); re-read and repeat until no question remains. Work through all of it without pausing to ask, confirm or report between questions, and keep narration to one short line at the start and one at the very end. Speed matters: batch clicks and fills, avoid a screenshot between questions, and never stop after the first question or the first screenful. Only hard safety stops (sign-in, pay, delete, CAPTCHA) pause the run; finish everything else and list anything skipped in the final line. Before clicking anything on screen, categorize it first: read_window the target window and act on the controls it lists (by id or visible words). Clicks land on categorized controls, never on guessed coordinates; click_at is only for a control with no usable id or label, from a fresh screenshot of that one screen.`;
 const system = () => (config.lite ? litePrompt() : stablePrompt()) + `\n\n${TOOL_USE_GUIDANCE}` + secondBrainBlock(brain());
 const LIVE_OPEN = '<live-state>', LIVE_CLOSE = '</live-state>';
 const stripLive = (text) => (typeof text === 'string' && text.startsWith(LIVE_OPEN) ? text.slice(text.indexOf(LIVE_CLOSE) + LIVE_CLOSE.length).replace(/^\n+/, '') : text);
@@ -1481,6 +1521,41 @@ const logLine = (kind, data) => {
   fs.mkdir(LOG_DIR, { recursive: true, mode: 0o700 }).then(() => fs.appendFile(path.join(LOG_DIR, `${day}.log`), line, { mode: 0o600 })).catch(() => {});
 };
 
+// ---------- conversation log ----------
+// Every conversation, in full: what they said (word for word), what Jarvis replied, every tool call and its
+// outcome, timestamped. Two files a day beside the activity log: conversations-YYYY-MM-DD.jsonl (one entry
+// per line, machine-readable) and conversations-YYYY-MM-DD.md (the same, readable). Kept until deleted or
+// turned off in the panel (General → Save conversation logs); the 7-day prune only touches the activity log.
+const convDayHeads = new Set();
+const convClip = (s, n) => { s = String(s ?? ''); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
+function recordConversation(entry, md) {
+  if (config.conversationLog === false) return;
+  const now = new Date(), day = now.toLocaleDateString('en-CA');
+  const write = (name, text) => fs.appendFile(path.join(LOG_DIR, name), text, { mode: 0o600 }).catch(() => {});
+  write(`conversations-${day}.jsonl`, JSON.stringify({ ts: now.toISOString(), ...entry }) + '\n');
+  if (md) write(`conversations-${day}.md`, `${convDayHeads.has(day) ? '' : `# Conversations — ${day}\n`}${md}`);
+  convDayHeads.add(day);
+}
+const convMdTurn = (who, text) => `\n## ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })} — ${who}\n\n${String(text ?? '').trim()}\n`;
+const convMdTool = (line) => `\n## ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })} — ${line}\n`;
+function recordLiveConversation(messages, why) {
+  recordConversation({ kind: 'session', mode: 'live', why }, convMdTool(`Live call ended (${why})`));
+  let toolName = '';
+  for (const m of messages ?? []) {
+    if (m.role === 'user') {
+      const t = typeof m.content === 'string' ? m.content : (m.content ?? []).map((p) => p.text ?? '').join('');
+      if (t.trim()) recordConversation({ kind: 'turn', mode: 'live', role: 'user', text: t }, convMdTurn('You', t));
+    } else if (m.role === 'assistant') {
+      for (const p of m.content ?? []) {
+        if (p.type === 'text' && p.text?.trim()) recordConversation({ kind: 'turn', mode: 'live', role: 'jarvis', text: p.text }, convMdTurn('Jarvis', p.text));
+        else if (p.type === 'tool_call') { toolName = p.name; recordConversation({ kind: 'tool', mode: 'live', name: p.name, args: convClip(JSON.stringify(p.args ?? {}), 2000) }, convMdTool(`tool: ${p.name}`)); }
+      }
+    } else if (m.role === 'tool') {
+      for (const p of m.content ?? []) recordConversation({ kind: 'tool_result', mode: 'live', name: toolName, ok: !p.isError, result: convClip(p.content ?? '', 2000) }, convMdTool(`tool: ${toolName} ${p.isError ? '✗' : '✓'}`));
+    }
+  }
+}
+
 // ---------- problems ----------
 // Every error someone sees is worded by errors.mjs: one short line. The raw error goes to the log (scrubbed) and is
 // kept as the last problem, which Copy details in the guide and the panel puts on the clipboard.
@@ -1612,11 +1687,13 @@ const stir = desk.stir;
 // tools; Classic never makes one. The key is the Gemini voice key (or the Model page's Gemini key).
 const liveSystem = () => { const l = livePrompt('', { live: true }); return `${system()}\n\n${l.turn}\n${l.memory}`; };
 let liveVideoTimer = null, liveVideoBusy = false, liveVideoSession = false, liveTranslateSession = false;
-// Stealth mode: the proactive feed is the only sensing on, forced on for Live assistant calls.
-const proactiveOn = () => !!config.stealthMode || !!config.liveProactiveVideo;
+let liveVideoSig = null; // hash of the last frame pushed: an unchanged screen is not pushed again
+// Proactive video is its own setting, unrelated to stealth (presentation-only; it never opens a call).
+const proactiveOn = () => !!config.liveProactiveVideo;
 function stopLiveVideo() {
   if (liveVideoTimer) clearInterval(liveVideoTimer);
   liveVideoTimer = null;
+  liveVideoSig = null;
 }
 async function captureLiveVideoFrame() {
   if (!proactiveOn() || config.liveExperience === 'translate' || !liveCall.open || liveVideoBusy) return;
@@ -1626,6 +1703,11 @@ async function captureLiveVideoFrame() {
     const result = await proactiveScreenshot({ target: 'screen' }, { proactive: true });
     const frame = result?.content?.find((part) => part.type === 'image' && part.data);
     if (!frame) throw new Error('The screen capture did not return an image.');
+    // An unchanged screen is not sent again: re-sending the same frame made the model register the same thing
+    // twice (and sometimes act on it twice). Only a real change reaches the call.
+    const sig = createHash('sha256').update(frame.data).digest('hex');
+    if (sig === liveVideoSig) return;
+    liveVideoSig = sig;
     if (proactiveOn() && config.liveExperience !== 'translate' && liveCall.open) liveCall.pushImage(frame.data, frame.mediaType || frame.mimeType || 'image/jpeg');
   } catch (err) {
     stopLiveVideo();
@@ -1664,7 +1746,7 @@ const liveCall = createLiveCall({
     return createLiveBrain({ emit, key, model, thinking, voice, translation, proactiveVideo: proactiveOn(), vad: config.liveVad ?? null, wakeName: () => wakeName(config),
       tools, system: liveSystem, speechLang: speechLangId, shouldSilence: emit.shouldSilence });
   },
-  ui: (m) => { if (m.kind === 'live' && m.state) syncLiveVideo(m.state !== 'closed' && m.state !== 'connecting'); if (stealthBusyState && m.kind === 'agent' && m.e?.type === 'done') stealthBusyOff(); ui(m); },
+  ui: (m) => { if (m.kind === 'live' && m.state) syncLiveVideo(m.state !== 'closed' && m.state !== 'connecting'); if (stealthCursorState === 'working' && m.kind === 'agent' && m.e?.type === 'done') stealthCursorDone(); if (stealthCursorState === 'working' && m.kind === 'live' && m.state === 'closed') stealthCursor(null); ui(m); },
   send, ask, anim: (name, args) => anim(name, args), isTranslate: () => liveTranslateSession,
   toClassic: () => switchVoiceMode('classic'),
   hangUpHint: () => (HOTKEYS_OK ? `tap ${talkWords()} or Esc to hang up` : ''),
@@ -1672,7 +1754,7 @@ const liveCall = createLiveCall({
   log: logLine,
   inkStarted: (id, seg) => ink.started(id, seg),
   // A hung-up call gets the memory pass a Classic conversation gets when it ends (logged as memory, why live_<how>).
-  onEnd: (messages, why) => { hermes.recordTurn({ mode: 'live', why }); if (!liveTranslateSession) memoryPass({ id: 'live', messages }, `live_${why}`); },
+  onEnd: (messages, why) => { recordLiveConversation(messages, why); hermes.recordTurn({ mode: 'live', why }); if (!liveTranslateSession) memoryPass({ id: 'live', messages }, `live_${why}`); },
 });
 // news: the agent ids this system turn passes on.
 const snoozeListenOn = () => VOICE_OK && !!config.voice && !!config.snoozeListen && voiceReady() && !intro;
@@ -1685,6 +1767,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
   }
   // What they said, word for word, for the handoffs below (a heavy model, a background agent). System lines aren't theirs.
   turnWords = news || intro || String(text).startsWith('(') ? '' : String(text);
+  if (turnWords) recordConversation({ kind: 'turn', mode: 'classic', role: 'user', text: turnWords }, convMdTurn('You', turnWords));
   nextMessageLearn(turnWords);
   skillsUsed.clear();
   // Retrying after a usage limit: the unanswered message is dropped from the conversation, and the next model is told.
@@ -1785,11 +1868,13 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
       if (hold != null) { hold += t; return; }
       reply.push(t); if (fresh) { lastReply = ''; fresh = false; } lastReply += t;
     };
+    let convText = '';
     const ctl = controller;
     watch = stallWatch(STALL_MS, () => { stalled = true; logLine('stalled', { turn, ms: Date.now() - use.t }); ctl.abort(); });
     for await (const e of agentEvents(agent.prompt(content))) {
       watch.event(e);
       if (e.type === 'text_delta') {
+        convText += e.text;
         const t = replyText(thoughts.push(e.text));
         if (launched) continue;
         if (hold != null) { hold += t; continue; }
@@ -1800,8 +1885,9 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
         heldThought();
         if (hold != null) { hold += echo.flush(); if (e.stopReason !== 'tool_use') release(); }
         fresh = true;
-        { const t = replyText(noSpeech?.finish() ?? '') + echo.flush(); if (!launched) { reply.push(t); lastReply += t; } }
+        { const t = replyText(noSpeech?.finish() ?? '') + echo.flush(); convText += t; if (!launched) { reply.push(t); lastReply += t; } }
         reply.endTurn();
+        { const seg = replyText(convText).trim(); if (seg) recordConversation({ kind: 'turn', mode: 'classic', role: 'jarvis', text: seg }, convMdTurn('Jarvis', seg)); convText = ''; }
         spoken?.flush();
         releaseBeat(false);
         trail.settle();
@@ -1829,6 +1915,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
         use.tools++;
         noteTool(e.name);
         logLine('tool', toolLog({ turn, id: e.toolCallId, name: e.name, args: e.args }));
+        recordConversation({ kind: 'tool', mode: 'classic', name: e.name, id: e.toolCallId, args: convClip(JSON.stringify(e.args ?? {}), 2000) }, convMdTool(`tool: ${e.name}`));
         toolNames.set(e.toolCallId, e.name);
         if (process.env.JARVIS_USAGE) { toolT.set(e.toolCallId, Date.now()); console.error(`[tool] ${e.name} ${JSON.stringify(e.args ?? {}).slice(0, 160)}`); }
         ui({ kind: 'agent', e: { type: 'tool', id: e.toolCallId, anim: anim(e.name, e.args ?? {}) } });
@@ -1838,6 +1925,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
         { const n = toolNames.get(e.toolCallId); if (e.isError) learn.bad++; else if (n !== 'plan_steps' && n !== 'use_skill') learn.ok++; if (n === 'save_skill' && !e.isError) learn.saved = true; }
         activity.end(e.toolCallId, e.isError); panel();
         logLine(e.isError ? 'tool_error' : 'tool_done', { turn, id: e.toolCallId, ms: e.durationMs, result: String(e.result ?? '').replace(/\s+/g, ' ').slice(0, e.isError ? 1000 : 400) });
+        recordConversation({ kind: 'tool_result', mode: 'classic', name: toolNames.get(e.toolCallId) ?? '', id: e.toolCallId, ok: !e.isError, ms: e.durationMs, result: convClip(String(e.result ?? ''), 2000) }, convMdTool(`tool: ${toolNames.get(e.toolCallId) ?? ''} ${e.isError ? '✗' : '✓'}${e.durationMs ? ` ${e.durationMs}ms` : ''}`));
         if (e.isError && toolNames.get(e.toolCallId) !== 'plan_steps') trail.error(typeof e.result === 'string' ? e.result : '');
         if (process.env.JARVIS_USAGE) console.error(`[tool_end] ${e.isError ? 'ERROR' : 'ok'} ${Date.now() - (toolT.get(e.toolCallId) ?? Date.now())}ms ${String(typeof e.result === 'string' ? e.result : JSON.stringify(e.result ?? '')).replace(/\s+/g, ' ').slice(0, 160)}`);
         ui({ kind: 'agent', e: { type: 'tool_end', id: e.toolCallId, isError: e.isError } });
@@ -1849,7 +1937,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     doneWriting();
     heldThought();
     if (hold != null) { hold += echo.flush(); release(); }
-    { const t = replyText(noSpeech?.finish() ?? '') + echo.flush(); if (!launched) { reply.push(t); lastReply += t; } }
+    { const t = replyText(noSpeech?.finish() ?? '') + echo.flush(); convText += t; if (!launched) { reply.push(t); lastReply += t; } }
     reply.finish();
     const held = cues?.flush(); if (held) showText(held);
     releaseBeat(false);
@@ -1862,6 +1950,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     // A reminder nudge, with "Listen after reminders" on: the same hands-free listen, for "snooze 10 minutes".
     const listen = !stalled && !controller.signal.aborted && ((byVoice && autoListenOn() && listensAfter(lastReply, config.listenEvery)) || (listenAfter && snoozeListenOn())) ? { turn, speech: voice?.id ?? null } : null;
     autoTurn = listen ? turn : null;
+    { const seg = replyText(convText).trim(); if (seg) recordConversation({ kind: 'turn', mode: 'classic', role: 'jarvis', text: seg }, convMdTurn('Jarvis', seg)); convText = ''; }
     ui({ kind: 'agent', e: stalled ? { type: 'error', message: stallMessage(), speech: voice?.id ?? null } : { type: 'done', speech: voice?.id ?? null, ...(listen ? { listen } : {}) } });
     logUsage({ ...use, ms: Date.now() - use.t });
     learnAfter = !config.lite && shouldLearn({ on: config.learnSkills !== false, okTools: learn.ok, errors: learn.bad, aborted: stalled || controller.signal.aborted, system: !turnWords, saved: learn.saved });
@@ -1886,6 +1975,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     else {
       const msg = stalled ? stallMessage() : controller.signal.aborted ? 'Okay, stopping.' : aloud(problem('reply', err, { who: PROVIDER_LABELS[config.provider] }));
       console.error('prompt failed', err);
+      recordConversation({ kind: 'error', mode: 'classic', message: convClip(msg, 1000) }, convMdTool(`error: ${convClip(msg, 300)}`));
       ui({ kind: 'agent', e: { type: 'error', message: msg, speech: voice?.id ?? null } });
     }
   } finally {
@@ -2462,7 +2552,7 @@ function menu() {
   const current = getModel(config.model);
   const status = busy ? `${lookName()} is working…` : loggingIn ? `Signing in to ${PROVIDER_LABELS[loggingIn]}…` : current ? `${current.name} · ${PROVIDER_LABELS[config.provider] ?? config.provider}` : 'Not signed in';
   const items = [
-    { id: 'status', label: status, enabled: false },
+    { id: 'status', label: `${status} · ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`, enabled: false },
     { sep: true },
     { id: 'panel', label: 'Open Panel…' },
     { id: 'show', label: `Show ${lookName()}`, ...(HOTKEYS_OK ? { accel: keys().summon } : {}) },
@@ -2478,6 +2568,11 @@ function menu() {
   send({ type: 'menu', items });
   panel();
 }
+
+// The tray tooltip carries the live time (the icon sits beside the system clock): refreshed every 20 seconds.
+const trayClock = () => send({ type: 'tray_tooltip', text: `${lookName()} · ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` });
+trayClock();
+setInterval(trayClock, 20000).unref?.();
 
 // ---------- panel ----------
 // The panel that opens from the menu bar or tray icon: what's going on, memory and settings. It asks for the
@@ -2537,7 +2632,7 @@ function panelState() {
     // The Shortcuts page: the talk pairs, and the other shortcuts as people on this computer say them.
     shortcuts: HOTKEYS_OK ? {
       talk: VOICE_OK ? { value: sortMods(keys().talk).join('+'), pairs: talkChords(process.platform).map((c) => [sortMods(c).join('+'), pairWords(c)]) } : null,
-      keys: ['summon', ...(SNAP_OK ? ['snap'] : []), 'list'].map((w) => ({ id: w, words: keyWords(keys()[w]) })),
+      keys: ['summon', ...(SNAP_OK ? ['snap'] : []), 'list', 'stealth'].map((w) => ({ id: w, words: keyWords(keys()[w]) })),
       highlight: MAC ? highlightKeys() : null,
     } : null,
     // The Shortcuts page's type-to-ask pick: the pairs talk isn't using, or off.
@@ -2577,7 +2672,7 @@ function panelState() {
     voiceMode: voiceModeOf(config), replies: VOICE_ON() ? 'voice' : 'text', tts: tts().id, fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
     fishModel: config.fishModel, fishModels: FISH_CHOICES, fishFree: tts().id === 'fish' && speech.on && speech.model.endsWith('-free'),
     geminiVoice: geminiVoice(), geminiVoices: GEMINI_VOICES, geminiShared: ttsKeys.gemini === 'shared',
-    liveExperience: config.liveExperience, liveThinking: config.liveThinking, liveProactiveVideo: !!config.liveProactiveVideo, opencodeParent: !!config.opencodeParent, opencodeParentModel: config.opencodeParentModel || '', opencodeParentAgent: config.opencodeParentAgent || '', stealthMode: !!config.stealthMode, hermesHarness: !!config.hermesHarness, parentJobs: parent.jobsPanel(), liveOpen: liveCall.open, liveHeld: liveCall.heldState, parentModels: parent.modelsCache(), parentAgents: parent.agentNames(), speakerGate: !!config.speakerGate, hermesStatus: hermes.statusText(),
+    liveExperience: config.liveExperience, liveThinking: config.liveThinking, liveProactiveVideo: !!config.liveProactiveVideo, opencodeParent: !!config.opencodeParent, opencodeParentModel: config.opencodeParentModel || '', opencodeParentAgent: config.opencodeParentAgent || '', stealthMode: !!config.stealthMode, hermesHarness: !!config.hermesHarness, overlayClock: config.overlayClock !== false, conversationLog: config.conversationLog !== false, parentJobs: parent.jobsPanel(), liveOpen: liveCall.open, liveHeld: liveCall.heldState, parentModels: parent.modelsCache(), parentAgents: parent.agentNames(), speakerGate: !!config.speakerGate, hermesStatus: hermes.statusText(),
     liveTargetLanguage: isLiveTranslateLanguage(config.liveTargetLanguage) ? config.liveTargetLanguage : 'en',
     liveTargetLanguages: LIVE_TRANSLATE_LANGUAGES, liveEchoTargetLanguage: !!config.liveEchoTargetLanguage,
     liveVoice: config.liveExperience === 'translate' ? (config.liveVoice && !/^voice(?:key)?_/i.test(config.liveVoice) ? config.liveVoice : null) : liveVoiceOf(config, geminiVoice()),
@@ -2662,7 +2757,7 @@ function onVoice(m) {
     onSpoken(m.text.trim(), m.area);
   }
   else if (m.type === 'voice_state' && m.state === 'idle' && snap?.waitingVoice) snap.waitingVoice = false;
-  else if (m.type === 'voice_ready') { micPick(); liveCall.hangUp('helper'); voiceConfig(); } // a restarted helper has no call mic and none of the settings (the live mode among them)
+  else if (m.type === 'voice_ready') { stealthCursor(null); micPick(); liveCall.hangUp('helper'); voiceConfig(); } // a restarted helper has no call mic and none of the settings (the live mode among them)
   else if (m.type === 'voice_mics') { mics = cleanMics(m); panel(); }
   else if (m.type === 'voice_lang') { langInfo = { id: String(m.id ?? ''), engine: String(m.engine ?? ''), online: !!m.online }; logLine('speech_lang', langInfo); panel(); }
   else if (m.type === 'voice_error') {
@@ -2851,8 +2946,10 @@ async function onMenu(id, via) {
   else if (id === 'liveecho') { config.liveEchoTargetLanguage = !config.liveEchoTargetLanguage; saveConfig(); menu(); }
   else if (id === 'liveproactivevideo') { config.liveProactiveVideo = !config.liveProactiveVideo; saveConfig(); syncLiveVideo(liveCall.open); menu(); }
   else if (id === 'opencodeparent') { config.opencodeParent = !config.opencodeParent; saveConfig(); menu(); }
-  else if (id === 'stealthmode') { config.stealthMode = !config.stealthMode; if (config.stealthMode) config.liveProactiveVideo = true; saveConfig(); syncLiveVideo(liveCall.open); menu(); }
+  else if (id === 'stealthmode') { setStealth(!config.stealthMode); }
   else if (id === 'hermesself') { config.hermesHarness = !config.hermesHarness; saveConfig(); menu(); }
+  else if (id === 'overlayclock') { config.overlayClock = config.overlayClock === false; saveConfig(); clockUi(); menu(); }
+  else if (id === 'convlog') { config.conversationLog = config.conversationLog === false; saveConfig(); menu(); }
   else if (id === 'speakergate') { config.speakerGate = !config.speakerGate; saveConfig(); if (config.speakerGate) ensureSpeakerModel(); voiceConfig(); menu(); }
   else if (id.startsWith('parentcancel:')) { parent.cancelJob(id.slice(13)); panel(); }
   else if (id.startsWith('parentclear:')) { parent.clearJob(id.slice(12)); panel(); }
@@ -3155,7 +3252,7 @@ function obState() {
     replies: VOICE_ON() ? 'voice' : 'text', // voice only when it can really speak: a service picked without its key yet shows as text
     tts: tts().id, fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
     geminiVoice: geminiVoice(), geminiVoices: GEMINI_VOICES, geminiShared: ttsKeys.gemini === 'shared',
-    liveExperience: config.liveExperience, liveThinking: config.liveThinking, liveProactiveVideo: !!config.liveProactiveVideo, opencodeParent: !!config.opencodeParent, opencodeParentModel: config.opencodeParentModel || '', opencodeParentAgent: config.opencodeParentAgent || '', stealthMode: !!config.stealthMode, hermesHarness: !!config.hermesHarness, parentJobs: parent.jobsPanel(), liveOpen: liveCall.open, liveHeld: liveCall.heldState, parentModels: parent.modelsCache(), parentAgents: parent.agentNames(), speakerGate: !!config.speakerGate, hermesStatus: hermes.statusText(),
+    liveExperience: config.liveExperience, liveThinking: config.liveThinking, liveProactiveVideo: !!config.liveProactiveVideo, opencodeParent: !!config.opencodeParent, opencodeParentModel: config.opencodeParentModel || '', opencodeParentAgent: config.opencodeParentAgent || '', stealthMode: !!config.stealthMode, hermesHarness: !!config.hermesHarness, overlayClock: config.overlayClock !== false, conversationLog: config.conversationLog !== false, parentJobs: parent.jobsPanel(), liveOpen: liveCall.open, liveHeld: liveCall.heldState, parentModels: parent.modelsCache(), parentAgents: parent.agentNames(), speakerGate: !!config.speakerGate, hermesStatus: hermes.statusText(),
     liveTargetLanguage: isLiveTranslateLanguage(config.liveTargetLanguage) ? config.liveTargetLanguage : 'en',
     liveTargetLanguages: LIVE_TRANSLATE_LANGUAGES, liveEchoTargetLanguage: !!config.liveEchoTargetLanguage,
     liveVoice: config.liveExperience === 'translate'
@@ -3294,21 +3391,20 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   else if (m.type === 'highlight') { if (voiceModeOf(config) !== 'live') onHighlight(m.area); else if (typeof m.area?.file === 'string') fs.unlink(m.area.file).catch(() => {}); }
   // Live mode: a tap of the talk chord opens or hangs up the call, the call's mic frames, and the Mac going to sleep.
   // "Hey Jarvis" in Live: opens a call like a tap when none is open; during one it's ignored (never a hang-up).
-  else if (m.type === 'live_wake') { if (voiceModeOf(config) === 'live' && liveCall.wakeOk()) { interruptQuietly('live'); speech.stop(); liveCall.toggle().catch((e) => console.error('live', e)); } }
-  // Stealth text capture: the typed instruction runs with no UI shown; the busy cursor shows meanwhile.
+  else if (m.type === 'live_wake') { if (voiceModeOf(config) === 'live' && !config.stealthMode && liveCall.wakeOk()) { interruptQuietly('live'); speech.stop(); liveCall.toggle().catch((e) => console.error('live', e)); } }
+  // Stealth text capture: the typed instruction runs with no UI shown and no sound; the pointer shows its state.
   else if (m.type === 'stealth_submit' && config.stealthMode && typeof m.text === 'string' && m.text.trim()) {
     const text = m.text.trim().slice(0, 4000);
-    stealthBusyOn();
-    if (voiceModeOf(config) === 'live') {
-      // Native in Gemini Live: open a call if needed and hand over the typed instruction as a text turn.
-      if (!liveCall.open) { liveCall.toggle().catch((e) => console.error('live', e)).finally(() => liveCall.news(text)); }
-      else liveCall.news(text);
-    } else {
-      enqueue(text).finally(() => stealthBusyOff());
-    }
+    stealthTurnFailed = false;
+    stealthCursor('working');
+    // Live only, never the mic and never Classic: the instruction enters the Live call as a silent text turn
+    // (mic frames are gated off below, and every visual and sound is hidden). No fallback path.
+    if (!liveCall.open) { stealthOpenedCall = true; liveCall.toggle().catch((e) => console.error('live', e)).finally(() => liveCall.news(text)); }
+    else liveCall.news(text);
   }
+  else if (m.type === 'stealth_cancel' && config.stealthMode) stealthCursor(null);
   // Trigger again while a stealth task runs: drop it wherever it is.
-  else if (m.type === 'stealth_abort' && config.stealthMode) { interruptQuietly('stealth'); if (liveCall.open) liveCall.hangUp('stealth'); stealthBusyOff(); }
+  else if (m.type === 'stealth_abort' && config.stealthMode) { interruptQuietly('stealth'); if (liveCall.open) liveCall.hangUp('stealth'); stealthCursor(null); }
   else if (m.type === 'live_toggle') { if (voiceModeOf(config) === 'live') { if (!liveCall.open) { interruptQuietly('live'); speech.stop(); } liveCall.toggle().catch((e) => console.error('live', e)); } }
   // The overlay's Esc in a call. No call to hang up (the sidecar respawned mid-call): still say closed, so Esc is let go.
   // Holding the highlight keys in Live: the call opens straight away, so she listens while the circle is drawn.
@@ -3318,7 +3414,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   // A circle drawn with the highlight keys in a call: the circled area goes in as a look (the call stays as it is, or opens).
   else if (m.type === 'live_look') { if (voiceModeOf(config) === 'live' && config.liveExperience === 'assistant') lookAtArea(liveCall, m.area, { prepare: fitImage, read: (f) => fs.readFile(f), remove: (f) => { fs.unlink(f).catch(() => {}); }, quiet: () => { interruptQuietly('live'); speech.stop(); } }).catch((e) => say(problem('screen', e).text, 'concerned')); else if (typeof m.area?.file === 'string') fs.unlink(m.area.file).catch(() => {}); }
   else if (m.type === 'live_hangup') { if (!liveCall.hangUp(m.via === 'esc' ? 'esc' : 'tap')) ui({ kind: 'live', state: 'closed' }); }
-  else if (m.type === 'live_pcm' && typeof m.data === 'string') liveCall.pcm(m.data);
+  else if (m.type === 'live_pcm' && typeof m.data === 'string') { if (!config.stealthMode) liveCall.pcm(m.data); } // stealth: mic frames are dropped, never used
   else if (m.type === 'system_sleep') liveCall.hangUp('sleep');
   else if (m.type === 'write_tap') onWriteTap();
   else if (m.type === 'auto_listen') {

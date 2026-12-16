@@ -123,5 +123,12 @@ for (const side of ['right', 'left']) {
   const at = (s) => { const i = over.indexOf(s); assert.ok(i > 0, `over draws ${s}`); return i; };
   assert.ok(at('drawTag(ctx, tool)') < at('if (b) { drawBubble(ctx, b)'), 'the open bubble is drawn over the tag');
   assert.ok(at('drawTag(ctx, tool)') < at('for (const bb of dying) { drawBubble(ctx, bb)'), 'and so is a bubble fading out');
+  // Carried by hand (dragged or flung), the bubble's anchor rides with the body every frame and the bubble is
+  // shifted by the body's own move, so the words are never left behind at the spot they opened.
+  const layout = src.slice(src.indexOf('// Placement: above the head'), src.indexOf('const bubbleBox'));
+  assert.match(layout, /m\.dragging \|\| m\.flung/, 'the bubble anchor tracks a dragged or flung body');
+  assert.match(layout, /\(m\.drive \|\| m\.dragging \|\| m\.flung\) && bb\.mx != null/, 'and the bubble is carried by the body\'s own move');
+  // A speech bubble with no tool running wears the clock as its tag.
+  assert.match(src, /else if \(b && !b\.input && b\.kind === 'speech' && !b\.closing(?: && R\.clockOn !== false)?\) drawTag\(ctx, clockTag\(\)\)/, 'the clock tag shows under a speech bubble (and hides when the overlay clock is off)');
 }
 console.log('tag place tests: passed');

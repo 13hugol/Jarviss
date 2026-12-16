@@ -53,6 +53,7 @@ const tmp = () => fs.mkdtempSync(path.join(process.env.USERPROFILE || process.en
   assert.deepEqual(read.parametersJsonSchema.required, ['path']);
   assert.ok(read.description.startsWith('Read a text file.'));
   assert.ok(decls.every((d) => d.behavior === 'NON_BLOCKING'));
+  assert.ok(!JSON.stringify(decls).includes('propertyNames'), 'no propertyNames anywhere in Live declarations (Gemini 400s on it)');
   const [{ functionDeclarations: legacy }] = liveDeclarations(tools, { allNonBlocking: false });
   assert.equal(legacy.find((d) => d.name === 'web_search').behavior, 'NON_BLOCKING');
   assert.equal(legacy.find((d) => d.name === 'read_file').behavior, undefined);
@@ -323,4 +324,24 @@ for (const { skipAllow, answer, runs, asks } of [
   brain.stop();
 }
 
+{ // Promise guard: a turn that says "I'll do it" but calls no tool is nudged once, quietly, to actually call
+  // one (or say it can't); a turn that does call a tool is left alone.
+  const { tools } = createTools({ ...base, ask: async () => null });
+  const { t, brain } = setup({ tools });
+  await brain.start();
+  const s = t.calls[0];
+  const notes = () => s.sent.filter((m) => m.content || m.realtime).map((m) => JSON.stringify(m.content ?? m.realtime)).join('\n');
+  s.server({ serverContent: { inputTranscription: { text: 'open notepad for me' } } });
+  s.server({ serverContent: { outputTranscription: { text: "I'll open Notepad for you now." }, turnComplete: true } });
+  await until(() => notes().includes('called no tool'));
+  const nudges = () => (notes().match(/called no tool/g) ?? []).length;
+  assert.equal(nudges(), 1, 'the promise with no tool was nudged once');
+  s.server({ serverContent: { inputTranscription: { text: 'and take a screenshot' } } });
+  callTool(s, 'guard-1', 'take_screenshot', {});
+  await until(() => responses(s).length > 0);
+  s.server({ serverContent: { outputTranscription: { text: "I'll take that screenshot now." }, turnComplete: true } });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(nudges(), 1, 'a turn that calls a tool is not nudged');
+  brain.stop();
+}
 console.log('livebrain: ok');
