@@ -19,7 +19,25 @@ const ERRORS = {
   mic: "I can't use the microphone for the Live call. Switch to Classic?",
   mic_permission: "macOS isn't letting me use the microphone for the Live call. Turn on Jarvis in the Privacy settings I just opened, or switch to Classic.",
 };
-export const liveErrorText = (reason) => ERRORS[reason] ?? ERRORS.dropped;
+// "Please retry in 3h4m40s" from a 429, as a short " It resets in 3 h 4 min." sentence (empty when absent).
+const retryAfterHint = (message) => {
+  const m = /retry in (?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?/i.exec(String(message ?? ''));
+  if (!m) return '';
+  const h = Number(m[1] || 0), min = Number(m[2] || 0), s = Number(m[3] || 0);
+  if (!h && !min && !s) return '';
+  const parts = [h ? h + ' h' : '', min ? min + ' min' : '', !h && !min && s ? s + ' s' : ''].filter(Boolean);
+  return ' It resets in ' + parts.join(' ') + '.';
+};
+export const liveErrorText = (reason, message) => {
+  if (reason === 'quota') {
+    const hint = retryAfterHint(message);
+    if (/duplex/i.test(String(message ?? ''))) {
+      return 'Gemini Live Duplex has used its 5 free calls for today.' + hint + ' Switch to Classic, or pick Gemini 4 Live or Gemini Live 1 in Settings, to keep talking?';
+    }
+    return 'Gemini Live is out of quota for now.' + hint + ' Switch to Classic to keep talking?';
+  }
+  return ERRORS[reason] ?? ERRORS.dropped;
+};
 export const SWITCH_TO_CLASSIC = 'Switch to Classic';
 // ponytail: how long held draw marks wait for her voice before drawing anyway (a walkthrough step waiting for a click
 // gets no voice until after it). A guess: needs a calibration pass on a real call, with a real mic and speakers.
@@ -54,14 +72,15 @@ const frameLevel = (data) => {
  * the way Classic starts one per message (per-turn Allows, freshness and the hold after send_agent). onEnd(messages,
  * why): at hang-up, what was said in the call as conversation messages (brain.mjs transcript's shape: his words, hers,
  * the tools and what they returned), for the memory pass Classic runs when a conversation ends; only when he said
- * enough (MIN_LEARN_CHARS), and never when the app quits.
+ * enough (MIN_LEARN_CHARS), and never when the app quits. onUserTurn(text): each finished user turn as it is heard
+ * (for the flows memory and other live hooks), before the call ends.
  */
-export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () => null, hangUpHint = '', newTurn = () => {}, log = () => {}, inkStarted = () => {}, onEnd = () => {}, isTranslate = () => false, holdMs = DRAW_HOLD_MS, cutIn = CUT_IN, now = Date.now }) {
+export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () => null, hangUpHint = '', newTurn = () => {}, log = () => {}, inkStarted = () => {}, onEnd = () => {}, onUserTurn = () => {}, isTranslate = () => false, holdMs = DRAW_HOLD_MS, cutIn = CUT_IN, noiseGate = undefined, now = Date.now }) {
   let brain = null, call = 0, capturing = false, opening = false, silenceTurn = false;
   let voiceHeld = false; // "mute"/"hold": silent across turns until addressed by name again ("Jarvis")
   let ready = false, pending = []; // ready: the call is up; pending: crops waiting for it
   let quietMicMs = 0, quietMicShown = false, micMeterAt = -Infinity, lastPcmAt = 0;
-  const audioGate = createAudioGate(); // echo/noise gate: her speaker output and room noise never reach Gemini
+  const audioGate = createAudioGate(noiseGate == null ? {} : { level: noiseGate }); // echo/noise gate: her speaker bleed and room noise never reach Gemini
   let turn = null; // her reply on screen: { shown, speech }
   let request; // the request their turn started (newTurn's), for the log
   const toolStarted = new Map();
@@ -116,6 +135,7 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
     ui({ kind: 'speech', stop: true });
     endTurn();
     speechId = null;
+    audioGate.stopPlayback();
     toolStarted.clear();
     ui({ kind: 'live', state: 'closed' });
   };
@@ -172,7 +192,7 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
         speechId = e.id;
         playEnd = Math.max(playEnd, now()) + (Buffer.byteLength(e.pcm ?? '', 'base64') / 2 / (e.rate || 24000)) * 1000;
         if (turn) turn.speech ??= e.id;
-        try { audioGate.notePlayback(frameLevel(e.pcm).rms); } catch {}
+        try { audioGate.notePlayback(frameLevel(e.pcm).rms, now()); } catch {}
       ui({ kind: 'speech', id: e.id, rate: e.rate, pcm: e.pcm });
         return;
       case 'audioEnd':
@@ -186,18 +206,24 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
         flushDraws();
         ui({ kind: 'speech', stop: true });
         speechId = null;
+        audioGate.stopPlayback();
         endTurn();
         return;
       case 'caption':
         if (e.who === 'user') {
           words.user.text = e.text;
-          if (e.done) turnDone('user');
+          if (e.done) {
+            turnDone('user');
+            const heard = String(e.text ?? '').trim();
+            if (heard && !isSilenceDirective(heard)) { try { onUserTurn(heard); } catch (err) { console.error('[live] user turn hook', err?.message); } }
+          }
           stats.heard = Math.max(stats.heard, e.text.length);
           if (!isTranslate() && isSilenceDirective(e.text)) {
             silenceTurn = true;
             brain?.silence?.();
             ui({ kind: 'speech', stop: true });
             speechId = null;
+            audioGate.stopPlayback();
             endTurn();
           }
           if (!isTranslate()) {
@@ -265,6 +291,9 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
     closed();
     log('live_end', { why, ...callStats() });
     keepAll();
+    // A turn cut off by the hang-up never finished: what they'd said so far is still worth keeping.
+    const tail = String(words.user.text ?? '').trim();
+    if (tail && !isSilenceDirective(tail)) { try { onUserTurn(tail); } catch (err) { console.error('[live] user turn hook', err?.message); } }
     const said = messages; messages = [];
     // Quitting cuts a pass off at exit (maybe after forgetting a fact, before adding its replacement); a call where he
     // said under ~20 characters ("Hey", "Stop") has nothing to learn.
@@ -277,7 +306,7 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
 
   async function fail(reason, message) {
     if (brain) { hangUp(reason); log('live_error', { reason, message: String(message ?? '').slice(0, 200) }); }
-    const yes = await ask({ placeholder: liveErrorText(reason), choices: [SWITCH_TO_CLASSIC, 'Not now'] });
+    const yes = await ask({ placeholder: liveErrorText(reason, message), choices: [SWITCH_TO_CLASSIC, 'Not now'] });
     if (yes) toClassic();
   }
 
@@ -285,6 +314,9 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
     get open() { return !!brain || opening; },
     get heldState() { return voiceHeld; },
     setHeld: (on) => applyHeld(on),
+    /** Noise-gate strength (0-100): read or change it live, mid-call, without reconnecting. */
+    get noiseGate() { return audioGate.level; },
+    setNoiseGate: (level) => audioGate.setLevel(level),
     /** Whether a wake word may open a call now: none is open, and her last voice has had time to play out. */
     wakeOk() { return !brain && !opening && now() >= wakeAfter; },
     /** Opens the call, or hangs up the open one. */
@@ -319,7 +351,10 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
       // The mic was off for over a second: flush the cached audio (audioStreamEnd) instead of it landing in this turn.
       if (lastPcmAt && now() - lastPcmAt > 1000) brain.endAudioStream?.();
       lastPcmAt = now();
-      const gated = audioGate.push(data, { speaking: !!speechId });
+      // Gate out her speaker bleed and room noise, but pass a voice clearly above the learned echo level so
+      // barge-in reaches the model.
+      const at = now();
+      const gated = audioGate.push(data, { speaking: !!speechId, at });
       brain.pushAudio(gated);
       const { rms, ms } = frameLevel(gated);
       stats.ms += ms; stats.sq += rms * rms * ms; stats.peak = Math.max(stats.peak, rms);
@@ -345,6 +380,7 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
       if (loudMs < cutIn.holdMs) return;
       // He's talking over her: stop her now; Gemini's `interrupted` follows and ends the turn.
       loudMs = 0; cutId = speechId; speechId = null;
+      audioGate.stopPlayback();
       ui({ kind: 'speech', stop: true });
     },
     pushImage(data, mimeType) { brain?.pushImage(data, mimeType); },

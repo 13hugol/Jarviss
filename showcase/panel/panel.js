@@ -826,6 +826,24 @@
     ];
   }
 
+  // Noise gate: how hard a Live call's mic gate cuts room noise and my speaker echo (0 off, 50 balanced, 100 strongest).
+  // Every drag step is sent, so the open call adjusts at once without reconnecting.
+  function noiseGateRow() {
+    const start = Math.max(0, Math.min(100, Math.round(Number(state.liveNoiseGate ?? 50))));
+    const label = (v) => (v <= 0 ? 'Off' : `${v}%`);
+    const out = el('span', { className: 'noise-val', textContent: label(start) });
+    const paint = (v) => { range.style.setProperty('--p', v / 100); range.setAttribute('aria-valuetext', label(v)); out.textContent = label(v); };
+    const range = el('input', {
+      type: 'range', className: 'effort-range', min: 0, max: 100, step: 5, value: start,
+      'data-k': 'noisegate', 'aria-label': 'Noise gate strength',
+      on: { input: (e) => { const v = Number(e.target.value); paint(v); act(`noisegate:${v}`); } },
+    });
+    paint(start);
+    return el('div', { className: 'effort' },
+      el('div', { className: 'spread' }, el('span', { className: 'sub', textContent: 'Noise gate' }), out),
+      range,
+      el('p', { className: 'why wrap', textContent: 'Cuts room noise and my echo from your mic. Higher is stronger; 0 is off. Changes apply live, even mid-call.' }));
+  }
   function liveVoiceControls() {
     const translating = state.liveExperience === 'translate';
     const voices = (state.liveVoices?.length ? state.liveVoices : (state.geminiVoices ?? []).map((v) => ({ id: v.id, name: v.id, type: 'prebuilt', description: v.style })))
@@ -869,8 +887,13 @@
         el('div', { className: 'setting' },
           el('span', {}, state.liveHeld ? 'Jarvis is muted' : 'Mute Jarvis', el('small', { textContent: state.liveOpen ? (state.liveHeld ? 'Say Jarvis to unmute, or tap Unmute.' : 'Or say “mute” / “hold”.') : 'Available during a Live call.' })),
           el('span', { className: 'row-btns' }, link(state.liveHeld ? 'Unmute' : 'Mute', () => act('livemute'), { k: 'livemute', disabled: !state.liveOpen }))),
+        el('p', { className: 'sub', textContent: 'Live model' }),
+        picks('Gemini Live model', (state.liveModels ?? []).map((m) => [m.id, m.name]), state.liveModel ?? 'gemini-4-live', (x) => act(`livemodel:${x}`), 'livemodel',
+          Object.fromEntries((state.liveModels ?? []).map((m) => [m.id, m.why]))),
+        (() => { const m = (state.liveModels ?? []).find((x) => x.id === (state.liveModel ?? 'gemini-4-live')); return m ? el('p', { className: 'why wrap', textContent: m.why }) : null; })(),
         picks('Live experience', [['assistant', 'Assistant'], ['translate', 'Translate']], state.liveExperience ?? 'assistant', (x) => act(`liveexperience:${x}`), 'liveexperience',
           { assistant: 'A voice assistant with the Jarvis prompt, screen tools and web search.', translate: 'A continuous speech interpreter. It translates ambient speech and does not run tools.' }),
+        noiseGateRow(),
         state.liveExperience === 'translate' ? [
           el('p', { className: 'sub', textContent: 'Translate into' }),
           el('span', { className: 'px field select' },
@@ -880,8 +903,11 @@
           el('p', { className: 'why wrap', textContent: 'Language and echo changes apply to the next call. Live Translate is audio-only and does not use screen sharing or assistant tools.' }),
         ] : [
           el('p', { className: 'sub', textContent: 'Reasoning depth' }),
-          picks('Gemini Live reasoning depth', [['minimal', 'Minimal · fast'], ['low', 'Low'], ['medium', 'Medium'], ['high', 'High']], state.liveThinking ?? 'minimal', (x) => act(`livethinking:${x}`), 'livethinking',
-            { minimal: 'Fastest replies; tools answer right away. The default.', low: 'Background reasoning with thought summaries; slower replies. Tool calls above Minimal need a billing-enabled Gemini key: on free keys they may never fire.', medium: 'More background reasoning; slower still. Needs a billing-enabled key for tool calls; on free keys use Minimal.', high: 'Deepest background reasoning; slowest. Needs a billing-enabled key for tool calls; on free keys use Minimal.' }),
+          state.liveModel === 'gemini-live-duplex-1'
+            ? picks('Gemini Live reasoning depth', [['low', 'Low'], ['medium', 'Medium'], ['high', 'High']], state.liveThinking === 'minimal' ? 'low' : (state.liveThinking ?? 'low'), (x) => act(`livethinking:${x}`), 'livethinking',
+              { low: 'Fastest Duplex tool and search turnaround; recommended for quick calls.', medium: 'Balanced reasoning depth; tool and search results may take longer.', high: 'Deepest background reasoning; slowest.' })
+            : picks('Gemini Live reasoning depth', [['minimal', 'Minimal · fast'], ['low', 'Low'], ['medium', 'Medium'], ['high', 'High']], state.liveThinking ?? 'minimal', (x) => act(`livethinking:${x}`), 'livethinking',
+              { minimal: 'Free-tier setting for tool calls. Say your wake word first; this is the recommended level for free API keys.', low: 'Background reasoning with thought summaries; tool calls may stall on free API keys.', medium: 'More background reasoning; free API keys may not emit tool calls at this level.', high: 'Deepest background reasoning; free API keys may not emit tool calls at this level.' }),
           toggle('Continuous proactive screen feed', 'Stream screen frames to Gemini at up to 1 per second during an active Live call. With this opt-in, Gemini may speak without the wake word when a meaningful screen change needs attention. Starts next call and uses extra tokens.', !!state.liveProactiveVideo, () => act('liveproactivevideo'), 'liveproactivevideo'),
           toggle('Parent agent (OpenCode)', 'Hand big, long-running coding jobs to OpenCode as a background parent. Jarvis only calls it for large multi-step tasks, never routine questions, and the result comes back as news. Needs "Allow File Edits and Commands" on. Changes apply after restart.', !!state.opencodeParent, () => act('opencodeparent'), 'opencodeparent'),
           toggle('Stealth mode', 'Hides every visual and sound: Jarvis works invisibly (the pointer spins while working, animates differently while listening for your typing, and finishes with a brief animation). Typing still works (sent to Jarvis Live as silent text, no audio); the mic stays off. Press the shortcut again and everything comes straight back.', !!state.stealthMode, () => act('stealthmode'), 'stealthmode'),

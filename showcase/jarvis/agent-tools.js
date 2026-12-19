@@ -11,7 +11,11 @@
   T.look = {
     variants: ['screen', 'window'], label: 'looking at your screen',
     update(st) { if (st.age > 0.5 && !st.status) st.finish(true); },
-    pose: () => null, // its usual face and pose: nothing to act out
+    // Its eyes drift over the screen while it reads it.
+    pose(st, c) {
+      c.look(c.bx + Math.sin(st.age * 2.2) * c.R * 0.9, c.by + c.R * (0.45 + Math.cos(st.age * 1.7) * 0.12));
+      return { mouth: 'flat', brow: 'raised' };
+    },
   };
 
   // ===== SCREENSHOT =====  variants: screen | region | window
@@ -33,7 +37,9 @@
     },
     pose(st, c) {
       const d = st.d, r = st.target, waiting = d.aimAt === Infinity;
-      if (r) c.look((r[0] + r[2]) / 2, (r[1] + r[3]) / 2);
+      // Eyes aim and sweep continuously (even while a live window shot waits for its target).
+      if (r) c.look((r[0] + r[2]) / 2 + Math.sin(st.age * 3.2) * c.R * 0.22, (r[1] + r[3]) / 2 + Math.cos(st.age * 2.6) * c.R * 0.12);
+      else c.look(c.bx + Math.sin(st.age * (waiting ? 2.4 : 1.8)) * c.R * (waiting ? 0.8 : 0.35), c.by + (waiting ? -c.R * 0.25 : c.R * 0.35));
       return { mouth: d.snapped ? 'grin' : waiting ? 'o' : 'flat', brow: !waiting && !d.snapped ? 'determined' : waiting ? 'raised' : null };
     },
   };
@@ -64,8 +70,8 @@
         c.look(c.bx + (0.1 + Math.sin(st.age * 2.6) * 0.55) * c.R * 2, c.by + (0.45 + Math.cos(st.age * 1.9) * 0.18 - (d.hit ? 0.25 : 0)) * c.R);
         return { mouth: d.hit ? 'o' : 'flat', brow: d.hit ? 'raised' : 'determined' };
       }
-      c.look(c.bx + lerp(-0.4, 0.4, d.u ?? 0) * c.R, c.by + c.R);
-      return { mouth: 'flat', brow: null };
+      c.look(c.bx + (lerp(-0.4, 0.4, d.u ?? 0) + Math.sin(st.age * 3.1) * 0.12) * c.R, c.by + (1 + Math.cos(st.age * 2.2) * 0.06) * c.R);
+      return { mouth: 'flat', brow: Math.sin(st.age * 2.2) > 0.5 ? 'determined' : null };
     },
   };
 
@@ -87,8 +93,8 @@
       if (d.wline >= d.lines + 1) st.finish(true);
     },
     pose(st, c) {
-      const d = st.d;
-      c.look(c.bx, c.by + c.R);
+      const d = st.d, sweep = Math.sin(st.age * 5.2 + (d.wline ?? 0) * 0.9) * 0.28;
+      c.look(c.bx + sweep * c.R, c.by + c.R);
       if (st.variant === 'delete' || st.variant === 'crumble') return { mouth: d.crumble ? 'frown' : 'o', brow: d.crumble ? 'raised' : null };
       return { mouth: st.variant === 'create' && st.age < 0.7 ? 'o' : 'flat', brow: 'determined' };
     },
@@ -113,8 +119,9 @@
     },
     pose(st, c) {
       const fail = st.status === 'fail';
-      c.look(c.bx, c.by + c.R * 1.4); // down at its tag
-      return { mouth: fail ? 'frown' : st.status === 'ok' ? 'grin' : 'flat', brow: fail ? 'angry' : 'determined' };
+      // Down at its tag, eyes scanning the output as it arrives.
+      c.look(c.bx + Math.sin(st.age * 2.6) * c.R * 0.55, c.by + c.R * 1.4 + Math.cos(st.age * 2.1) * c.R * 0.08);
+      return { mouth: fail ? 'frown' : st.status === 'ok' ? 'grin' : st.variant === 'progress' && Math.sin(st.age * 4) > 0.3 ? 'o' : 'flat', brow: fail ? 'angry' : 'determined' };
     },
   };
 
@@ -127,8 +134,8 @@
       if (st.age > (st.variant === 'fetch' ? 2.9 : 2.4)) st.finish(true);
     },
     pose(st, c) {
-      c.look(c.bx + c.R * 0.8, c.by - c.R * 1.4);
-      return { mouth: 'o', brow: 'raised' };
+      c.look(c.bx + c.R * (0.8 + Math.sin(st.age * 2.8) * 0.32), c.by - c.R * (1.4 + Math.cos(st.age * 2.1) * 0.1));
+      return { mouth: Math.sin(st.age * 2.4) > 0.5 ? 'o' : 'flat', brow: 'raised' };
     },
   };
 })();

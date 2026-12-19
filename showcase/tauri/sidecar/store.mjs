@@ -3,7 +3,7 @@
 // and a file that fails to parse is kept aside as *.corrupt-<time> instead of being overwritten.
 import { dataPaths, jarvisDir } from './datadir.mjs';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, readFileSync, renameSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, statSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
@@ -12,6 +12,7 @@ export const jarvisRoot = () => jarvisDir();
 export const DIR = dataPaths().dir;
 const SESSIONS = path.join(DIR, 'sessions');
 const MEMORY = path.join(DIR, 'memory.json');
+const FLOWS = path.join(DIR, 'flows.json');
 const SESSION_FILE = /^\d{8}-\d{6}-[a-z0-9]{6}\.json$/;
 const KEEP_SESSIONS = 60;
 
@@ -533,6 +534,165 @@ export async function forgetFact(id) {
   const [f] = facts.splice(i, 1);
   await saveMemory();
   return f;
+}
+
+// ---------- flows (custom memory: every user statement / workflow, indexed for search) ----------
+// Kept in flows.json beside memory.json: every user statement is recorded automatically (sidekick.mjs) and flows
+// can be saved, searched and updated by the assistant's tools, the flows CLI (flows-cli.mjs) and OpenCode.
+
+const FLOW_CAP = 1000;
+const FLOW_STOP = new Set('the a an and or but to of in on at for with is are was were be it this that my me i you your his her its our their what how when where why can do does just like about from have has had will would should could not no yes so if then than as by we they them he she his her our us'.split(' '));
+const flowTokens = (text) => [...new Set(String(text ?? '').toLowerCase().match(/[a-z0-9]{2,}/g)?.filter((w) => !FLOW_STOP.has(w)) ?? [])];
+const flowKey = (text) => String(text ?? '').toLowerCase().replace(/[^a-z0-9 ]/g, '').replace(/\s+/g, ' ').trim();
+const flowDoc = (f) => [f.title, f.text, ...(f.tags ?? []), ...(f.steps ?? [])].join(' ');
+const flowCopy = (f) => ({ ...f, steps: [...(f.steps ?? [])], tags: [...(f.tags ?? [])], history: [...(f.history ?? [])] });
+let flows = null;
+let flowsReadOnly = false;
+let flowsStamp = -1;
+const flowStamp = () => { try { return statSync(FLOWS).mtimeMs; } catch { return 0; } };
+const loadFlows = () => {
+  const stamp = flowStamp();
+  if (flows && stamp === flowsStamp) return flows;
+  const m = readJson(FLOWS, { backup: true });
+  if (typeof m?.version === 'number' && m.version > 1) {
+    flowsReadOnly = true;
+    console.error(`[store] flows.json is version ${m.version}, newer than this app; not saving flows this run`);
+  }
+  flows = m?.version === 1 && Array.isArray(m.flows) ? m : { version: 1, flows: [] };
+  if (!flows.index || typeof flows.index !== 'object') rebuildFlowIndex();
+  flowsStamp = stamp;
+  return flows;
+};
+const saveFlows = () => (flowsReadOnly ? Promise.resolve() : writeJson(FLOWS, flows, { backup: true }).then(() => { flowsStamp = flowStamp(); }));
+function rebuildFlowIndex() {
+  const index = {};
+  for (const f of flows.flows) {
+    for (const w of flowTokens(flowDoc(f))) (index[w] ??= []).push(f.id);
+    for (const w of flowTokens(f.title)) { const ids = (index[w] ??= []); if (!ids.includes(f.id)) ids.push(f.id); }
+  }
+  flows.index = index;
+}
+function newFlowId() {
+  const taken = new Set(loadFlows().flows.map((f) => f.id));
+  for (;;) { const id = `fl${randomBytes(3).toString('hex')}`; if (!taken.has(id)) return id; }
+}
+const flowTitle = (text, title) => {
+  const t = String(title ?? '').replace(/\s+/g, ' ').trim().slice(0, 120);
+  if (t) return t;
+  const clean = String(text ?? '').replace(/\s+/g, ' ').trim();
+  return clean.length > 64 ? `${clean.slice(0, 63)}…` : clean;
+};
+
+/** Saves a flow or user statement. Same text as an existing one updates it instead of piling up. */
+export async function addFlow(input = {}) {
+  const o = typeof input === 'string' ? { text: input } : (input ?? {});
+  const raw = String(o.text ?? o.title ?? '').replace(/\s+/g, ' ').trim();
+  if (!raw) throw new Error('A flow needs text.');
+  const text = raw.slice(0, 4000);
+  const key = flowKey(text);
+  const F = loadFlows(), now = Date.now();
+  const steps = Array.isArray(o.steps) ? o.steps.map((s) => String(s).replace(/\s+/g, ' ').trim()).filter(Boolean).slice(0, 80) : [];
+  const tags = Array.isArray(o.tags) ? [...new Set(o.tags.map((s) => String(s).trim().toLowerCase()).filter(Boolean))].slice(0, 16) : [];
+  const kind = o.kind === 'statement' ? 'statement' : 'flow';
+  const allowed = new Set(['open', 'active', 'done', 'paused', 'dropped']);
+  let f = o.id ? F.flows.find((x) => x.id === o.id) : F.flows.find((x) => (x.key ?? flowKey(x.text)) === key);
+  if (f) {
+    f.title = o.title ? flowTitle(text, o.title) : f.title;
+    f.text = text;
+    f.key = key;
+    if (steps.length) f.steps = steps;
+    if (tags.length) f.tags = [...new Set([...(f.tags ?? []), ...tags])].slice(0, 16);
+    if (allowed.has(o.status)) f.status = o.status;
+    f.updatedAt = now;
+    f.count = (f.count ?? 1) + 1;
+  } else {
+    f = { id: newFlowId(), key, kind, title: flowTitle(text, o.title), text, status: allowed.has(o.status) ? o.status : 'open', steps, tags, source: o.source ? String(o.source).slice(0, 100) : null, createdAt: now, updatedAt: now, count: 1, history: [] };
+    F.flows.push(f);
+  }
+  if (F.flows.length > FLOW_CAP) {
+    F.flows.sort((a, b) => (a.updatedAt ?? 0) - (b.updatedAt ?? 0));
+    F.flows.splice(0, F.flows.length - FLOW_CAP);
+  }
+  rebuildFlowIndex();
+  await saveFlows();
+  return flowCopy(f);
+}
+
+/** Records a user statement in flow memory (called for every typed or spoken turn). */
+export const recordStatement = (text, meta = {}) => (String(text ?? '').trim() ? addFlow({ text, kind: 'statement', source: meta.source ?? meta.mode ?? null }) : Promise.resolve(null));
+
+/** All flows, most recently updated first. */
+export function listFlows() {
+  return loadFlows().flows.slice().sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0)).map(flowCopy);
+}
+
+export function getFlow(id) {
+  const f = loadFlows().flows.find((x) => x.id === id);
+  return f ? flowCopy(f) : null;
+}
+
+/** Searches flows by words and phrases, using the saved term index plus substring matching. */
+export function searchFlows(query = '', limit = 20) {
+  const F = loadFlows(), q = String(query ?? '').trim().toLowerCase(), cap = Math.max(1, Math.min(100, Number(limit) || 20));
+  if (!q) return listFlows().slice(0, cap);
+  const qt = flowTokens(q), out = [];
+  for (const f of F.flows) {
+    const hay = flowDoc(f).toLowerCase();
+    let score = hay.includes(q) ? 12 : 0;
+    for (const w of qt) {
+      if (hay.includes(w)) score += 4;
+      const ids = F.index?.[w];
+      if (ids?.includes(f.id)) score += 2;
+    }
+    if (score > 0) out.push({ f, score });
+  }
+  out.sort((a, b) => b.score - a.score || (b.f.updatedAt ?? 0) - (a.f.updatedAt ?? 0));
+  return out.slice(0, cap).map(({ f }) => flowCopy(f));
+}
+
+/** Updates a saved flow: title, text, status, tags, steps, or a progress note (kept in history). */
+export async function updateFlow(id, patch = {}) {
+  const F = loadFlows(), f = F.flows.find((x) => x.id === id);
+  if (!f) return null;
+  const now = Date.now(), allowed = new Set(['open', 'active', 'done', 'paused', 'dropped']);
+  if (patch.title !== undefined) f.title = flowTitle(patch.text ?? f.text, patch.title);
+  if (patch.text !== undefined) {
+    const raw = String(patch.text).replace(/\s+/g, ' ').trim();
+    if (!raw) throw new Error('A flow needs text.');
+    f.text = raw.slice(0, 4000);
+    f.key = flowKey(f.text);
+  }
+  if (patch.status !== undefined) {
+    if (!allowed.has(patch.status)) throw new Error('status must be open, active, done, paused or dropped.');
+    f.status = patch.status;
+  }
+  if (patch.tags !== undefined) f.tags = [...new Set((Array.isArray(patch.tags) ? patch.tags : [patch.tags]).map((s) => String(s).trim().toLowerCase()).filter(Boolean))].slice(0, 16);
+  if (patch.steps !== undefined) f.steps = (Array.isArray(patch.steps) ? patch.steps : [patch.steps]).map((s) => String(s).replace(/\s+/g, ' ').trim()).filter(Boolean).slice(0, 80);
+  if (patch.addStep !== undefined) { const s = String(patch.addStep).replace(/\s+/g, ' ').trim(); if (s) f.steps = [...(f.steps ?? []), s].slice(0, 80); }
+  if (patch.note !== undefined && String(patch.note).trim()) {
+    f.history = [...(f.history ?? []), { at: now, note: String(patch.note).replace(/\s+/g, ' ').trim().slice(0, 600) }].slice(-30);
+  }
+  f.updatedAt = now;
+  rebuildFlowIndex();
+  await saveFlows();
+  return flowCopy(f);
+}
+
+export async function removeFlow(id) {
+  const F = loadFlows(), i = F.flows.findIndex((x) => x.id === id);
+  if (i < 0) return null;
+  const [f] = F.flows.splice(i, 1);
+  rebuildFlowIndex();
+  await saveFlows();
+  return flowCopy(f);
+}
+
+export async function clearFlows() {
+  const F = loadFlows(), n = F.flows.length;
+  F.flows = [];
+  rebuildFlowIndex();
+  await saveFlows();
+  return n;
 }
 
 /** Open commitments whose time has come and that haven't been reminded yet. Marks them reminded; plain

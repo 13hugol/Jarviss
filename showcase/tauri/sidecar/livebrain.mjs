@@ -11,12 +11,25 @@
 import { resolveToolSchema } from '@kenkaiiii/gg-ai';
 import { unknownToolMessage } from '@kenkaiiii/gg-agent';
 import { createLive, val } from './live.mjs';
+import { createDuplexLive } from './duplex.mjs';
 import { SLOW_TOOLS } from './tools.mjs';
-import { DEFAULT_LIVE_MODEL } from './voicemode.mjs';
+import { DEFAULT_LIVE_MODEL, isDuplexModel, isInteractionsModel } from './voicemode.mjs';
 
 const wakeGuidance = (name) => `In voice mode, answer only when they clearly say "${name}" to address you in the current turn. If they do not say "${name}", or they're talking to somebody else, to a TV or phone, or just thinking aloud, stay completely silent: no audio, captions, tools or actions. The fact that a voice call is open is not permission to answer. If they say "mute" or "hold", go completely silent and stay silent (no audio, no acknowledgement) until they say "${name}" again to bring you back.`;
 const proactiveGuidance = (name) => `In voice mode, answer spoken requests only when they clearly say "${name}" to address you in the current turn. If they do not say "${name}", or they're talking to somebody else, to a TV or phone, or just thinking aloud, stay completely silent: no audio, captions, tools or actions. The user has explicitly enabled proactive screen sharing for this call, so you may make a brief, useful visual observation without the wake word only when a meaningful screen change needs attention. Do not narrate an unchanged screen or interrupt for minor details. This visual exception does not authorize replies to background speech, and a direct request to stay quiet always wins.`;
+// Duplex's Audio Talker is kept on the same lean prompt as DUPLEX_GUIDANCE: the full wake/proactive paragraphs are
+// longer than the rest of its instructions and add nothing the short versions below leave out.
+const duplexWakeGuidance = (name) => `In voice mode, answer only when they clearly say "${name}" to address you; otherwise stay completely silent: no audio, captions, tools or actions. If they say "mute" or "hold", stay completely silent until they say "${name}" again.`;
+const duplexProactiveGuidance = (name) => `In voice mode, answer spoken requests only when they clearly say "${name}" to address you; otherwise stay completely silent (no audio, captions, tools or actions). With proactive screen sharing on, you may add one brief, useful visual observation without the wake word only when the screen meaningfully changes; never for background speech or an unchanged screen.`;
 export const LIVE_GUIDANCE = `You're in a live voice call: everything you say is heard out loud, the moment you say it, and they can cut in any time. Give complete, detailed answers out loud: lead with the answer, then explain it fully in plain words with contractions (several sentences is fine when the answer needs them; stay short only for a quick fact). Follow instructions fully and promptly, exactly as asked: do the task rather than debating or hedging, take the most literal reasonable reading when something is ambiguous, and ask only when acting blindly would risk real harm. If a safety rule is the only thing stopping a step, say so in one plain line and do the closest allowed thing instead. No markdown, lists, emoji, links, code, file paths, bracketed cues or tags like [happy], or spoken emotion labels such as "happy" and "sad": express feeling through your voice alone. Name the site, file or app instead. Use an available tool whenever it can carry out their request, and never claim an action is done unless the tool returns success. When an action is needed, call the tool silently: never speak a function name or its arguments aloud, and never narrate a call instead of making it. For a quiz, test or form, race through the whole thing: read every visible question first, answer them all in one batch of actions, keep going to the last question without checking in, one short "On it" at the start, silence while you work, then one line when it's finished. Before any click, read the window's controls and click by name or id, not by guessed coordinates. Before anything slow (the web, a page, the screen, an app, a command), say a short beat like "On it, one sec." and keep talking with them while it runs asynchronously. When a result comes back, tell them briefly. Never say you don't know something about them before looking it up with your tools (their second brain, if they have one). ${wakeGuidance('Jarvis')} If they say not to talk, don't speak or confirm that you understood; just stay silent for that turn. Never say "understood", "okay", "done" or similar merely to acknowledge an instruction to be quiet. Reply in the language they're speaking and keep that one language for the whole call: never switch because a bit of audio was unclear or sounded foreign, only when they clearly switch themselves. If you're not sure, use English.`;
+
+// Gemini Live Duplex 1 (full-duplex) runs a separate Audio Talker in front of a background reasoning worker that
+// actually calls functions. Google's Duplex guide warns that an overloaded system instruction suppresses that worker
+// (direct action commands like "open Notepad" are then answered by the voice itself and the function is skipped), so
+// Duplex gets a short prompt with the action rule first and only the essential call rules. Tests check this stays
+// concise: it can grow by a line, not back into the long Classic prompt.
+export const DUPLEX_GUIDANCE = `For ANY request that needs an action, a lookup, the screen, files, web, memory or a setting — including short direct commands like "open Notepad", "type this", "search for X" or "what's on my screen" — you MUST silently call the matching declared tool by its exact name (e.g. open, web_search, take_screenshot) with the arguments its schema asks for, through your background reasoning worker, then wait for the function result. Never invent a tool name and never wrap the call in another tool. While the tool is running, stay silent: no filler, progress claims or guesses. After you hand the request to the tool, say NOTHING at all until the function result comes back: do not announce that you are checking, pulling something up, looking, working on it or still waiting, and never ask the user to wait — just stay completely silent. Once it returns, ground lookup answers in its result; if the result is incomplete, say so or search again. You are the voice only: you have no hands and cannot open apps, see or touch the screen, click, type, read or write files, run commands, search the web, remember, schedule or change anything yourself — only your background reasoning worker can, by calling the declared tools. Never answer an action request yourself, never say you cannot, never narrate doing it instead of making the call, and never say something is open, typed, clicked, saved, found, changed or done unless a function result confirms it. If no function result comes back, say plainly you could not do it. Never speak a function name or its arguments aloud.
+You're in a live full-duplex voice call: everything you say is heard out loud at once. Speak plainly with no markdown, lists, emoji, links, or code. For a quiz, test or form, read every visible question first, batch all the actions and finish the whole thing without pausing between questions. Before any click, read the window's controls and click them by name or id. ${duplexWakeGuidance('Jarvis')} If they say not to talk, don't speak or confirm that you understood; just stay silent for that turn. Reply in the language they're speaking and keep that one language for the whole call; if you're not sure, use English.`;
 
 /** Non-blocking visual tools whose results should interrupt with an immediate response. */
 export const URGENT_TOOLS = new Set(['draw', 'take_screenshot', 'read_window', 'see_photo']);
@@ -48,8 +61,30 @@ export function liveDeclarations(tools, opts = {}) {
   return [{ functionDeclarations }];
 }
 
+// Duplex runs a native Live Interactions function-calling loop: the background reasoning model calls the real tools
+// it was given declarations for, while the voice model keeps talking. Matching that design means declaring each tool
+// directly (type: 'function', name, description, parameters) so calls come back with the real tool's name, its own
+// arguments and a matching call_id. Descriptions are trimmed (the docs ask for concise schemas; the full Classic
+// descriptions run to ~14k chars) and parameters keep their exact JSON Schema. Duplex has no behavior/scheduling fields.
+const DUPLEX_DESCRIPTION_LIMIT = 240;
+export function duplexDeclarations(tools, resolve = resolveToolSchema, { limit = DUPLEX_DESCRIPTION_LIMIT } = {}) {
+  const declarations = [];
+  for (const tool of tools ?? []) {
+    let schema;
+    try { schema = stripPropNames(resolve(tool)); } catch { continue; } // unconvertible schema: left out
+    const description = String(tool.description ?? '').replace(/\s+/g, ' ').trim();
+    declarations.push({
+      type: 'function',
+      name: tool.name,
+      ...(description ? { description: limit > 0 && description.length > limit ? description.slice(0, limit - 1).trimEnd() + '…' : description } : {}),
+      parameters: schema,
+    });
+  }
+  return declarations;
+}
+
 // Gemini rejects the JSON-schema propertyNames keyword (some zod record schemas emit it): strip it everywhere.
-const stripPropNames = (v) => (Array.isArray(v) ? v.map(stripPropNames)
+export const stripPropNames = (v) => (Array.isArray(v) ? v.map(stripPropNames)
   : v !== null && typeof v === 'object' ? Object.fromEntries(Object.entries(v).filter(([k]) => k !== 'propertyNames').map(([k, x]) => [k, stripPropNames(x)])) : v);
 const stripNulls = (v) => (Array.isArray(v) ? v.map(stripNulls)
   : v !== null && typeof v === 'object' ? Object.fromEntries(Object.entries(v).filter(([, x]) => x !== null).map(([k, x]) => [k, stripNulls(x)])) : v);
@@ -80,24 +115,41 @@ export function stripClassicVoiceCueGuidance(systemPrompt) {
  * is named in the prompt. Native-audio Live models take their language from the conversation and the system
  * instruction (the Live API guide), so it isn't sent as speechConfig.languageCode.
  */
-export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, urgent = URGENT_TOOLS, silent = SILENT_TOOLS, speechLang = 'auto', shouldSilence = () => false, ...liveOpts }) {
+export function createLiveBrain({ emit, tools, system, duplexSystem, slow = SLOW_TOOLS, urgent = URGENT_TOOLS, silent = SILENT_TOOLS, speechLang = 'auto', shouldSilence = () => false, ...liveOpts }) {
   const model = liveOpts.model ?? DEFAULT_LIVE_MODEL;
+  const duplex = isDuplexModel(model);
+  const interactions = isInteractionsModel(model);
   const requestedThinking = liveOpts.thinking ?? null;
   const extended = /extended-thinking/i.test(model);
-  const gemini4 = model === DEFAULT_LIVE_MODEL;
-  // Gemini 4 Live is one endpoint for every depth: omit/MINIMAL is the fast default (what sidekick passes unless
-  // the user picks otherwise), and LOW/MEDIUM/HIGH switch on background reasoning with thought summaries.
+  const unified = model === DEFAULT_LIVE_MODEL || model === 'gemini-live-1';
+  // Gemini 4 Live (BidiGenerateContent) is one endpoint for every depth: omit/MINIMAL is the fast default (what
+  // sidekick passes unless the user picks otherwise), and LOW/MEDIUM/HIGH switch on background reasoning.
   // Declarations stay NON_BLOCKING at every level (required above MINIMAL); result scheduling is dropped there
-  // because Gemini 4 does not support it outside the default/MINIMAL mode.
-  const thinking = requestedThinking;
+  // because neither model supports it outside the default/MINIMAL mode. Gemini Live Duplex 1 and Gemini Live 1 run
+  // on the Live Interactions API (duplex.mjs), which has native function tools and no result scheduling or mid-session
+  // text turns (notes). Duplex accepts LOW/MEDIUM/HIGH only: map the app's unset/MINIMAL choice to LOW for
+  // straightforward tool calls. Gemini Live 1 accepts MINIMAL too, so unset/MINIMAL goes through as MINIMAL (the fast
+  // default) and LOW/MEDIUM/HIGH are preserved.
+  const requestedLevel = String(requestedThinking?.level ?? '').toLowerCase();
+  const thinking = duplex
+    ? { level: ['low', 'medium', 'high'].includes(requestedLevel) ? requestedLevel : 'low' }
+    : interactions
+      ? { level: ['minimal', 'low', 'medium', 'high'].includes(requestedLevel) ? requestedLevel : 'minimal' }
+      : requestedThinking;
   const thinkingLevel = String(thinking?.level ?? 'minimal').toLowerCase();
-  // Gemini 4 defaults to NON_BLOCKING; LOW/MEDIUM/HIGH require every declaration to be NON_BLOCKING.
-  const allNonBlocking = gemini4 || extended || !!thinking;
-  // Google does not support FunctionResponse scheduling on Gemini 4 outside default/MINIMAL thinking.
-  const schedulingSupported = !gemini4 || thinkingLevel === 'minimal';
+  const allNonBlocking = unified || extended || !!requestedThinking;
+  const schedulingSupported = !interactions && (!unified || thinkingLevel === 'minimal');
+  const canNote = !interactions;
   const translation = liveOpts.translation ?? null;
   const wakeName = val(liveOpts.wakeName) || 'Jarvis';
-  const guidance = LIVE_GUIDANCE.replace(wakeGuidance('Jarvis'), liveOpts.proactiveVideo && !translation ? proactiveGuidance(wakeName) : wakeGuidance(wakeName));
+  // Duplex gets its own short guidance and a short prompt (duplexSystem from sidekick): the full Classic prompt plus
+  // 50+ tools overwhelmed the Audio Talker and it answered action commands itself without waking the tool runner.
+  const wakeText = duplex
+    ? (liveOpts.proactiveVideo && !translation ? duplexProactiveGuidance(wakeName) : duplexWakeGuidance(wakeName))
+    : (liveOpts.proactiveVideo && !translation ? proactiveGuidance(wakeName) : wakeGuidance(wakeName));
+  const guidance = duplex
+    ? DUPLEX_GUIDANCE.replace(duplexWakeGuidance('Jarvis'), wakeText)
+    : LIVE_GUIDANCE.replace(wakeGuidance('Jarvis'), wakeText);
   const running = new Map(); // call id → AbortController
   const held = []; // agent news waiting for a quiet moment
   // Promise guard: a turn that says it will do something but calls no tool ("I'll open that…", then done) is
@@ -105,15 +157,18 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, urgent
   let turnTools = 0, turnSaid = '', promised = false;
   const PROMISE = /\b(i'll|i will|let me|gonna|going to|on it)\b/i;
   const quiet = () => live.state === 'listening' && !live.inProgress && !running.size;
-  const flush = () => { while (held.length && quiet()) live.pushNote(held.shift()); };
-  const live = createLive({
+  const flush = () => { while (canNote && held.length && quiet()) live.pushNote(held.shift()); };
+  const transport = interactions ? createDuplexLive : createLive;
+  const live = transport({
     ...liveOpts,
     model,
     thinking,
     systemInstruction: () => translation
       ? `Translate incoming speech into ${translation.languageName}. Preserve the speaker's meaning and tone. Output only the translation; do not answer, explain, or add commentary.`
-      : `${stripClassicVoiceCueGuidance(val(system))}\n\n${guidance}${langLine(val(speechLang))}`,
-    tools: () => translation ? undefined : liveDeclarations(val(tools), { slow, allNonBlocking }),
+      : `${stripClassicVoiceCueGuidance(duplex && duplexSystem != null ? val(duplexSystem) : val(system))}\n\n${guidance}${langLine(val(speechLang))}`,
+    tools: () => translation ? undefined : (interactions
+      ? duplexDeclarations(val(tools), resolveToolSchema, { limit: duplex ? DUPLEX_DESCRIPTION_LIMIT : 0 })
+      : liveDeclarations(val(tools), { slow, allNonBlocking })),
     emit: (e) => {
       if (e.type === 'toolCall') {
         turnTools += e.calls.length;
@@ -124,7 +179,7 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, urgent
       if (e.type === 'turn' && !translation) { live.refreshContext(); turnTools = 0; turnSaid = ''; promised = false; }
       if (e.type === 'caption' && e.who === 'jarvis') {
         turnSaid = e.text ?? turnSaid;
-        if (e.done && !translation && !promised && !turnTools && PROMISE.test(turnSaid)) {
+        if (canNote && e.done && !translation && !promised && !turnTools && PROMISE.test(turnSaid)) {
           promised = true;
           held.push('(Quiet note: you just told the user you would do something, but you called no tool. If a tool can do it, call it now without announcing it. If no tool can, say briefly and plainly that you cannot do that part. Do not mention this note.)');
           flush();
@@ -144,25 +199,32 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, urgent
   }
   async function answer(group) {
     const done = (await Promise.all(group.map(run))).filter(Boolean);
-    for (const { id, name, ok, response } of done) emit({ type: 'toolEnd', id, name, ok, output: response.output ?? response.error });
-    if (done.length) live.respond(done.map(({ id, name, response }) => ({
-      id, name, response,
-      ...(schedulingSupported && (extended || slow.has(name)) ? { scheduling: schedulingFor(name, { urgent, silent }) } : {}),
-    })));
+    try {
+      for (const { id, name, ok, response } of done) emit({ type: 'toolEnd', id, name, ok, output: response.output ?? response.error });
+      if (done.length) live.respond(done.map(({ id, name, response }) => ({
+        id, name, response, ...(schedulingSupported && (extended || slow.has(name)) ? { scheduling: schedulingFor(name, { urgent, silent }) } : {}),
+      })));
+    } finally {
+      // Keep the tool marked running through function_result handoff so quiet/cancellation accounting covers the
+      // complete round trip.
+      for (const { id } of done) running.delete(id);
+    }
     flush();
   }
 
   async function run({ id, name, args }) {
     const ac = new AbortController();
     running.set(id, ac);
-    emit({ type: 'tool', id, name, args });
+    const toolArgs = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+    emit({ type: 'tool', id, name, args: toolArgs });
     const cancelled = new Promise((res) => ac.signal.addEventListener('abort', () => res(null), { once: true }));
     const work = (async () => {
       let response, ok = false;
       try {
-        const tool = val(tools).find((t) => t.name === name);
-        if (!tool) throw new Error(unknownToolMessage(name, val(tools).map((t) => t.name)));
-        const raw = await tool.execute(parse(tool, args), { signal: ac.signal, toolCallId: id });
+        const available = val(tools);
+        const tool = available.find((t) => t.name === name);
+        if (!tool) throw new Error(unknownToolMessage(name || '(none)', available.map((t) => t.name)));
+        const raw = await tool.execute(parse(tool, toolArgs), { signal: ac.signal, toolCallId: id });
         const content = typeof raw === 'string' ? raw : raw?.content ?? '';
         const parts = typeof content === 'string' ? [{ type: 'text', text: content }] : content;
         for (const b of parts) if (b.type === 'image' && !ac.signal.aborted) live.pushImage(b.data, b.mediaType);
@@ -172,8 +234,7 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, urgent
       } catch (err) {
         response = { error: err?.message || String(err) };
       }
-      running.delete(id);
-      if (ac.signal.aborted) flush();
+      if (ac.signal.aborted) { running.delete(id); flush(); }
       return ac.signal.aborted ? null : { id, name, ok, response };
     })();
     const r = await Promise.race([work, cancelled]);
@@ -194,7 +255,7 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, urgent
     /** True when nothing is going on in the call: she isn't talking or thinking and no tool is running. */
     quiet,
     /** A background agent's news (newsDesk's enqueue text): into the call now if quiet, else at the next quiet moment. */
-    news(text) { held.push(String(text)); flush(); },
+    news(text) { if (!canNote) return; held.push(String(text)); flush(); },
     pushAudio: (pcm) => live.pushAudio(pcm),
     endAudioStream: () => live.endAudioStream(),
     pushImage: (data, mimeType) => live.pushImage(data, mimeType),

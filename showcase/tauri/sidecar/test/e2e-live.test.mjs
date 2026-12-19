@@ -13,7 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const voiceB64 = (() => { const b = Buffer.alloc(4); b.writeInt16LE(8192, 0); b.writeInt16LE(8192, 2); return b.toString('base64'); })(); // a voice-level frame, passed by the mic gate
+const voiceB64 = (() => { const b = Buffer.alloc(4); b.writeInt16LE(8192, 0); b.writeInt16LE(8192, 2); return b.toString('base64'); })(); // a voice-level frame from the mic
 const tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-e2e-live-')));
 process.env.HOME = process.env.USERPROFILE = tmp;
 process.env.JARVIS_DATA_DIR = path.join(tmp, 'data');

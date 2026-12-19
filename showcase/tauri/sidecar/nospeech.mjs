@@ -5,7 +5,7 @@ export const NO_SPEECH = '<no speech>';
 export function isSilenceDirective(text) {
   const s = String(text ?? '').normalize('NFKC').toLowerCase().replace(/[’‘]/g, "'").trim();
   const direct = s.replace(/^(?:hey\s+)?jarvis[\s,:-]*/, '').trim();
-  return /^(?:please\s+)?(?:don't|do not|stop)\s+(?:talk|speak|respond|reply|answer|say anything)\b/.test(direct)
+  return /^(?:please\s+)?(?:don't|do not|stop)\s+(?:talk(?:ing)?|speak(?:ing)?|respond(?:ing)?|reply(?:ing)?|answer(?:ing)?|say anything)\b/.test(direct)
     || /^(?:please\s+)?(?:be|stay)\s+(?:quiet|silent)\b/.test(direct)
     || /^shut up\b/.test(direct)
     || /^(?:i want you to|i need you to|can you|could you|would you|please)\s+(?:stop talking|stop speaking|not talk|not speak|stay quiet|be quiet|stay silent|be silent)\b/.test(direct)

@@ -14,6 +14,8 @@ for (const t of ['hello there', 'what is your name', '']) assert.ok(!isUnholdDir
 // The one-turn silence directives still work and do not hold.
 assert.ok(isSilenceDirective('be quiet'));
 assert.ok(!isMuteDirective('be quiet'));
+for (const t of ['stop talking', 'Jarvis, stop talking.', 'please stop speaking', "don't talk", 'do not answer', 'shut up']) assert.ok(isSilenceDirective(t), `silence: ${t}`);
+for (const t of ['stop the music', 'talk to me about cats', 'what did you say']) assert.ok(!isSilenceDirective(t), `not silence: ${t}`);
 
 // --- the call: held drops her audio, "Jarvis" brings her back ---
 const fakeTransport = () => {

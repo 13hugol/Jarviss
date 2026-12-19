@@ -19,6 +19,7 @@ const { createLiveCall } = await import('../livecall.mjs');
 const { memoryFacts, oneAtATime } = await import('../brain.mjs');
 const S = await import('../store.mjs');
 const { secondBrainBlock } = await import('../secondbrain.mjs');
+const { createTools } = await import('../tools.mjs');
 
 const until = async (fn, ms = 2000) => {
   const t0 = Date.now();
@@ -143,4 +144,44 @@ const setup = (tools = []) => {
   assert.match(secondBrainBlock(path.join(TMP, 'Plain')), /look in the second brain first[^\n]*search_files/, 'no index: search it');
   assert.match(LIVE_GUIDANCE, /never say you don't know something about them before looking/i, 'the call says it too');
 }
+{ // Gemini 4 Live (the default model): the real tools are declared (flows tools and draw included), a
+  // remember_flow round-trip lands in flows memory, and a finished user turn is recorded as a statement.
+  const base = { allowActions: false, ui: () => {}, openUrl: async () => {}, onCommitments: async () => {}, showList: async () => {}, fmtWhen: String, commitmentsText: () => '', userName: 'Eric' };
+  const { tools } = createTools({ ...base, ask: async () => false });
+  const calls = [], turns = [];
+  const connect = async (params) => {
+    const sent = [];
+    const s = { params, sent, sendRealtimeInput() {}, sendClientContent() {}, sendToolResponse: (m) => sent.push(m), close() {}, server: (m) => params.callbacks.onmessage(m) };
+    calls.push(s);
+    return s;
+  };
+  const call = createLiveCall({
+    makeBrain: async (emit) => createLiveBrain({ emit, connect, key: 'k', tools, system: () => 'You are Jarvis.' }),
+    ui() {}, send() {}, ask: async () => null, toClassic() {},
+    onUserTurn: (text) => { turns.push(text); S.recordStatement(text, { mode: 'live' }).catch(() => {}); },
+  });
+  await call.toggle();
+  await until(() => calls.length === 1);
+  const s = calls[0];
+  assert.equal(s.params.model, 'gemini-4-live', 'the default Live model is Gemini 4 Live');
+  const names = s.params.config.tools[0].functionDeclarations.map((d) => d.name);
+  for (const name of ['remember_flow', 'search_flows', 'list_flows', 'update_flow', 'draw'])
+    assert.ok(names.includes(name), `${name} is declared to Gemini 4 Live`);
+  s.server({ serverContent: { inputTranscription: { text: 'Please remember my portfolio site workflow.' } } });
+  s.server({ serverContent: { turnComplete: true } });
+  await until(() => turns.length === 1);
+  assert.equal(turns[0], 'Please remember my portfolio site workflow.');
+  await until(() => S.searchFlows('portfolio workflow').length === 1);
+  s.server({ toolCall: { functionCalls: [{ id: 'f1', name: 'remember_flow', args: { text: 'Build my portfolio site with a projects page', title: 'Portfolio site', steps: ['draft the layout', 'publish the projects page'] } }] } });
+  await until(() => s.sent.some((m) => m.functionResponses?.[0]?.id === 'f1'));
+  const saved = s.sent.find((m) => m.functionResponses?.[0]?.id === 'f1').functionResponses[0].response.output;
+  assert.match(saved, /Saved flow fl/);
+  const flow = S.searchFlows('portfolio projects page')[0];
+  assert.ok(flow, 'remember_flow from Live saved the flow in flows memory');
+  s.server({ toolCall: { functionCalls: [{ id: 'f2', name: 'search_flows', args: { query: 'portfolio site' } }] } });
+  await until(() => s.sent.some((m) => m.functionResponses?.[0]?.id === 'f2'));
+  assert.match(s.sent.find((m) => m.functionResponses?.[0]?.id === 'f2').functionResponses[0].response.output, /Portfolio site/);
+  call.hangUp('tap');
+}
+
 console.log('livememory ok');

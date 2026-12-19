@@ -26,4 +26,22 @@ for (const [name, def] of Object.entries(T)) {
     }
   }
 }
+
+// Every tool keeps its eyes moving continuously while it works (including a live window shot waiting for its target).
+for (const [name, def] of Object.entries(T)) {
+  for (const variant of def.variants) {
+    for (const extra of name === 'screenshot' ? [{}, { live: true }, { live: true, target: [400, 120, 1400, 820] }] : [{}]) {
+      const seen = new Set(), c2 = { ...c, look: (x, y) => seen.add(`${Math.round(x)},${Math.round(y)}`) };
+      const st = { name, def, variant, d: {}, age: 0, seed: 3, status: null, ...extra, finish(ok = true) { st.status ??= ok ? 'ok' : 'fail'; } };
+      def.start?.(st, c2);
+      for (let i = 0; i < 600 && !st.status; i++) { st.age += 1 / 60; def.update?.(st, c2, 1 / 60); def.pose(st, c2); }
+      assert.ok(seen.size > 1, `${name}/${variant}${extra.live ? ' live' : ''} keeps its eyes moving continuously`);
+    }
+  }
+}
+
+// The task tag under the Sidekick (agent.js) keeps a smooth spinning ring and a moving progress/light line.
+const agentJs = fs.readFileSync(new URL('../../../jarvis/agent.js', import.meta.url), 'utf8');
+assert.match(agentJs, /const ph = pen\.reduced \? 0 : \(now \* 2\.2\) % 8;/, 'the tag spinner animates smoothly and stops with reduced motion');
+assert.match(agentJs, /if \(!pen\.reduced && fw > 0\)/, 'a known progress bar still carries a running light');
 console.log('tool performance tests: passed');

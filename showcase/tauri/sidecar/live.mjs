@@ -13,7 +13,7 @@
 //   {type:'toolCall', calls}       [{id, name, args}]; answer with respond()
 //   {type:'toolCancel', ids}       Gemini dropped those calls (you cut in): abort them
 //   {type:'error', reason, message}  reason: key | quota | network | dropped; the call is over
-import { DEFAULT_LIVE_MODEL } from './voicemode.mjs';
+import { DEFAULT_LIVE_MODEL, supportsProactiveVideo } from './voicemode.mjs';
 
 export const LIVE_IN_RATE = 16000;
 export const LIVE_OUT_RATE = 24000;
@@ -53,7 +53,7 @@ export async function listGeminiLiveVoices(key, { types = ['prebuilt', 'replicat
 export function reasonFor(text) {
   const s = String(text ?? '');
   if (/api[ _-]?key|permission[ _-]?denied|unauthori[sz]ed|response: 40[13]\b/i.test(s)) return 'key';
-  if (/quota|resource[ _-]?exhausted|rate[ -]?limit/i.test(s)) return 'quota';
+  if (/quota|resource[ _-]?exhausted|rate[ -]?limit|\b429\b/i.test(s)) return 'quota';
   return null;
 }
 
@@ -75,7 +75,7 @@ export function vadConfig(vad) {
 /**
  * key, systemInstruction and tools may be values or functions (read again on every connect, so a reconnect gets
  * fresh context). connect defaults to the real Gemini socket for the key. vad: optional automatic-VAD tuning
- * (see vadConfig); proactiveVideo (Gemini 4 Live only) lets the model speak up on screen changes.
+ * (see vadConfig); proactiveVideo (Gemini 4 Live and Gemini Live 1) lets the model speak up on screen changes.
  */
 export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, systemInstruction = '', tools, connect, thinking = null, proactiveVideo = false, translation = null, vad = null }) {
   let session = null, gen = 0, handle = null, stopped = true, tries = 0;
@@ -118,14 +118,14 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
       } : {
         contextWindowCompression: { slidingWindow: {} },
         sessionResumption: handle ? { handle } : {},
-        // Gemini 4 Live's default turn already includes all video, and proactive video requires it, so it is set
-        // explicitly for that model rather than left to whatever the server default becomes.
+        // Gemini 4 Live's (and Gemini Live 1's) default turn already includes all video, and proactive video requires
+        // it, so it is set explicitly for those models rather than left to whatever the server default becomes.
         realtimeInputConfig: {
           automaticActivityDetection: { disabled: false, ...vadConfig(vad) },
-          ...(model === DEFAULT_LIVE_MODEL ? { turnCoverage: 'TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO' } : {}),
+          ...(supportsProactiveVideo(model) ? { turnCoverage: 'TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO' } : {}),
         },
         ...(thinking ? { thinkingConfig: { thinkingLevel: thinking.level || 'minimal', ...(thinking.summaries ? { includeThoughts: true } : {}) } } : {}),
-        ...(proactiveVideo && model === DEFAULT_LIVE_MODEL ? {
+        ...(proactiveVideo && supportsProactiveVideo(model) ? {
           // Screen text benefits from the highest Live video detail budget. Frames still stay within Gemini's 1 FPS cap.
           mediaResolution: 'MEDIA_RESOLUTION_HIGH',
           proactivity: { proactiveAudio: true, proactiveVideo: true },

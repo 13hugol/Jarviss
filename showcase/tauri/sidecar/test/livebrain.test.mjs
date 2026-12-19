@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
 import { createTools } from '../tools.mjs';
-import { createLiveBrain, liveDeclarations, schedulingFor, stripClassicVoiceCueGuidance } from '../livebrain.mjs';
+import { createLiveBrain, DUPLEX_GUIDANCE, liveDeclarations, schedulingFor, stripClassicVoiceCueGuidance } from '../livebrain.mjs';
 import { SLOW_TOOLS } from '../tools.mjs';
 
 const noop = async () => {};
@@ -344,4 +344,228 @@ for (const { skipAllow, answer, runs, asks } of [
   assert.equal(nudges(), 1, 'a turn that calls a tool is not nudged');
   brain.stop();
 }
+{ // Gemini Live 1 runs on the Live Interactions API: native function tools, Minimal reasoning by default, full
+  // prompt/guidance, no result scheduling and no mid-session text turns.
+  const fakeApi = () => {
+    const created = [], conns = [];
+    return {
+      created, conns,
+      create: async (params) => { created.push(params); return { id: 'int-' + created.length, status: 'idle' }; },
+      connect: async (id) => {
+        const c = { id, sent: [], queue: [], waiter: null, _end: false };
+        c.send = async (ev) => { c.sent.push(ev); };
+        c.receive = async function* () { for (;;) { if (c.queue.length) { yield c.queue.shift(); continue; } if (c._end) return; await new Promise((r) => { c.waiter = r; }); } };
+        c.push = (ev) => { c.queue.push(ev); c.waiter?.(); c.waiter = null; };
+        c.complete = async () => {}; c.cancel = async () => {}; c.detach = () => { c._end = true; c.waiter?.(); c.waiter = null; };
+        conns.push(c); return c;
+      },
+    };
+  };
+  const longDescription = 'Search the web thoroughly. ' + 'Keep every detail. '.repeat(30);
+  const tools = [{ name: 'web_search', description: longDescription, parameters: z.object({ query: z.string() }), execute: async ({ query }) => `Results for ${query}` }];
+  const fake = fakeApi();
+  const { out, brain } = setup({ tools, model: 'gemini-live-1', api: async () => fake, system: () => 'You are Jarvis. Memory: likes tea.' });
+  await brain.start();
+  assert.equal(fake.created.length, 1);
+  const params = fake.created[0];
+  assert.equal(params.model, 'gemini-live-1');
+  assert.equal(params.store, false);
+  assert.equal(params.generation_config.thinking_level, 'minimal', 'unset/Minimal runs at Minimal on the Interactions API');
+  assert.deepEqual(params.generation_config.audio_config, { input_stream: 'audio/pcm;rate=16000' });
+  assert.equal(params.tools.length, 1);
+  assert.equal(params.tools[0].type, 'function');
+  assert.equal(params.tools[0].name, 'web_search');
+  assert.equal(params.tools[0].behavior, undefined, 'Interactions rejects the Bidi behavior field');
+  assert.equal(params.tools[0].description, longDescription.trim(), 'full tool descriptions (no Duplex trim)');
+  assert.equal(params.tools[0].parameters.properties.query.type, 'string');
+  assert.deepEqual(params.tools[0].parameters.required, ['query']);
+  assert.ok(!JSON.stringify(params.tools).includes('propertyNames'));
+  assert.ok(params.system_instruction.startsWith('You are Jarvis. Memory: likes tea.'), 'Gemini Live 1 keeps the full Classic prompt');
+  assert.match(params.system_instruction, /Use an available tool whenever it can carry out their request/, 'and the full live guidance');
+  assert.doesNotMatch(params.system_instruction, /you have no hands/, 'not the Duplex Audio Talker prompt');
+  const c = fake.conns[0];
+  c.push({ event_type: 'function_call', call_id: 'l1-1', name: 'web_search', arguments: { query: 'gemini' } });
+  await until(() => c.sent.some((e) => e.event_type === 'function_result'));
+  const fr = c.sent.find((e) => e.event_type === 'function_result');
+  assert.deepEqual({ call_id: fr.call_id, name: fr.name, result: fr.result, is_error: fr.is_error }, { call_id: 'l1-1', name: 'web_search', result: 'Results for gemini', is_error: false });
+  assert.equal(fr.scheduling, undefined);
+  assert.ok(out.some((e) => e.type === 'tool' && e.name === 'web_search'));
+  assert.ok(out.some((e) => e.type === 'toolEnd' && e.name === 'web_search' && e.ok));
+  brain.news('background news');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(!c.sent.some((e) => e.event_type === 'input'), 'no mid-session text input on the Interactions API');
+  brain.stop();
+  const hiFake = fakeApi();
+  const hi = setup({ tools, model: 'gemini-live-1', thinking: { level: 'medium', summaries: true }, voice: 'Alnilam', api: async () => hiFake });
+  await hi.brain.start();
+  assert.equal(hiFake.created[0].generation_config.thinking_level, 'medium', 'an explicit level is preserved');
+  assert.deepEqual(hiFake.created[0].generation_config.speech_config, [{ voice: 'Alnilam', language: 'en-US' }]);
+  hi.brain.stop();
+}
+
+{ // Gemini Live Duplex 1 runs on the Live Interactions API: function tools in the Interactions shape, its own thinking
+  // levels (Minimal becomes Low for fastest tool/search turnaround), silence while tools run, and function_result replies.
+  const fakeApi = () => {
+    const created = [], conns = [];
+    return {
+      created, conns,
+      create: async (params) => { created.push(params); return { id: 'int-' + created.length, status: 'idle' }; },
+      connect: async (id) => {
+        const c = { id, sent: [], queue: [], waiter: null, _end: false };
+        c.send = async (ev) => { c.sent.push(ev); };
+        c.receive = async function* () { for (;;) { if (c.queue.length) { yield c.queue.shift(); continue; } if (c._end) return; await new Promise((r) => { c.waiter = r; }); } };
+        c.push = (ev) => { c.queue.push(ev); c.waiter?.(); c.waiter = null; };
+        c.complete = async () => {}; c.cancel = async () => {}; c.detach = () => { c._end = true; c.waiter?.(); c.waiter = null; };
+        conns.push(c); return c;
+      },
+    };
+  };
+  let finishSearch;
+  const tools = [{ name: 'web_search', description: 'Search the web.', parameters: z.object({ query: z.string() }), execute: ({ query }) => new Promise((resolve) => { finishSearch = () => resolve(`Results for ${query}`); }) }];
+  const fake = fakeApi();
+  const { out, brain } = setup({ tools, model: 'gemini-live-duplex-1', thinking: { level: 'minimal', summaries: true }, duplexSystem: () => 'You are Jarvis in Duplex. Live state here.', api: async () => fake });
+  await brain.start();
+  assert.equal(fake.created.length, 1);
+  const params = fake.created[0];
+  assert.equal(params.model, 'gemini-live-duplex-1');
+  assert.equal(params.store, false);
+  assert.equal(params.generation_config.thinking_level, 'low', 'Minimal/default maps to Low, the fastest supported Duplex tool setting');
+  assert.deepEqual(params.generation_config.audio_config, { input_stream: 'audio/pcm;rate=16000' });
+  assert.equal(params.generation_config.speech_config, undefined, 'no voice picked: the Duplex default (Fola)');
+  assert.equal(params.tools.length, 1, 'Duplex declares the real tools directly (native asymmetric function calling)');
+  assert.equal(params.tools[0].type, 'function');
+  assert.equal(params.tools[0].name, 'web_search');
+  assert.equal(params.tools[0].behavior, undefined);
+  assert.equal(params.tools[0].description, 'Search the web.');
+  assert.equal(params.tools[0].parameters.type, 'object');
+  assert.deepEqual(params.tools[0].parameters.required, ['query']);
+  assert.equal(params.tools[0].parameters.properties.query.type, 'string');
+  assert.ok(!JSON.stringify(params.tools).includes('propertyNames'));
+  // Duplex's Audio Talker gets the short Duplex prompt + its own guidance (voice-only action rule), not the long Classic prompt.
+  assert.ok(params.system_instruction.startsWith('You are Jarvis in Duplex. Live state here.'));
+  assert.match(params.system_instruction, /You are the voice only: you have no hands/);
+  assert.match(params.system_instruction, /MUST silently call the matching declared tool by its exact name/);
+  assert.match(params.system_instruction, /While the tool is running, stay silent: no filler, progress claims or guesses/);
+  assert.match(params.system_instruction, /never say something is open, typed, clicked, saved, found, changed or done unless a function result confirms it/);
+  assert.match(params.system_instruction, /clearly say "Jarvis" to address you/);
+  assert.match(params.system_instruction, /If they say not to talk, don't speak or confirm/);
+  assert.match(params.system_instruction, /out loud/i);
+  assert.doesNotMatch(params.system_instruction, /Use an available tool whenever it can carry out their request/);
+  assert.doesNotMatch(params.system_instruction, /run_jarvis_tool/, 'no dispatcher wrapper: the model calls tools directly');
+  assert.ok(DUPLEX_GUIDANCE.includes('you have no hands'));
+  assert.ok(DUPLEX_GUIDANCE.length < 2400, 'Duplex guidance stays concise');
+  assert.ok(params.system_instruction.length < 3600, 'Duplex system prompt stays concise instead of the 25k Classic prompt');
+  const c = fake.conns[0];
+  c.push({ event_type: 'function_call', call_id: 'fc-1', name: 'web_search', arguments: { query: 'gemini live 1' } });
+  await until(() => !!finishSearch);
+  c.push({ event_type: 'output.transcript.start', source: 'model', transcript_id: 'early' });
+  c.push({ event_type: 'output.transcript.delta', transcript_id: 'early', transcription_type: 'final', text: 'Still waiting on that search.' });
+  c.push({ event_type: 'output.audio.append', data: Buffer.from([0, 16]).toString('base64') });
+  c.push({ event_type: 'output.transcript.stop', transcript_id: 'early' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(out.some((e) => e.type === 'caption' && e.who === 'jarvis' && e.text?.includes('Still waiting')),
+    'Duplex audio transcripts remain visible while the background tool is pending');
+  assert.ok(out.some((e) => e.type === 'audio'), 'Duplex audio remains audible while the background tool is pending');
+  finishSearch();
+  await until(() => c.sent.some((e) => e.event_type === 'function_result'));
+  const fr = c.sent.find((e) => e.event_type === 'function_result');
+  assert.equal(fr.call_id, 'fc-1');
+  assert.equal(fr.name, 'web_search', 'function_result must match the function the model called');
+  assert.equal(fr.is_error, false);
+  assert.equal(fr.result, 'Results for gemini live 1');
+  assert.equal(fr.scheduling, undefined);
+  assert.ok(out.some((e) => e.type === 'tool' && e.name === 'web_search'));
+  assert.ok(out.some((e) => e.type === 'toolEnd' && e.name === 'web_search' && e.ok));
+  c.push({ event_type: 'output.transcript.start', source: 'model', transcript_id: 'answer' });
+  c.push({ event_type: 'output.transcript.delta', transcript_id: 'answer', transcription_type: 'final', text: 'The search result is here.' });
+  c.push({ event_type: 'output.transcript.stop', transcript_id: 'answer' });
+  await until(() => out.some((e) => e.type === 'caption' && e.text?.includes('The search result')));
+  brain.news('background news');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(!c.sent.some((e) => e.event_type === 'input'), 'no mid-session text input on Duplex');
+  brain.stop();
+  const hiFake = fakeApi();
+  const hi = setup({ tools, model: 'gemini-live-duplex-1', thinking: { level: 'high', summaries: true }, voice: 'Achernar', api: async () => hiFake });
+  await hi.brain.start();
+  assert.equal(hiFake.created[0].generation_config.thinking_level, 'high');
+  assert.deepEqual(hiFake.created[0].generation_config.speech_config, [{ voice: 'Achernar', language: 'en-US' }]);
+  hi.brain.stop();
+}
+
+{ // Duplex native direct function calling: real tool declarations with trimmed descriptions, string arguments,
+  // streamed step.start/arguments_delta/step.stop, requires_action buffering released without going quiet, and
+  // duplicate call ids ignored. Each result carries the real tool's name and its own call id.
+  const fakeApi = () => {
+    const created = [], conns = [];
+    return {
+      created, conns,
+      create: async (params) => { created.push(params); return { id: 'int-' + created.length, status: 'idle' }; },
+      connect: async (id) => {
+        const c = { id, sent: [], queue: [], waiter: null, _end: false };
+        c.send = async (ev) => { c.sent.push(ev); };
+        c.receive = async function* () { for (;;) { if (c.queue.length) { yield c.queue.shift(); continue; } if (c._end) return; await new Promise((r) => { c.waiter = r; }); } };
+        c.push = (ev) => { c.queue.push(ev); c.waiter?.(); c.waiter = null; };
+        c.complete = async () => {}; c.cancel = async () => {}; c.detach = () => { c._end = true; c.waiter?.(); c.waiter = null; };
+        conns.push(c); return c;
+      },
+    };
+  };
+  const seen = [];
+  const longDescription = 'Open a website, file, folder or app. ' + 'Follow these rules exactly. '.repeat(20);
+  const tools = [
+    { name: 'web_search', description: 'Search.', parameters: z.object({ query: z.string() }), execute: async ({ query }) => { seen.push(['web_search', query]); return `Results for ${query}`; } },
+    { name: 'open', description: longDescription, parameters: z.object({ target: z.string(), app: z.string().optional() }), execute: async ({ target, app }) => { seen.push(['open', target, app]); return `Opened ${target}${app ? ' in ' + app : ''}`; } },
+  ];
+  const fake = fakeApi();
+  const { brain } = setup({ tools, model: 'gemini-live-duplex-1', api: async () => fake, shouldSilence: () => false });
+  await brain.start();
+  const c = fake.conns[0];
+  const decls = fake.created[0].tools;
+  assert.deepEqual(decls.map((d) => [d.type, d.name]), [['function', 'web_search'], ['function', 'open']]);
+  assert.ok(decls[1].description.length <= 240 && decls[1].description.endsWith('…'), 'long tool descriptions are trimmed, keeping parameters intact');
+  assert.deepEqual(decls[1].parameters.required, ['target']);
+  assert.equal(fake.created[0].system_instruction.includes('run_jarvis_tool'), false);
+  assert.equal(fake.created[0].system_instruction.includes('Open a website'), false, 'no tool directory duplicated in the prompt');
+  const results = () => c.sent.filter((e) => e.event_type === 'function_result');
+  // 1. arguments as a JSON string on the top-level function_call.
+  c.push({ event_type: 'function_call', call_id: 'r1', name: 'open', arguments: '{"target":"Notepad"}' });
+  await until(() => results().length === 1);
+  assert.deepEqual(seen[0], ['open', 'Notepad', undefined]);
+  assert.equal(results()[0].call_id, 'r1');
+  assert.equal(results()[0].name, 'open', 'result carries the real tool name');
+  assert.equal(results()[0].result, 'Opened Notepad');
+  // 2. two calls in one batch get their own call ids and names.
+  c.push({ event_type: 'function_call', call_id: 'r2', name: 'web_search', arguments: { query: 'gemini' } });
+  c.push({ event_type: 'function_call', call_id: 'r2b', name: 'open', arguments: { target: 'Docs', app: 'Safari' } });
+  await until(() => results().length === 3);
+  assert.deepEqual(seen[1], ['web_search', 'gemini']);
+  assert.deepEqual(seen[2], ['open', 'Docs', 'Safari']);
+  assert.deepEqual(results().slice(1).map((r) => [r.call_id, r.name]), [['r2', 'web_search'], ['r2b', 'open']]);
+  // 3. streamed step.start/arguments_delta/step.stop.
+  c.push({ event_type: 'step.start', index: 4, step: { type: 'function_call', id: 'r3', name: 'open', arguments: {} } });
+  c.push({ event_type: 'step.delta', index: 4, delta: { type: 'arguments_delta', arguments: '{"target":"Safari"' } });
+  c.push({ event_type: 'step.delta', index: 4, delta: { type: 'arguments_delta', arguments: ',"app":"Safari"}' } });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(results().length, 3, 'no result before step.stop');
+  c.push({ event_type: 'step.stop', index: 4 });
+  await until(() => results().length === 4);
+  assert.deepEqual(seen[3], ['open', 'Safari', 'Safari']);
+  assert.equal(results()[3].call_id, 'r3');
+  assert.equal(results()[3].name, 'open');
+  assert.equal(results()[3].result, 'Opened Safari in Safari');
+  // 4. requires_action releases a call that never got step.stop and keeps the interaction active (not quiet).
+  c.push({ event_type: 'interaction.status_update', status: 'in_progress' });
+  c.push({ event_type: 'step.start', index: 5, step: { type: 'function_call', id: 'r4', name: 'web_search', arguments: { query: 'late' } } });
+  c.push({ event_type: 'interaction.status_update', status: 'requires_action' });
+  await until(() => results().length === 5);
+  assert.equal(results()[4].call_id, 'r4');
+  assert.equal(results()[4].name, 'web_search');
+  assert.equal(brain.inProgress, true, 'requires_action keeps the interaction active');
+  // 5. a duplicate function_call for a call already handled is ignored.
+  c.push({ event_type: 'function_call', call_id: 'r1', name: 'open', arguments: { target: 'Dup' } });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(seen.filter(([, target]) => target === 'Dup').length, 0);
+  brain.stop();
+}
+
 console.log('livebrain: ok');

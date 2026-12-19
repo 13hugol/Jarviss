@@ -48,6 +48,22 @@ curl installers`. Types: ✨ feat · 🐛 fix · 🔧 chore · ♻️ refactor �
 - Squash merges use the pull request title, so the title follows the same format; `.github/workflows/pr-title.yml`
   checks it with the same hook.
 
+## Flows memory (custom memory for all user statements)
+
+Every user statement (typed or spoken) is automatically recorded in Jarvis's custom flows memory at
+`~/Jarvis/Data/flows.json` (`JARVIS_DATA_DIR` overrides the data folder in tests), indexed by meaningful words and
+searchable from the assistant (`remember_flow`, `search_flows`, `list_flows`, `update_flow`) and from OpenCode or a
+terminal through the CLI. Use it to look up what the user asked or described before, and update flows as they change:
+
+```sh
+node showcase/tauri/sidecar/flows-cli.mjs list [--status open] [--json]
+node showcase/tauri/sidecar/flows-cli.mjs search "words from their request" [--limit 10] [--json]
+node showcase/tauri/sidecar/flows-cli.mjs get <id> [--json]
+node showcase/tauri/sidecar/flows-cli.mjs add "flow text" --title "Short title" --status open --steps "one | two"
+node showcase/tauri/sidecar/flows-cli.mjs update <id> --status done --note "what changed" --add-step "next step"
+node showcase/tauri/sidecar/flows-cli.mjs remove <id>
+```
+
 ## Rules
 
 - Every tool that touches files, commands, URLs or other apps goes through `showcase/tauri/sidecar/safety.mjs`

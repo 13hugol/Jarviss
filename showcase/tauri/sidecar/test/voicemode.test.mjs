@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_VOICE_MODE, DEFAULT_LIVE_MODEL, voiceModeOf, setVoiceMode, liveVoiceOf, setLiveVoice } from '../voicemode.mjs';
+import { DEFAULT_VOICE_MODE, DEFAULT_LIVE_MODEL, LIVE_MODEL_CHOICES, DUPLEX_LIVE_MODEL, isDuplexModel, isInteractionsModel, liveModelFromAction, supportsProactiveVideo, voiceModeOf, setVoiceMode, liveVoiceOf, setLiveVoice } from '../voicemode.mjs';
 import { GEMINI_VOICES } from '../gemini.mjs';
 
 const src = (p) => readFileSync(fileURLToPath(new URL(p, import.meta.url)), 'utf8');
@@ -80,4 +80,24 @@ assert.match(rl, /\$\('gvoice'\)\.value = state\.liveVoice/);
 assert.match(guide, /if \(replies\.live\(\)\) \{ state\.liveVoice = v; send\(\{ type: 'ob_livevoice', voice: v \}\); \}/);
 assert.match(page, /<p class="lead" id="voice-lead">/);
 assert.match(src('../../../onboarding/onboarding.css'), /\.rows\[hidden\] \{ display: none; \}/, 'Live hides the mic rows (a grid ignores hidden)');
+// New Live models: Gemini Live 1 and Gemini Live Duplex 1 run on the Live Interactions API; Gemini 4 Live on BidiGenerateContent.
+assert.deepEqual(LIVE_MODEL_CHOICES.map((m) => m.id), ['gemini-4-live', 'gemini-live-1', 'gemini-live-duplex-1']);
+assert.equal(isDuplexModel(DUPLEX_LIVE_MODEL), true);
+assert.equal(isDuplexModel('gemini-live-1'), false);
+assert.equal(isDuplexModel('gemini-4-live'), false);
+assert.equal(isInteractionsModel(DUPLEX_LIVE_MODEL), true);
+assert.equal(isInteractionsModel('gemini-live-1'), true);
+assert.equal(isInteractionsModel('gemini-4-live'), false);
+assert.equal(supportsProactiveVideo('gemini-live-1'), true);
+assert.equal(supportsProactiveVideo('gemini-4-live'), true);
+assert.equal(supportsProactiveVideo('gemini-live-duplex-1'), false);
+assert.equal(liveModelFromAction('livemodel:gemini-live-1'), 'gemini-live-1', 'menu action ids parse at the full prefix length');
+assert.equal(liveModelFromAction('livemodel:gemini-live-duplex-1'), 'gemini-live-duplex-1');
+assert.equal(liveModelFromAction('livemodel:gemini-4-live'), 'gemini-4-live');
+assert.equal(liveModelFromAction('livemodel:nope'), null);
+assert.equal(liveModelFromAction('livethinking:low'), null);
+assert.equal(liveModelFromAction(undefined), null);
+assert.match(side, /liveModelFromAction\(id\)[\s\S]{0,260}config\.liveModel = model; saveConfig\(\)/, 'the Live model pick saves to config');
+assert.match(side, /liveModel: config\.liveModel \|\| DEFAULT_LIVE_MODEL, liveModels: LIVE_MODEL_CHOICES/, 'panelState reports the Live model and choices');
+assert.match(panel, /picks\('Gemini Live model'[\s\S]{0,160}livemodel:/, 'the Speaking page has the Live model picker');
 console.log('voice mode tests: passed');

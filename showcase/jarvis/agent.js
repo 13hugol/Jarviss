@@ -820,17 +820,21 @@
       G.chrome(ctx, g.x, g.y, g.w, g.h, { edge: fail ? G.CORAL : G.ACC });
       const sx = g.x + 20, sy = g.y + g.h / 2;
       if (!st.status) {
-        const head = Math.floor(now * 14) % 8;
+        // A smooth chase around the pixel ring (still with reduced motion).
+        const ph = pen.reduced ? 0 : (now * 2.2) % 8;
         for (let i = 0; i < 8; i++) {
-          const a = (i / 8) * Math.PI * 2 - Math.PI / 2, d = (head - i + 8) % 8;
-          ctx.fillStyle = d === 0 ? G.HOT : d < 3 ? G.ACC : G.DEEP;
-          ctx.fillRect(Math.round(sx + Math.cos(a) * 5) - 1, Math.round(sy + Math.sin(a) * 5) - 1, 2, 2);
+          const a = (i / 8) * Math.PI * 2 - Math.PI / 2, d = (i - ph + 8) % 8, f = Math.max(0, 1 - d / 3.5), al = pen.reduced ? (i === 0 ? 1 : 0.3) : 0.18 + 0.82 * f;
+          ctx.save(); ctx.globalAlpha *= al; ctx.fillStyle = d < 0.9 ? G.HOT : f > 0.12 ? G.ACC : G.DEEP;
+          ctx.fillRect(Math.round(sx + Math.cos(a) * 5) - 1, Math.round(sy + Math.sin(a) * 5) - 1, 2, 2); ctx.restore();
         }
-        // Its progress along the bottom edge when known, else a light running along it.
+        // Its progress along the bottom edge when known (with a light still running over it), else a light running along it.
         const run = g.w - 32;
         ctx.save(); ctx.shadowColor = G.rgba(G.ACC, 0.8); ctx.shadowBlur = 6; ctx.fillStyle = G.ACC;
-        if (st.p != null) ctx.fillRect(g.x + 16, g.y + g.h - 1.5, run * clamp(st.p, 0, 1), 1.5);
-        else ctx.fillRect(g.x + 16 + (run - 14) * (pen.reduced ? 0.3 : (now * 0.9) % 1), g.y + g.h - 1.5, 14, 1.5);
+        if (st.p != null) {
+          const fw = run * clamp(st.p, 0, 1);
+          if (fw > 0) ctx.fillRect(g.x + 16, g.y + g.h - 1.5, fw, 1.5);
+          if (!pen.reduced && fw > 0) { const sw = Math.min(14, fw); ctx.fillStyle = G.HOT; ctx.fillRect(g.x + 16 + (fw - sw) * ((now * 0.6) % 1), g.y + g.h - 1.5, sw, 1.5); }
+        } else ctx.fillRect(g.x + 16 + (run - 14) * (pen.reduced ? 0.3 : (now * 0.9) % 1), g.y + g.h - 1.5, 14, 1.5);
         ctx.restore();
       } else if (!fail) {
         ctx.fillStyle = G.ACC;

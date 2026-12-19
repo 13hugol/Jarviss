@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
-import { createLive, vadConfig } from '../live.mjs';
+import { createLive, reasonFor, vadConfig } from '../live.mjs';
 import { DEFAULT_LIVE_MODEL } from '../voicemode.mjs';
+
+assert.equal(reasonFor('429 API error occurred'), 'quota', 'HTTP 429 limits map to the quota/retry guidance');
 
 // A fake Gemini Live transport: connect() records what it was asked for and hands back a session the test drives.
 // Its shape is the SDK's: connect({model, config, callbacks}) → {sendRealtimeInput, sendClientContent, sendToolResponse, close}.
@@ -343,6 +345,24 @@ const audio = (data) => ({ serverContent: { modelTurn: { parts: [{ inlineData: {
   assert.equal(errs.length, 1);
   assert.equal(errs[0].reason, 'key');
   assert.match(errs[0].message, /403/);
+}
+
+{ // Gemini Live 1 takes the same BidiGenerateContent feature set as Gemini 4 Live: turn coverage, proactive video and thinking levels.
+  const t = fakeTransport();
+  const live = createLive({ connect: t.connect, emit: () => {}, key: 'k', model: 'gemini-live-1', voice: 'Charon', proactiveVideo: true, thinking: { level: 'low', summaries: true } });
+  await live.start();
+  const { model, config } = t.calls[0].params;
+  assert.equal(model, 'gemini-live-1');
+  assert.equal(config.realtimeInputConfig.turnCoverage, 'TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO');
+  assert.equal(config.mediaResolution, 'MEDIA_RESOLUTION_HIGH');
+  assert.deepEqual(config.proactivity, { proactiveAudio: true, proactiveVideo: true });
+  assert.deepEqual(config.thinkingConfig, { thinkingLevel: 'low', includeThoughts: true });
+  const plain = fakeTransport();
+  const l1 = createLive({ connect: plain.connect, emit: () => {}, key: 'k', model: 'gemini-live-1', voice: 'Charon' });
+  await l1.start();
+  assert.equal(plain.calls[0].params.config.proactivity, undefined, 'proactive video is opt-in on Gemini Live 1 too');
+  assert.equal(plain.calls[0].params.config.thinkingConfig, undefined, 'no thinkingConfig in MINIMAL');
+  live.stop(); l1.stop();
 }
 
 console.log('live ok');

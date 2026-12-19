@@ -12,7 +12,7 @@ import { ASK, BLOCK, checkDrawAction, checkFetch, checkOpen, checkRead, checkWri
 import { CARDS, DrawArgs, LIMITS, checkDraw, createLists, createParts, createPhotos, describeParts, faviconFor, pickTextMatch, quizNote, resolveTargets, wholeLines } from './draw.mjs';
 import { plain } from './intro.mjs';
 import { linuxSession, seesPointer } from './platform.mjs';
-import { DIR, addCommitment, forgetFact, getCommitment, parseDue, parseRepeat, repeatLabel, updateCommitment } from './store.mjs';
+import { DIR, addCommitment, addFlow, forgetFact, getCommitment, getFlow, listFlows, parseDue, parseRepeat, repeatLabel, searchFlows, updateCommitment, updateFlow } from './store.mjs';
 import { snoozeTarget, snoozeUntil } from './snooze.mjs';
 import { addJob, getJob, jobsText, removeJob, updateJob } from './jobs.mjs';
 import { deleteSkill, fetchSkills, installSkill, listSkills, readSkill, readSkillFile, saveSkill, screenSkill, skillFiles } from './skills.mjs';
@@ -1141,6 +1141,41 @@ A drawing stays until the user clears it or the window changes; your next drawin
       name: 'forget_fact', description: 'Delete a saved fact that is wrong or that the user asks you to forget. Ids are in the memory section of the <live-state> block.',
       parameters: z.object({ id: z.string() }),
       execute: async ({ id }) => { const f = await forgetFact(id); if (!f) throw new Error(`No fact with id ${id}.`); return `Forgot: ${f.text}`; },
+    },
+    {
+      name: 'remember_flow', description: `Save or update a user flow (a goal, request, process or workflow ${userName} described, with its steps and status) in the custom flows memory. Every statement ${userName} sends is already indexed automatically; use this to name a flow, record its steps, or mark progress. Pass id to update an existing flow; otherwise matching text updates it. status: open (default), active, done, paused or dropped. steps: the ordered steps, a phrase each. tags: short topics.`,
+      parameters: z.object({ text: z.string().min(2).max(4000), title: z.string().max(120).optional(), steps: z.array(z.string().max(300)).max(80).optional(), status: z.enum(['open', 'active', 'done', 'paused', 'dropped']).optional(), tags: z.array(z.string().max(40)).max(16).optional(), id: z.string().optional() }),
+      execute: async (args) => {
+        const f = await addFlow(args);
+        return `Saved flow ${f.id}: ${f.title} (${f.status})${f.steps.length ? `, ${f.steps.length} step${f.steps.length === 1 ? '' : 's'}` : ''}.`;
+      },
+    },
+    {
+      name: 'search_flows', description: 'Search the custom flows memory for the user\'s past statements, requests and workflows. Returns matching flows (id, title, status, text, steps, recent notes), best matches first. Use it when they refer back to something they asked or described before, or to check whether a flow already exists before saving it.',
+      parameters: z.object({ query: z.string().min(1).max(400), limit: z.number().int().min(1).max(30).optional() }),
+      execute: async ({ query, limit }) => {
+        const hits = searchFlows(query, limit ?? 10);
+        if (!hits.length) return `No flows match "${query}".`;
+        return hits.map((f) => `${f.id} [${f.status}] ${f.title} (${new Date(f.updatedAt ?? f.createdAt).toLocaleDateString()})\n${f.text}${f.steps.length ? `\nSteps: ${f.steps.join(' → ')}` : ''}${f.history?.length ? `\nLatest note: ${f.history.at(-1).note}` : ''}`).join('\n\n');
+      },
+    },
+    {
+      name: 'list_flows', description: 'List the saved user flows and statements in the custom flows memory, most recently updated first, optionally filtered by status.',
+      parameters: z.object({ status: z.enum(['open', 'active', 'done', 'paused', 'dropped']).optional(), limit: z.number().int().min(1).max(100).optional() }),
+      execute: async ({ status, limit }) => {
+        const all = listFlows().filter((f) => !status || f.status === status).slice(0, limit ?? 30);
+        if (!all.length) return 'No flows saved yet.';
+        return all.map((f) => `${f.id} [${f.status}] ${f.title} (${new Date(f.updatedAt ?? f.createdAt).toLocaleDateString()})`).join('\n');
+      },
+    },
+    {
+      name: 'update_flow', description: 'Update a saved user flow: change its status, title, text, tags or steps, append a step, or add a progress note. Get ids from search_flows or list_flows.',
+      parameters: z.object({ id: z.string(), title: z.string().max(120).optional(), text: z.string().max(4000).optional(), status: z.enum(['open', 'active', 'done', 'paused', 'dropped']).optional(), tags: z.array(z.string().max(40)).max(16).optional(), steps: z.array(z.string().max(300)).max(80).optional(), addStep: z.string().max(300).optional(), note: z.string().max(600).optional() }),
+      execute: async ({ id, ...patch }) => {
+        if (!getFlow(id)) throw new Error(`No flow with id ${id}. Use search_flows or list_flows to see the ids.`);
+        const f = await updateFlow(id, patch);
+        return `Updated ${f.id}: ${f.title} (${f.status})${f.steps.length ? `, ${f.steps.length} step${f.steps.length === 1 ? '' : 's'}` : ''}.`;
+      },
     },
     {
       // The step trail on screen. Free to call: always alongside other tool calls, never in a turn of its own.

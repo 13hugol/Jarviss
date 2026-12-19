@@ -19,6 +19,8 @@
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
   const lerp = (a, b, t) => a + (b - a) * t;
   const ease = (u) => (u < 0.5 ? 4 * u * u * u : 1 - (-2 * u + 2) ** 3 / 2);
+  // A smooth 0..1 wave for live accents (never used when reduced motion is asked for).
+  const pulse = (t, speed = 2.2, phase = 0) => (Math.sin(t * speed + phase) + 1) / 2;
   const back = (u) => 1 + 2.2 * (u - 1) ** 3 + 1.2 * (u - 1) ** 2;
   const rnd = (a, b) => a + Math.random() * (b - a);
   const hex = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
@@ -711,13 +713,15 @@
   // The tallest a card may be: the screen less its margins and the caption.
   const maxCardH = () => Math.max(160, scr()[3] - scr()[1] - 100);
   // A row of sources: favicon (or a dot) and name, each opening its link.
-  function sourcesRow(c, list, x, y, w, t) {
+  function sourcesRow(c, list, x, y, w, t, wt = null) {
     let cx = x; const hits = [];
     c.font = `500 10px ${MONO}`; c.fillStyle = DIM; c.fillText('SOURCES', cx, y); cx += textW('SOURCES', c.font) + 12;
-    for (const s of list) {
+    for (const [i, s] of list.entries()) {
       const nw = textW(s.name, SMALL) + 26;
       if (cx + nw > x + w) break;
-      if (s.img?.complete && s.img.naturalWidth) c.drawImage(s.img, cx, y - 10, 12, 12); else { c.fillStyle = MID; c.fillRect(cx + 3, y - 7, 6, 6); }
+      if (s.img?.complete && s.img.naturalWidth) { c.drawImage(s.img, cx, y - 10, 12, 12); if (wt != null && !reduced()) { c.save(); c.globalAlpha *= 0.25 + 0.35 * pulse(wt, 2.4, i * 0.8); c.strokeStyle = ACC; c.lineWidth = 1; c.strokeRect(cx - 1.5, y - 11.5, 15, 15); c.restore(); } }
+      else if (wt != null && !reduced()) { c.fillStyle = MID; c.beginPath(); c.arc(cx + 6, y - 4, 3 + 0.9 * Math.sin(wt * 2.4 + i * 0.8), 0, Math.PI * 2); c.fill(); }
+      else { c.fillStyle = MID; c.fillRect(cx + 3, y - 7, 6, 6); }
       typed(c, s.name, cx + 16, y, SMALL, DIM, t / 0.4);
       hits.push({ rect: [cx - 2, y - 13, nw, 18], kind: 'link', url: s.url });
       cx += nw;
@@ -744,16 +748,22 @@
         let yy = y + 18;
         heads.forEach((r, i) => typed(b, r, x + 20, yy + 18 + i * 26, HEAD, TEXT, (age - i * 0.3) / 0.6)); yy += head;
         wrapped(b, rows, x + 20, yy + 6, 19, BODY, TEXT, (age - 0.2) / (0.4 + rows.join(' ').length * 0.012)); yy += rows.length * 19 + gap;
-        items.forEach((r, i) => { const a = age - 0.4 - i * 0.25; if (a <= 0) return; pen(b, l, this, ticks[i].map(([px, py]) => [px + x + 24, py + yy + 1]), clamp(a / 0.2, 0, 1), this.color, { key: 'k' + i, w: 2.6 }); wrapped(b, r, x + 40, yy + 6, 19, BODY, TEXT, a / 0.5); yy += r.length * 19 + 6; });
-        if (srcs.length) hits = sourcesRow(b, srcs, x + 20, y + h - 26 - 18, w - 40, age - 0.6);
-      }, { title: m.title || 'answer' });
+        items.forEach((r, i) => { const a = age - 0.4 - i * 0.25; if (a <= 0) return; pen(b, l, this, ticks[i].map(([px, py]) => [px + x + 24, py + yy + 1]), clamp(a / 0.2, 0, 1), this.color, { key: 'k' + i, w: 2.6 }); if (!reduced() && a > 0.25) { const p = pulse(t, 2.4, i * 0.8); l.save(); l.globalAlpha *= 0.18 + 0.32 * p; l.strokeStyle = this.color; l.lineWidth = 1.2; l.beginPath(); l.arc(x + 28, yy + 1, 7 + p * 2, 0, Math.PI * 2); l.stroke(); l.restore(); } wrapped(b, r, x + 40, yy + 6, 19, BODY, TEXT, a / 0.5); yy += r.length * 19 + 6; });
+        if (srcs.length) hits = sourcesRow(b, srcs, x + 20, y + h - 26 - 18, w - 40, age - 0.6, t);
+        // Live motion: a soft scan line travels down the card once the words are in.
+        if (!reduced() && age > 0.6) { const u = clamp((age - 0.6) / 0.4, 0, 1), sy2 = y + 8 + ((t * 0.09) % 1) * (h - 18); b.save(); b.globalAlpha *= 0.1 * u; b.fillStyle = ACC; b.fillRect(x + 10, sy2, w - 20, 1); b.restore(); }
+      }, { title: m.title || 'answer', live: () => !reduced() });
       c.more = () => hits.map((q) => ({ ...q, part: m.part }));
     },
     async note(m) {
       // All of it; a long note goes wider rather than very tall.
       const narrow = wrapRows(m.text, 210 - 28, `500 13px ${MONO}`), w = narrow.length > 12 ? 320 : 210;
       const rows = w === 210 ? narrow : wrapRows(m.text, w - 28, `500 13px ${MONO}`), h = 40 + rows.length * 19;
-      await card(m, w, h, function (b, l, t, x, y, age) { b.fillStyle = colorOf(this, this.color); b.fillRect(x + 8, y + 8, w - 16, 3); wrapped(b, rows, x + 14, y + 32, 19, `500 13px ${MONO}`, TEXT, age / (0.3 + m.text.length * 0.025)); }, { bar: false, edge: true });
+      await card(m, w, h, function (b, l, t, x, y, age) {
+        b.fillStyle = colorOf(this, this.color); b.fillRect(x + 8, y + 8, w - 16, 3);
+        if (!reduced()) { const sh = ((t * 0.32) % 1) * (w - 16); b.save(); b.beginPath(); b.rect(x + 8, y + 8, w - 16, 3); b.clip(); b.fillStyle = 'rgba(255,255,255,0.55)'; b.fillRect(x + 8 + sh - 10, y + 8, 20, 3); b.restore(); }
+        wrapped(b, rows, x + 14, y + 32, 19, `500 13px ${MONO}`, TEXT, age / (0.3 + m.text.length * 0.025));
+      }, { bar: false, edge: true, live: () => !reduced() });
       sfx('page');
     },
     // A mind map: the topic on the left, its branches beside it, each branch's points behind a +. A click on a branch
@@ -800,6 +810,7 @@
         // the topic
         const rpath = steppedPath(x + RX, ry - rootH / 2, RW, rootH, P);
         b.fillStyle = rgba(ACC, 0.08); b.fill(rpath); b.strokeStyle = this.hoverId === 'root' ? HOT : ACC; b.lineWidth = 2; b.stroke(rpath);
+        if (!reduced()) { l.save(); l.globalAlpha *= 0.25 + 0.25 * pulse(t, 2, 0.4); l.strokeStyle = this.hoverId === 'root' ? HOT : ACC; l.lineWidth = 2.4; l.stroke(rpath); l.restore(); }
         rootRows.forEach((r, k2) => typed(b, r, x + RX + RW / 2, ry - rootH / 2 + 22 + k2 * 20, ROOTF, TEXT, age / 0.4, { anchor: 'middle' }));
         hits.push({ rect: [x + RX, ry - rootH / 2, RW, rootH], kind: 'pick', id: 'root' });
         B.forEach((q, i) => {
@@ -808,6 +819,11 @@
           const by = y + q.y, col = tone(q.tone) ?? this.color, hot = this.hoverId === `b${i}`;
           b.globalAlpha *= a; b.strokeStyle = rgba(col, 0.7); b.lineWidth = 2;
           curve(b, x + RX + RW, ry, x + BX, by);
+          if (!reduced()) {
+            const x0 = x + RX + RW, x1 = x + BX, mx = (x0 + x1) / 2, u = (t * 0.35 + i * 0.17) % 1, uc = 1 - u;
+            const qx = uc ** 3 * x0 + 3 * uc * uc * u * mx + 3 * uc * u * u * mx + u ** 3 * x1, qy = ry + (by - ry) * (3 * u * u - 2 * u ** 3);
+            l.save(); l.globalAlpha *= a * (0.5 + 0.4 * pulse(t, 2.2, i)); l.fillStyle = col; l.beginPath(); l.arc(qx, qy, 2.4, 0, Math.PI * 2); l.fill(); l.restore();
+          }
           const bp = steppedPath(x + BX, by - q.h / 2, BW, q.h, P);
           b.fillStyle = rgba(col, hot ? 0.14 : 0.06); b.fill(bp); b.strokeStyle = hot ? HOT : col; b.stroke(bp);
           q.rows.forEach((r, k2) => typed(b, r, x + BX + 12, by - q.h / 2 + 19 + k2 * 17, BODY, TEXT, a));
@@ -830,7 +846,7 @@
           b.globalAlpha /= a;
         });
         if (moving || grow < 1) touch(0.15);
-      }, { title: 'mind map', live: () => moving });
+      }, { title: 'mind map', live: () => moving || !reduced() });
       c.more = () => hits.map((q) => ({ ...q, part: m.part }));
       c.pick = (id) => {
         if (id === 'root') { const all = open.size < B.filter((q) => q.leaves.length).length; open.clear(); if (all) B.forEach((q, i) => q.leaves.length && open.add(i)); }
@@ -869,6 +885,7 @@
           const top = y + tops[i], rh = r.length * 19, done = S.done[i], [key, sh] = shapes(i), tick = `t${i}`, edit = `e${i}`;
           if (this.hoverId === tick || this.hoverId === edit) { b.fillStyle = rgba(ACC, 0.07); b.fillRect(this.hoverId === tick ? x + 8 : x + 34, top - 5, this.hoverId === tick ? 30 : w - 42, rh + 6); }
           pen(b, l, this, placed(this, `r${key}`, sh.ring, x + 18, top), clamp(a / 0.3, 0, 1), done ? MID : this.color, { key: `r${key}`, w: 2.4 });
+          if (!reduced() && !done && a > 0.35) { const p = pulse(t, 2.3, i * 0.7); l.save(); l.globalAlpha *= 0.16 + 0.34 * p; l.strokeStyle = this.color; l.lineWidth = 1.2; l.beginPath(); l.arc(x + 24, top + 6, 8 + p * 2, 0, Math.PI * 2); l.stroke(); l.restore(); }
           wrapped(b, r, x + 40, top + 11, 19, BODY, done ? DIM : TEXT, a / 0.4);
           if (done) {
             const u = ticked.has(i) ? t - ticked.get(i) : 9;
@@ -881,7 +898,7 @@
         if (a <= 0) return;
         chip(b, br[0], br[1], br[2], br[3], '+ Add', a, { hover: this.hoverId === 'add', down: now() - S.down < 0.15 });
         hits.push({ rect: br, kind: 'pick', id: 'add' });
-      }, { title: 'list' });
+      }, { title: 'list', live: () => !reduced() });
       c.more = () => hits.map((q) => ({ ...q, part: m.part }));
       c.keep = true;
       c.pick = (id) => {
@@ -915,11 +932,19 @@
       let L = lay(320);
       if (L.h > maxCardH() || L.rows.length > 14) L = lay(420);
       const { w, title, rows, h } = L, top = 56 + (title.length - 1) * 22;
-      await card(m, w, h, function (b, l, t, x, y, age) { title.forEach((r, i) => typed(b, r, x + 18, y + 30 + i * 22, TF, TEXT, (age - i * 0.2) / 0.5)); wrapped(b, rows, x + 18, y + top, 18, CF, DIM, (age - 0.3) / 1.2); }, { title: m.label || 'clipping' });
+      await card(m, w, h, function (b, l, t, x, y, age) {
+        title.forEach((r, i) => typed(b, r, x + 18, y + 30 + i * 22, TF, TEXT, (age - i * 0.2) / 0.5));
+        wrapped(b, rows, x + 18, y + top, 18, CF, DIM, (age - 0.3) / 1.2);
+        // Live motion: a blinking caret after the last line and a soft scan line down the clipping.
+        if (!reduced()) {
+          if (age > 0.7 && rows.length) { const last = rows.at(-1), tw = textW(last, CF), a = 0.35 + 0.65 * pulse(t, 4, 0); b.save(); b.globalAlpha *= a; b.fillStyle = TEXT; b.fillRect(x + 18 + tw + 4, y + top + (rows.length - 1) * 18 - 11, 2, 12); b.restore(); }
+          if (age > 0.5) { const sy2 = y + 10 + ((t * 0.08) % 1) * (h - 20); b.save(); b.globalAlpha *= 0.1; b.fillStyle = ACC; b.fillRect(x + 10, sy2, w - 20, 1); b.restore(); }
+        }
+      }, { title: m.label || 'clipping', live: () => !reduced() });
     },
     async sources(m) {
       const srcs = loadIcons(m.sources), w = 360, h = 26 + 40; let hits = [];
-      const c = await card(m, w, h, function (b, l, t, x, y, age) { hits = sourcesRow(b, srcs, x + 18, y + 25, w - 36, age); }, { title: 'sources' });
+      const c = await card(m, w, h, function (b, l, t, x, y, age) { hits = sourcesRow(b, srcs, x + 18, y + 25, w - 36, age, t); }, { title: 'sources', live: () => !reduced() });
       c.more = () => hits.map((q) => ({ ...q, part: m.part }));
     },
     async photo(m) {
@@ -978,15 +1003,17 @@
         const u = clamp(age / 1, 0, 1);
         if (ready) for (const [gx, gy, v] of cells) { if ((B4[(gy % 4) * 4 + (gx % 4)] + 0.5) / 16 > u * 1.05) continue; b.fillStyle = LED[v]; b.fillRect(x + ix + gx * 3, y + 12 + gy * 3, 3, 3); }
         else { b.fillStyle = 'rgba(14,92,96,0.25)'; b.fillRect(x + ix, y + 12, pw, ph); typed(b, 'no picture found', x + w / 2, y + 12 + ph / 2, SMALL, DIM, 1, { anchor: 'middle' }); }
+        // Live motion: a scan line travels down the picture once it has resolved.
+        if (ready && !reduced() && u >= 1) { const sy2 = y + 12 + ((t * 0.16) % 1) * ph; b.save(); b.globalAlpha *= 0.22; b.fillStyle = ACC; b.fillRect(x + ix, sy2, pw, 1.5); b.restore(); }
         capRows.forEach((r, i) => typed(b, r, x + w / 2, y + capY + i * capLh, CAPF, TEXT, (age - 0.6 - i * 0.15) / 0.5, { anchor: 'middle' }));
         credRows.forEach((r, i) => typed(b, r, x + w / 2, y + credY + i * 14, `400 10px ${MONO}`, DIM, (age - 0.8) / 0.4, { anchor: 'middle' }));
         named.forEach((q, i) => {
           if (q.p <= 0) return;
           pen(b, l, this, placed(this, `n${i}`, q.line, x, y), q.p, this.color, { key: `n${i}`, w: 2.2 });
           q.rows.forEach((r, k) => typed(b, r, x + (q.side ? ix + pw + 10 : ix - 10), y + 12 + q.top + 10 + k * 13, SMALL, TEXT, (t - q.born) / 0.25, { anchor: q.side ? 'start' : 'end' }));
-          if (q.p >= 1) { const px = Math.round(x + q.to[0]), py = Math.round(y + q.to[1]); b.fillStyle = INKDARK; b.fillRect(px - 4, py - 4, 8, 8); l.fillStyle = HOT; l.fillRect(px - 2, py - 2, 4, 4); }
+          if (q.p >= 1) { const px = Math.round(x + q.to[0]), py = Math.round(y + q.to[1]); if (!reduced()) { const uu = (t * 0.8 + i * 0.27) % 1; l.save(); l.globalAlpha *= (1 - uu) * 0.65; l.strokeStyle = this.color; l.lineWidth = 1.3; l.beginPath(); l.arc(px, py, 5 + uu * 9, 0, Math.PI * 2); l.stroke(); l.restore(); } b.fillStyle = INKDARK; b.fillRect(px - 4, py - 4, 8, 8); l.fillStyle = HOT; l.fillRect(px - 2, py - 2, 4, 4); }
         });
-      }, { title: 'photo' });
+      }, { title: 'photo', live: () => !reduced() && ready });
       sfx('scan');
       // Each name in the order given, once the picture is in: its line runs from the words to the part.
       if (named.length) {
@@ -1020,11 +1047,32 @@
           b.font = `400 10px ${MONO}`; b.fillStyle = DIM;
           for (let k = 0; k <= 4; k++) { const v = xr[0] + ((xr[1] - xr[0]) * k) / 4, v2 = yr[0] + ((yr[1] - yr[0]) * k) / 4; b.textAlign = 'center'; b.fillText(fmt(v), x + sx(v), y + gy0 + gh + 16); b.textAlign = 'right'; b.fillText(fmt(v2), x + gx0 - 8, y + sy(v2) + 3); }
           b.textAlign = 'left';
+          if (!reduced()) { for (let k = 0; k <= 4; k++) { const v = xr[0] + ((xr[1] - xr[0]) * k) / 4, v2 = yr[0] + ((yr[1] - yr[0]) * k) / 4; l.save(); l.globalAlpha *= 0.25 + 0.45 * pulse(t, 2.2, k * 0.7); l.fillStyle = ACC; l.fillRect(x + sx(v) - 1, y + gy0 + gh - 2, 2, 4); l.fillRect(x + gx0 - 2, y + sy(v2) - 1, 4, 2); l.restore(); } }
         }
         plots.forEach((p, i) => pen(b, l, this, O.plots[i], p.p, tone(p.tone), { key: 'p' + i }));
         dots.forEach((d, i) => { pen(b, l, this, O.dots[i], d.p, HOT, { key: 'd' + i, w: 2.6 }); if (d.p >= 1 && d.label) { const lab = ellipsize(d.label, w - 40, SMALL), lx = Math.min(x + sx(d.x) + 9, x + w - 12 - textW(lab, SMALL)); typed(b, lab, lx, y + sy(d.y) - 8, SMALL, TEXT, 1); } });
-        keys.forEach(([tn, words], i) => { const [kx, kr] = kAt[i], ky = y + gy0 + gh + 38 + kr * 18; b.fillStyle = tone(tn); b.beginPath(); b.arc(x + kx + 4, ky, 4, 0, Math.PI * 2); b.fill(); typed(b, words, x + kx + 14, ky + 4, SMALL, DIM, 1); });
-      }, { title: m.title || 'graph' });
+        keys.forEach(([tn, words], i) => { const [kx, kr] = kAt[i], ky = y + gy0 + gh + 38 + kr * 18; b.fillStyle = tone(tn); b.beginPath(); b.arc(x + kx + 4, ky, 4 + (reduced() ? 0 : Math.sin(t * 2.2 + i) * 0.7), 0, Math.PI * 2); b.fill(); typed(b, words, x + kx + 14, ky + 4, SMALL, DIM, 1); });
+        // Live motion: a sweeping scan band, bright dots with short trails riding each curve, pulsing rings on marked points.
+        if (!reduced() && ax >= 1) {
+          const scanX = gx0 + ((t * 0.16) % 1) * gw;
+          l.save(); l.globalAlpha *= 0.07; l.fillStyle = ACC; l.fillRect(x + scanX - 4, y + gy0, 8, gh); l.globalAlpha = 0.22; l.strokeStyle = ACC; l.lineWidth = 1; l.beginPath(); l.moveTo(x + scanX, y + gy0); l.lineTo(x + scanX, y + gy0 + gh); l.stroke(); l.restore();
+          plots.forEach((p, i) => {
+            if (p.p < 1) return;
+            const u0 = (t * 0.22 + i * 0.17) % 1, col = tone(p.tone);
+            for (let k = 2; k >= 0; k--) {
+              const [px, py] = at(O.plots[i], (u0 - k * 0.02 + 1) % 1);
+              l.save(); l.globalAlpha *= k === 0 ? 1 : 0.45 - k * 0.12; l.fillStyle = col; l.beginPath(); l.arc(px, py, k === 0 ? 3 : 2, 0, Math.PI * 2); l.fill();
+              if (k === 0) { l.globalAlpha *= 0.35; l.beginPath(); l.arc(px, py, 6 + pulse(t, 3, i) * 2, 0, Math.PI * 2); l.fill(); }
+              l.restore();
+            }
+          });
+          dots.forEach((d, i) => {
+            if (d.p < 1) return;
+            const u = (t * 0.6 + i * 0.27) % 1;
+            l.save(); l.globalAlpha *= (1 - u) * 0.7; l.strokeStyle = HOT; l.lineWidth = 1.4; l.beginPath(); l.arc(x + sx(d.x), y + sy(d.y), 6 + u * 10, 0, Math.PI * 2); l.stroke(); l.restore();
+          });
+        }
+      }, { title: m.title || 'graph', live: () => !reduced() && ax >= 1 && plots.every((p) => p.p >= 1) && dots.every((d) => d.p >= 1) });
       const [x, y] = [markBox(c)[0] + 4, markBox(c)[1] + 4 + 26];
       await trace(axes.map(([px, py]) => [px + x, py + y]), 0.7, (e) => (ax = e));
       for (const p of plots) await trace(p.pts.map(([px, py]) => [px + x, py + y]), 1.2, (e) => (p.p = e));
@@ -1035,7 +1083,7 @@
       const maxW = 420, at0 = []; let cx = 18, row = 0, widest = 0;
       for (const k of m.keys) { const text = ellipsize(k.text, maxW - 54, SMALL), kw = textW(text, SMALL) + 32; if (cx > 18 && cx + kw > maxW - 4) { row++; cx = 18; } at0.push([cx, row, text]); cx += kw; widest = Math.max(widest, cx); }
       const w = Math.min(maxW, widest + 4), h = 18 + (row + 1) * 22;
-      await card(m, w, h, function (b, l, t, x, y, age) { m.keys.forEach((k, i) => { const [kx, r, text] = at0[i], ky = y + 20 + r * 22; b.fillStyle = tone(k.tone); b.beginPath(); b.arc(x + kx + 4, ky - 4, 4, 0, Math.PI * 2); b.fill(); typed(b, text, x + kx + 14, ky, SMALL, DIM, age / 0.4); }); }, { bar: false });
+      await card(m, w, h, function (b, l, t, x, y, age) { m.keys.forEach((k, i) => { const [kx, r, text] = at0[i], ky = y + 20 + r * 22, rad = 4 + (reduced() ? 0 : Math.sin(t * 2.4 + i * 0.8) * 0.8); b.fillStyle = tone(k.tone); b.beginPath(); b.arc(x + kx + 4, ky - 4, rad, 0, Math.PI * 2); b.fill(); typed(b, text, x + kx + 14, ky, SMALL, DIM, age / 0.4); }); }, { bar: false, live: () => !reduced() });
     },
     async timeline(m) {
       const ev = m.events, w = clamp(ev.length * 82, 320, 620);
@@ -1052,9 +1100,15 @@
       const c = await card(m, w, h, function (b, l, t, x, y) {
         this.__line ??= line.map(([px, py]) => [px + x, py + y]);
         pen(b, l, this, this.__line, lp, MID, { key: 'l', w: 2.6 });
+        if (!reduced() && lp >= 1) {
+          const [px, py] = at(this.__line, (t * 0.2) % 1);
+          l.save(); l.fillStyle = HOT; l.beginPath(); l.arc(px, py, 2.8, 0, Math.PI * 2); l.fill(); l.globalAlpha *= 0.3; l.beginPath(); l.arc(px, py, 6, 0, Math.PI * 2); l.fill(); l.restore();
+        }
         ev.forEach((e, i) => {
           const s = shown[i]; if (s == null) return; const a = t - s, up = i % 2 === 0, px = x + xs[i];
           chip(b, px - 7, y + ty - 7, 14, 14, '', a, { color: this.color });
+          // Live motion: a soft ring pulses out from each event dot.
+          if (!reduced()) { const u = (t * 0.7 + i * 0.19) % 1; l.save(); l.globalAlpha *= (1 - u) * 0.55; l.strokeStyle = this.color; l.lineWidth = 1.3; l.beginPath(); l.arc(px, y + ty, 7 + u * 9, 0, Math.PI * 2); l.stroke(); l.restore(); }
           // Centred on its dot, but never past the card's edges.
           const inCard = (str, font) => { const tw = textW(str, font); return clamp(px, x + 10 + tw / 2, x + w - 10 - tw / 2); };
           const inCol = (str) => { const tw = textW(str, SMALL); return clamp(px, x + cols[i][0] + tw / 2, x + cols[i][1] - tw / 2); };
@@ -1062,7 +1116,7 @@
           typed(b, e.when, inCard(e.when, when), y + ty + (up ? -18 : 34), when, TEXT, a / 0.3, { anchor: 'middle' });
           rows.forEach((r, k) => typed(b, r, inCol(r), y + ty + (up ? -36 - (n - 1 - k) * 13 : 50 + k * 13), SMALL, DIM, (a - 0.1 - k * 0.1) / 0.4, { anchor: 'middle' }));
         });
-      }, { title: m.title || 'timeline' });
+      }, { title: m.title || 'timeline', live: () => !reduced() && lp >= 1 });
       const [x, y] = [markBox(c)[0] + 4, markBox(c)[1] + 4 + 26];
       await trace(line.map(([px, py]) => [px + x, py + y]), 0.8, (e) => (lp = e));
       for (let i = 0; i < ev.length; i++) { await tap(x + xs[i], y + ty); sfx('blip'); shown[i] = now(); touch(); await sleep(150); }
@@ -1217,14 +1271,20 @@
     const ps = strokes.map(() => 0), born = [];
     const c = await card(m, w, h, function (b, l, t, x, y, age) {
       this.__s ??= strokes.map((q) => q.map(([px, py]) => [px + x, py + y]));
-      this.__s.forEach((q, i) => pen(b, l, this, q, ps[i], this.color, { key: 'b' + i, w: 2.6 }));
+      this.__s.forEach((q, i) => {
+        pen(b, l, this, q, ps[i], this.color, { key: 'b' + i, w: 2.6 });
+        // Live motion: small dots drift along each finished bond.
+        if (!reduced() && ps[i] >= 1 && bondOf[i]) { const u = (t * 0.35 + i * 0.19) % 1, [qx, qy] = at(q, u); l.save(); l.globalAlpha *= 0.75; l.fillStyle = colorOf(this, this.color); l.beginPath(); l.arc(qx, qy, 1.8, 0, Math.PI * 2); l.fill(); l.restore(); }
+      });
       labels.forEach((lab, i) => {
         if (!lab || born[i] == null) return;
-        const [px, py] = [P2[i][0] + x, P2[i][1] + y], a = mol.atoms[i];
-        typed(b, lab, px, py + 4, `700 13px ${MONO}`, tone(ATOM_TONE[a.el] || 'white'), (t - born[i]) / 0.25, { anchor: 'middle', rim: 4, land: false });
+        const [px, py] = [P2[i][0] + x, P2[i][1] + y], a = mol.atoms[i], col = tone(ATOM_TONE[a.el] || 'white');
+        // Live motion: a soft ring pulses outward from each atom.
+        if (!reduced()) { const u = (t * 0.7 + i * 0.13) % 1; l.save(); l.globalAlpha *= (1 - u) * 0.55; l.strokeStyle = col; l.lineWidth = 1.2; l.beginPath(); l.arc(px, py, 7 + u * 10, 0, Math.PI * 2); l.stroke(); l.restore(); }
+        typed(b, lab, px, py + 4, `700 13px ${MONO}`, col, (t - born[i]) / 0.25, { anchor: 'middle', rim: 4, land: false });
       });
       capRows.forEach((r, i) => typed(b, r, x + w / 2, y + 256 + i * 20, CAPF, TEXT, (age - 0.5 - i * 0.15) / 0.5, { anchor: 'middle' }));
-    }, { title: 'molecule' });
+    }, { title: 'molecule', live: () => !reduced() && ps.every((p) => p >= 1) });
     const [x, y] = [markBox(c)[0] + 4, markBox(c)[1] + 4 + 26];
     // Bonds are short and close together: the pen hops straight to each one instead of gliding there.
     const fast = strokes.length > 18;
@@ -1263,17 +1323,32 @@
       const heads = cols.map((h, ci) => wrapRows(h.toUpperCase(), ws[ci], TH)), headH = Math.max(...heads.map((r) => r.length)) * 13 + 14;
       const rows = m.rows.map((r) => r.map((v, ci) => (yn(v) ? { yn: yn(v), rows: [''] } : { rows: wrapRows(v, ws[ci], font(ci)) })));
       const rowH = rows.map((r) => Math.max(...r.map((cell) => cell.rows.length)) * LH + 12);
-      return { w: cx - PX + EDGE_X, xs, heads, headH, rows, rowH, h: 26 + 6 + headH + rowH.reduce((a, v) => a + v, 0) + 8, deep: Math.max(...rows.flat().map((cell) => cell.rows.length)) };
+      const w = cx - PX + EDGE_X;
+      return { w, xs, ws, heads, headH, rows, rowH, h: 26 + 6 + headH + rowH.reduce((a, v) => a + v, 0) + 8, deep: Math.max(...rows.flat().map((cell) => cell.rows.length)) };
     };
     let L = lay(460);
     for (const wide of [600, 760]) if (L.h > maxCardH() || L.deep > 3) L = lay(Math.min(wide, scr()[2] - scr()[0] - 40));
-    const { w, xs, heads, headH, rows, rowH, h } = L;
+    const { w, xs, ws, heads, headH, rows, rowH, h } = L;
     const glyphs = rows.map((r) => r.map((cell) => (cell.yn > 0 ? [tickPts()] : cell.yn < 0 ? crossPts() : null)));
+    const rowTops = []; { let ry = 6 + headH; for (const rh of rowH) { rowTops.push(ry); ry += rh; } }
+    const bodyH = rowH.reduce((a, v) => a + v, 0);
+    let doneAt = 0;
     await card(m, w, h, function (b, l, t, x, y, age) {
       let yy = y + 6;
       heads.forEach((r, ci) => r.forEach((line, k) => typed(b, line, x + xs[ci], yy + 15 + k * 13, TH, DIM, age / 0.3)));
       yy += headH;
       b.fillStyle = MID; b.fillRect(x + EDGE_X, yy - 1, w - 2 * EDGE_X, 1);
+      // Live motion once the table has settled: a soft highlight glides down the rows, a column band and a thin scan line sweep it.
+      const liveOn = !reduced() && doneAt > 0 && t > doneAt + 0.2;
+      let bandY = -1, bandH = 0;
+      if (liveOn && rows.length) {
+        const pos = ((t * 0.22) % 1) * rows.length, i = Math.floor(pos) % rows.length, f = pos - Math.floor(pos), e = f * f * (3 - 2 * f), j = (i + 1) % rows.length;
+        bandY = lerp(rowTops[i], rowTops[j], e); bandH = lerp(rowH[i], rowH[j], e);
+      }
+      const scanY = liveOn ? ((t * 0.12) % 1) * bodyH : -1;
+      const colAt = liveOn ? ((t * 0.4) % 1) * n : -1;
+      if (bandY >= 0) { b.fillStyle = rgba(ACC, 0.11); b.fillRect(x + EDGE_X, y + bandY - 1, w - 2 * EDGE_X, bandH); b.fillStyle = rgba(ACC, 0.55); b.fillRect(x + EDGE_X, y + bandY - 1, 2, bandH); }
+      if (colAt >= 0) { const ci = Math.min(n - 1, Math.floor(colAt)), cx2 = x + xs[ci] - PX + 2, cw2 = Math.max(4, ws[ci] + 2 * PX - 4); b.save(); b.globalAlpha *= 0.14; b.fillStyle = ACC; b.fillRect(cx2, y + 6 + headH, cw2, bodyH); b.restore(); }
       rows.forEach((cells, ri) => {
         const a = age - 0.2 - ri * 0.09;
         if (a > 0) cells.forEach((cell, ci) => {
@@ -1284,7 +1359,9 @@
         yy += rowH[ri];
         if (ri < rows.length - 1) { b.fillStyle = DEEP; b.fillRect(x + EDGE_X, yy - 1, w - 2 * EDGE_X, 1); }
       });
-    }, { title: m.title || 'table' });
+      if (scanY >= 0) { b.save(); b.globalAlpha *= 0.4; b.fillStyle = ACC; b.fillRect(x + EDGE_X, y + 6 + headH + scanY, w - 2 * EDGE_X, 1); b.restore(); }
+    }, { title: m.title || 'table', live: (t) => !reduced() && doneAt > 0 && t > doneAt + 0.2 });
+    doneAt = now();
     sfx('page'); touch(0.6 + rows.length * 0.1);
   }
   // Whole numbers with thousands separators, a couple of decimals for small ones, M and B for the very big.
@@ -1297,20 +1374,32 @@
     const w = clamp(16 + labW + 12 + 150 + 8 + valW + 16, 300, 460), x0 = 16 + labW + 12, track = w - x0 - 8 - valW - 16;
     const rowH = names.map((r) => Math.max(26, r.length * LH + 10)), tops = []; let yy = 12; for (const rh of rowH) { tops.push(yy); yy += rh; }
     const h = 26 + yy + 12, axis = handLine([x0 - 1, 8], [x0 - 1, yy + 4], { jitter: 0.3, bow: 0.004 });
-    let ax = 0;
+    let ax = 0, doneAt = 0;
     const c = await card(m, w, h, function (b, l, t, x, y, age) {
       pen(b, l, this, placed(this, 'ax', axis, x, y), ax, MID, { key: 'ax', w: 2.2 });
+      const liveOn = !reduced() && doneAt > 0 && t > doneAt + 0.2;
       bars.forEach((q, i) => {
         const a = age - 0.25 - i * 0.08, mid = y + tops[i] + rowH[i] / 2;
         names[i].forEach((r, k) => typed(b, r, x + 16 + labW, mid + 4 - ((names[i].length - 1) * LH) / 2 + k * LH, TD, TEXT, (age - i * 0.05) / 0.3, { anchor: 'end' }));
         if (a <= 0) return;
-        const u = reduced() ? 1 : ease(clamp(a / 0.5, 0, 1)), full = Math.max(2, (q.value / top) * track), bw = Math.max(2, full * u), col = tone(q.tone);
+        const u = reduced() ? 1 : ease(clamp(a / 0.5, 0, 1)), full = Math.max(2, (q.value / top) * track), col = tone(q.tone);
+        // Live motion: bars keep a gentle breathing pulse, with a light sheen running along each one.
+        const bw = Math.max(2, full * u * (liveOn ? 1 + 0.015 * Math.sin(t * 2.2 + i * 0.9) : 1));
         if (u < 1) touch(0.1);
         b.fillStyle = col; b.fillRect(x + x0, mid - BH / 2, bw, BH);
+        if (liveOn) {
+          const sh = ((t * 0.3 + i * 0.17) % 1) * bw;
+          b.save(); b.beginPath(); b.rect(x + x0, mid - BH / 2, bw, BH); b.clip();
+          b.fillStyle = 'rgba(255,255,255,0.24)'; b.fillRect(x + x0 + sh - 5, mid - BH / 2, 10, BH);
+          b.restore();
+          // The tip glows softly in time with the bar's breathing.
+          b.save(); b.globalAlpha *= 0.35 + 0.65 * pulse(t, 3, i * 0.9); b.fillStyle = HOT; b.fillRect(x + x0 + bw - 2, mid - BH / 2 - 1, 2, BH + 2); b.restore();
+        }
         b.fillStyle = 'rgba(255,255,255,0.45)'; b.fillRect(x + x0, mid - BH / 2, bw, 1.5); b.fillStyle = 'rgba(3,39,34,0.3)'; b.fillRect(x + x0, mid + BH / 2 - 1.5, bw, 1.5);
-        if (u >= 1) typed(b, vals[i], x + x0 + full + 8, mid + 4, TD1, TEXT, (a - 0.5) / 0.25);
+        if (u >= 1) typed(b, vals[i], x + x0 + bw + 8, mid + 4, TD1, TEXT, (a - 0.5) / 0.25);
       });
-    }, { title: m.title || 'bars' });
+    }, { title: m.title || 'bars', live: (t) => !reduced() && doneAt > 0 && t > doneAt + 0.2 });
+    doneAt = now();
     const [x, y] = [markBox(c)[0] + 4, markBox(c)[1] + 4 + 26];
     await trace(axis.map(([px, py]) => [px + x, py + y]), 0.4, (e) => (ax = e));
     sfx('blip'); touch(1 + bars.length * 0.08);
@@ -1404,7 +1493,7 @@
     for (const q of nodes) { x1 = Math.max(x1, q.x + q.w); y1 = Math.max(y1, q.y + q.h); }
     return { W: Math.ceil(x1 + 14), H: Math.ceil(y1 + 14), nodes, links };
   }
-  function flowNode(b, nd, ox, oy, age) {
+  function flowNode(b, l, nd, ox, oy, age, t) {
     const x = ox + nd.x, y = oy + nd.y, { w, h } = nd, u = reduced() ? 1 : clamp(age / 0.18, 0, 1);
     if (u < 1) touch(0.1);
     let path;
@@ -1415,6 +1504,8 @@
     b.save(); b.globalAlpha *= u;
     b.fillStyle = rgba(ACC, 0.07); b.fill(path); b.strokeStyle = tone(nd.n.tone); b.lineWidth = 1.5; b.stroke(path);
     b.restore();
+    // Live motion: each node's outline breathes softly.
+    if (l && !reduced() && t != null) { l.save(); l.globalAlpha *= u * (0.2 + 0.32 * pulse(t, 2.2, (nd.x + nd.y) * 0.03)); l.strokeStyle = tone(nd.n.tone); l.lineWidth = 2.4; l.stroke(path); l.restore(); }
     nd.rows.forEach((r, k) => typed(b, r, x + w / 2, y + 19 + k * 15, NODEF, TEXT, (age - 0.05) / 0.25, { anchor: 'middle' }));
   }
   async function drawFlow(m) {
@@ -1430,11 +1521,11 @@
         if (hs[i]) pen(b, l, this, placed(this, `h${i}`, q.head, x + ox, y), hs[i], MID, { key: `h${i}`, w: 2.4 });
         if (born[i] == null) return;
         if (q.label) q.label.rows.forEach((r, k) => typed(b, r, x + ox + q.label.x, y + q.label.y + k * 13, SMALL, DIM, (t - born[i]) / 0.3));
-        // What flows along it: bright squares running from its start to its end (still, with reduced motion).
-        if (q.flow) { const gap = q.len / Math.max(1, Math.round(q.len / 46)), d0 = reduced() ? gap / 2 : (t * 60) % gap; l.fillStyle = HOT; for (let d = d0; d < q.len; d += gap) { const [px, py] = at(q.pts, d / q.len); l.fillRect(Math.round(x + ox + px) - 2, Math.round(y + py) - 2, 4, 4); } }
+        // What flows along it: bright squares running from its start to its end on every link (still, with reduced motion).
+        { const gap = q.len / Math.max(1, Math.round(q.len / 46)), d0 = reduced() ? gap / 2 : (t * 60) % gap; l.fillStyle = q.flow ? HOT : rgba(ACC, 0.55); for (let d = d0; d < q.len; d += gap) { const [px, py] = at(q.pts, d / q.len); l.fillRect(Math.round(x + ox + px) - 2, Math.round(y + py) - 2, 4, 4); } }
       });
-      for (const nd of L.nodes) { const s0 = shown.get(nd.id); if (s0 != null) flowNode(b, nd, x + ox, y, t - s0); }
-    }, { title: m.title || 'flow', live: () => moving && !reduced() && born.some((v) => v != null) });
+      for (const nd of L.nodes) { const s0 = shown.get(nd.id); if (s0 != null) flowNode(b, l, nd, x + ox, y, t - s0, t); }
+    }, { title: m.title || 'flow', live: () => !reduced() && born.some((v) => v != null) });
     const [x, y] = [markBox(c)[0] + 4 + ox, markBox(c)[1] + 4 + 26];
     const show = (id) => { if (!shown.has(id)) { shown.set(id, now()); touch(0.5); } };
     for (const nd of L.nodes) if (nd.layer === 0) show(nd.id);
@@ -1578,7 +1669,19 @@
         }
         if (born[i] != null) st.note.forEach((r, k) => typed(b, r, x0, y + st.noteY + k * NLH, SMALL, DIM, (t - born[i] - k * 0.1) / 0.35));
       });
-    }, { title: m.title || 'math' });
+      // Live motion: a blinking cursor sits at the end of the newest line, with a soft glow under it.
+      if (!reduced()) {
+        for (let i = steps.length - 1; i >= 0; i--) {
+          if (born[i] == null) continue;
+          const ln = steps[i].lines.at(-1), x0 = x + GUT + 20 + ln.dx, a = (Math.sin(t * 4) + 1) / 2;
+          b.save(); b.globalAlpha *= 0.4 + 0.6 * a; b.fillStyle = colorOf(this, this.color); b.fillRect(x0 + ln.q.w + 6, y + ln.y - ln.q.asc, 2, ln.q.asc + ln.q.desc); b.restore();
+          l.save(); l.globalAlpha *= 0.15 + 0.25 * a; l.fillStyle = colorOf(this, this.color); l.fillRect(x0, y + ln.y + 4, ln.q.w, 1.5); l.restore();
+          // A bright fleck runs along the underline beneath the newest line.
+          { const gx = ((t * 0.35) % 1) * ln.q.w, ww = Math.min(12, ln.q.w); l.save(); l.globalAlpha *= 0.6; l.fillStyle = colorOf(this, this.color); l.fillRect(x0 + Math.min(gx, ln.q.w - ww), y + ln.y + 4, ww, 1.5); l.restore(); }
+          break;
+        }
+      }
+    }, { title: m.title || 'math', live: () => !reduced() });
     const [x, y] = [markBox(c)[0] + 4, markBox(c)[1] + 4 + 26];
     // One step at a time, a breath between them, so each can be followed.
     for (const [i, st] of steps.entries()) {
@@ -1653,9 +1756,12 @@
         if (q.dash && q.p > 0) {
           // A dashed line: drawn straight onto both layers, as far as the pen has got.
           const n = Math.max(2, Math.round(pts.length * q.p));
-          for (const [cx, style, lw] of [[b, EDGE, 4.5], [l, lc, 2.2]]) { cx.save(); cx.setLineDash([6, 5]); cx.lineCap = 'round'; cx.strokeStyle = style; cx.lineWidth = lw; cx.beginPath(); for (let j = 0; j < n; j++) (j ? cx.lineTo(pts[j][0], pts[j][1]) : cx.moveTo(pts[j][0], pts[j][1])); cx.stroke(); cx.restore(); }
+          const dash = reduced() ? 0 : -t * 12;
+          for (const [cx, style, lw] of [[b, EDGE, 4.5], [l, lc, 2.2]]) { cx.save(); cx.setLineDash([6, 5]); cx.lineDashOffset = dash; cx.lineCap = 'round'; cx.strokeStyle = style; cx.lineWidth = lw; cx.beginPath(); for (let j = 0; j < n; j++) (j ? cx.lineTo(pts[j][0], pts[j][1]) : cx.moveTo(pts[j][0], pts[j][1])); cx.stroke(); cx.restore(); }
           if (q.p < 1) touch(0.1);
         } else pen(b, l, this, pts, q.p, lc, { key: `l${i}`, w: 2.6 });
+        // Live motion: a bright dot runs along each finished line.
+        if (!reduced() && q.p >= 1) { const [qx, qy] = at(pts, (t * 0.25 + i * 0.2) % 1); l.fillStyle = lc; l.beginPath(); l.arc(qx, qy, 2.5, 0, Math.PI * 2); l.fill(); }
         if (q.label && q.p >= 1) typed(b, q.label, x + q.at[0], y + q.at[1] + 4, SMALL, TEXT, (t - q.done) / 0.3, { anchor: 'middle', rim: 3 });
       });
       rings.forEach((q, i) => { pen(b, l, this, placed(this, `c${i}`, q.pts, x, y), q.p, q.tone ? tone(q.tone) : mine, { key: `c${i}`, w: 2.4 }); if (q.label && q.p >= 1) typed(b, q.label, x + q.at[0], y + q.at[1], SMALL, TEXT, (t - q.done) / 0.3, { rim: 3 }); });
@@ -1663,10 +1769,13 @@
       for (const v of vs) {
         const s0 = seen.get(v.id); if (s0 == null) continue;
         const p = pt.get(v.id), n = names.get(v.id);
-        l.fillStyle = HOT; l.fillRect(Math.round(x + p[0]) - 2, Math.round(y + p[1]) - 2, 4, 4);
+        // Live motion: each vertex dot pulses gently with a soft ring around it.
+        const vi = vs.indexOf(v), dot = reduced() ? 2 : 2 + 0.7 * Math.sin(t * 3 + vi);
+        l.fillStyle = HOT; l.fillRect(Math.round(x + p[0] - dot), Math.round(y + p[1] - dot), Math.max(3, Math.round(dot * 2)), Math.max(3, Math.round(dot * 2)));
+        if (!reduced()) { const u = (t * 0.7 + vi * 0.23) % 1; l.save(); l.globalAlpha *= (1 - u) * 0.45; l.strokeStyle = HOT; l.lineWidth = 1.2; l.beginPath(); l.arc(x + p[0], y + p[1], 5 + u * 8, 0, Math.PI * 2); l.stroke(); l.restore(); }
         typed(b, v.id, x + n[0], y + n[1] + 4, LAB, TEXT, (t - s0) / 0.2, { anchor: 'middle', rim: 3, land: false });
       }
-    }, { title: m.title || 'figure' });
+    }, { title: m.title || 'figure', live: () => !reduced() && seen.size > 0 });
     const [x, y] = [markBox(c)[0] + 4, markBox(c)[1] + 4 + 26], on = (pts) => pts.map(([px, py]) => [px + x, py + y]);
     const see = (id) => { if (!seen.has(id)) { seen.set(id, now()); touch(0.4); } };
     for (const q of lines) { see(q.from); await trace(on(q.pts), clamp(len(q.pts) / 500, 0.25, 0.6), (e) => (q.p = e)); q.done = now(); see(q.to); }
@@ -1740,23 +1849,32 @@
       if (u < 1) touch(0.1);
       for (const cx of [b, l]) { cx.save(); cx.beginPath(); cx.rect(mx, my, mw, mh); cx.clip(); }
       b.save(); b.globalAlpha *= u; b.drawImage(land, mx, my, mw, mh); b.restore();
+      // Live motion: a thin radar sweep crosses the map once it's fully in.
+      if (!reduced() && u >= 1) { const sy2 = my + ((t * 0.12) % 1) * mh; l.save(); l.globalAlpha *= 0.18; l.fillStyle = ACC; l.fillRect(mx, sy2, mw, 1.5); l.restore(); }
       for (const q of shaded) {
         if (q.born == null) continue;
         const a = reduced() ? 1 : clamp((t - q.born) / 0.3, 0, 1);
         if (a < 1) touch(0.1);
-        b.save(); b.translate(mx, my); b.globalAlpha *= a; b.fillStyle = q.fill; b.fill(q.path, 'evenodd'); b.strokeStyle = q.edge; b.lineWidth = 1.5; b.lineJoin = 'round'; b.stroke(q.path); b.restore();
+        b.save(); b.translate(mx, my); b.globalAlpha *= a; b.fillStyle = q.fill; b.fill(q.path, 'evenodd');
+        if (!reduced()) b.globalAlpha *= 0.75 + 0.25 * pulse(t, 2.2, (q.born ?? 0) % 6);
+        b.strokeStyle = q.edge; b.lineWidth = 1.5; b.lineJoin = 'round'; b.stroke(q.path); b.restore();
       }
-      routes.forEach((q, i) => pen(b, l, this, placed(this, `r${i}`, q.pts, mx, my), q.p, tone(q.tone), { key: `r${i}`, w: 2.4 }));
+      routes.forEach((q, i) => {
+        pen(b, l, this, placed(this, `r${i}`, q.pts, mx, my), q.p, tone(q.tone), { key: `r${i}`, w: 2.4 });
+        if (!reduced() && q.p >= 1) { const [qx, qy] = at(q.pts, (t * 0.25 + i * 0.2) % 1); l.fillStyle = tone(q.tone); l.beginPath(); l.arc(mx + qx, my + qy, 2.8, 0, Math.PI * 2); l.fill(); }
+      });
       for (const q of shaded) if (q.born != null) typed(b, q.name, mx + q.name_[0], my + q.name_[1] + 11, NAMEF, TEXT, (t - q.born) / 0.3, { rim: 3 });
-      for (const p of pins) {
-        if (p.born == null) continue;
+      pins.forEach((p, i) => {
+        if (p.born == null) return;
         const px = Math.round(mx + p.at[0]), py = Math.round(my + p.at[1]);
+        // Live motion: an expanding ring pulses round every pin.
+        if (!reduced()) { const u = (t * 0.8 + i * 0.3) % 1; l.save(); l.globalAlpha *= (1 - u) * 0.65; l.strokeStyle = HOT; l.lineWidth = 1.4; l.beginPath(); l.arc(px, py, 6 + u * 12, 0, Math.PI * 2); l.stroke(); l.restore(); }
         b.fillStyle = INKDARK; b.fillRect(px - 5, py - 5, 10, 10); l.fillStyle = HOT; l.fillRect(px - 3, py - 3, 6, 6);
         typed(b, p.name, mx + p.name_[0], my + p.name_[1] + 11, NAMEF, TEXT, (t - p.born) / 0.25, { rim: 3 });
-      }
+      });
       b.restore(); l.restore();
       b.strokeStyle = DEEP; b.lineWidth = 1; b.strokeRect(mx + 0.5, my + 0.5, mw - 1, mh - 1);
-    }, { title: m.title || 'map' });
+    }, { title: m.title || 'map', live: () => !reduced() && !!land });
     if (!land) return;
     const [x, y] = [markBox(c)[0] + 4 + X0, markBox(c)[1] + 4 + 26 + Y0], inMap = (p) => p[0] >= 0 && p[0] <= mw && p[1] >= 0 && p[1] <= mh;
     sfx('scan'); await sleep(350);
@@ -1793,6 +1911,8 @@
       if (S.done) {
         typed(b, `${score()} of ${qs.length}`, x + PAD, y + 52, `800 30px ${DOTO}`, TEXT, a / 0.4);
         typed(b, 'right', x + PAD, y + 74, SMALL, DIM, (a - 0.3) / 0.3);
+        // Live motion: a soft glow under the score with a light running across it.
+        if (!reduced()) { const p = pulse(t, 2.2, 0); b.save(); b.globalAlpha *= 0.25 + 0.45 * p; b.fillStyle = ACC; b.fillRect(x + PAD, y + 60, 58, 1.5); b.restore(); const sx2 = x + PAD + ((t * 0.4) % 1) * Math.max(1, w - 2 * PAD - 14); l.save(); l.globalAlpha *= 0.55; l.fillStyle = ACC; l.fillRect(sx2, y + 60, 14, 1.5); l.restore(); }
         sum.forEach((rows, i) => {
           const ok = picks[i] === qs[i].right, aa = a - 0.4 - i * 0.12;
           if (aa <= 0) return;
@@ -1811,11 +1931,12 @@
       pg.opts.forEach((rows, k) => {
         const oy = y + pg.tops[k], oh = rows.length * 16 + 14, r = [x + PAD, oy, w - 2 * PAD, oh], right = k === q.right, mine = picked === k, hot = !answered && this.hoverId === `o${k}`;
         const shown = answered && (right || mine), path = steppedPath(r[0], r[1], r[2], r[3], P);
+        const op = !reduced() && !answered ? pulse(t, 2.4, k * 0.9) : 0;
         b.save();
         if (answered && !shown) b.globalAlpha *= 0.6;
-        b.fillStyle = rgba(ACC, hot ? 0.16 : 0.07); b.fill(path);
-        b.strokeStyle = shown ? tone(right ? 'lime' : 'coral') : hot ? ACC : MID; b.lineWidth = shown ? 2 : 1.5; b.stroke(path);
-        if (!shown) typed(b, 'ABCD'[k], r[0] + 17, oy + oh / 2 + 4, `700 11px ${MONO}`, DIM, 1, { anchor: 'middle' });
+        b.fillStyle = rgba(ACC, hot ? 0.16 : 0.06 + 0.05 * op); b.fill(path);
+        b.strokeStyle = shown ? tone(right ? 'lime' : 'coral') : hot ? ACC : op > 0 ? rgba(MID, 0.65 + 0.35 * op) : MID; b.lineWidth = shown ? 2 + (reduced() ? 0 : 0.5 * pulse(t, 2.6, k)) : 1.5 + 0.5 * op; b.stroke(path);
+        if (!shown) typed(b, 'ABCD'[k], r[0] + 17, oy + oh / 2 + 4, `700 11px ${MONO}`, op > 0 ? mixHex(DIM, TEXT, op * 0.45) : DIM, 1, { anchor: 'middle' });
         rows.forEach((row, j) => typed(b, row, r[0] + OPX, oy + 19 + j * 16, TD, TEXT, (a - 0.2 - k * 0.08) / 0.3));
         b.restore();
         if (shown) glyph(`q${S.i}.${k}`, right).forEach((pts, j) => pen(b, l, this, placed(this, `q${S.i}.${k}.${j}`, pts, r[0] + 11, Math.round(oy + oh / 2 - 5)), strokeAt(since - j * 0.1, 0.2), tone(right ? 'lime' : 'coral'), { key: `q${S.i}.${k}.${j}`, w: 2.6 }));
@@ -1827,7 +1948,7 @@
       const label = S.i < qs.length - 1 ? 'Next' : 'See score', bw = Math.round(textW(label, CHIP()) + 30), br = [x + w - PAD - bw, y + h - 26 - 44, bw, 28];
       chip(b, br[0], br[1], br[2], br[3], label, since - 0.15, { hover: this.hoverId === 'next', down: now() - S.down < 0.15 });
       hits.push({ rect: br, kind: 'pick', id: 'next' });
-    }, { title: m.title || 'quiz' });
+    }, { title: m.title || 'quiz', live: () => !reduced() });
     c.more = () => hits.map((q) => ({ ...q, part: m.part }));
     c.keep = true;
     c.pick = (id) => {
@@ -1854,12 +1975,14 @@
     const c = await card(m, w, h, function (b, l, t, x, y, age) {
       // a ticket: notches on both sides, a dashed tear line, a big number
       b.fillStyle = 'rgba(3,14,16,1)'; for (const sx of [x - 1, x + w - 9]) b.fillRect(sx, y + 36 + off, 10, 10);
-      b.fillStyle = DEEP; for (let dx = x + 14; dx < x + w - 14; dx += 8) b.fillRect(dx, y + 41 + off, 4, 1);
+      // The tear line marches along like a ticket feed.
+      b.fillStyle = DEEP; const tear = reduced() ? 0 : (t * 10) % 8;
+      for (let dx = x + 14; dx < x + w - 14; dx += 8) { const ox = dx + tear; if (ox + 4 <= x + w - 14) b.fillRect(ox, y + 41 + off, 4, 1); }
       titles.forEach((r, i) => typed(b, r, x + 18, y + 26 + i * 22, TF, TEXT, (age - i * 0.2) / 0.4));
-      if (m.n != null) typed(b, String(m.n).padStart(2, '0'), x + w - 18, y + 26, `800 18px ${DOTO}`, MID, 1, { anchor: 'end' });
+      if (m.n != null) typed(b, String(m.n).padStart(2, '0'), x + w - 18, y + 26, `800 18px ${DOTO}`, reduced() ? MID : mixHex(MID, HOT, pulse(t, 2.4)), 1, { anchor: 'end' });
       wrapped(b, rows, x + 18, y + 64 + off, 17, `400 12px ${MONO}`, DIM, (age - 0.2) / 0.8);
       if (m.action) { br = [x + 18, y + h - btn - 10, realBw, 30]; chip(b, br[0], br[1], br[2], br[3], btnText, age - 0.5, { k, color: this.color, hover, down: now() - down < 0.15 }); }
-    }, { bar: false, edge: true });
+    }, { bar: false, edge: true, live: () => !reduced() });
     c.more = () => (br ? [{ rect: br, kind: 'button', part: m.part }] : []);
     c.setHover = (v) => { hover = v; }; c.press = () => { down = now(); };
     sfx('page');
@@ -1877,8 +2000,11 @@
       pen(b, l, this, this.__r, rp, tone('amber'), { key: 'r' }); pen(b, l, this, this.__st, sp, tone('amber'), { key: 's', w: 3 });
       goal.forEach((r, i) => typed(b, r, cx, y + 168 + i * 14, `600 10px ${MONO}`, DIM, (age - 0.6) / 0.4, { anchor: 'middle' }));
       wrapped(b, rows, x + 20, y + 190 + goff, 17, `600 12px ${MONO}`, TEXT, (age - 0.8) / 0.8);
-      if (sp >= 1 && !reduced()) { const g = (Math.sin(t * 2) + 1) / 2; l.fillStyle = rgba(tone('amber'), 0.25 * g); l.fillRect(cx - 2, cy - 48, 4, 4); }
-    }, { bar: false, edge: true, live: () => sp >= 1 });
+      if (sp >= 1 && !reduced()) {
+        const g = (Math.sin(t * 2) + 1) / 2; l.fillStyle = rgba(tone('amber'), 0.25 * g); l.fillRect(cx - 2, cy - 48, 4, 4);
+        const u = (t * 0.55) % 1; l.save(); l.globalAlpha *= (1 - u) * 0.55; l.strokeStyle = tone('amber'); l.lineWidth = 1.4; l.beginPath(); l.arc(cx, cy, 38 + u * 14, 0, Math.PI * 2); l.stroke(); l.restore();
+      }
+    }, { bar: false, edge: true, live: () => !reduced() && sp >= 1 });
     c.color = tone('amber');
     const [x, y] = [markBox(c)[0] + 4, markBox(c)[1] + 4], cx = x + w / 2, cy = y + 86;
     await trace(ring.map(([px, py]) => [px + cx - 60, py + cy - 60]), 0.9, (e) => (rp = e));

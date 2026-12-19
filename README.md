@@ -93,7 +93,6 @@ An opt-in learning loop after Nous Research's Hermes Agent: episodes are recorde
 
 ### Voice that behaves
 
-- **Mic audio gate**: while Jarvis speaks, speaker bleed is silenced unless you are clearly louder than her recent output — she never hears herself — plus an adaptive noise floor that gates steady room noise. Barge-in still works.
 - **Quiet wake word**: a ~5 dB margin and AGC on wake segments, so a soft "Hey Jarvis" across the room is heard. Inside a call, addressing still requires your wake name.
 - **Voice match only** (speaker-verified wake): the first few successful wakes enroll your voice (WeSpeaker embeddings, hash-checked model download), then wake phrases from other voices are ignored. Fails open on any error.
 - **Mute / hold**: say "mute" or "hold" and Jarvis goes completely silent — no audio, no acknowledgement — until you say "Jarvis" again. Native Gemini Live guidance plus a local guard; no extra TTS or voice detection.
@@ -196,7 +195,7 @@ Risky things start off. Defaults:
 
 ## Credits
 
-- **This fork — Bhugol Gautam ([@13hugol](https://github.com/13hugol)), 2026**: Gemini 4 Live thinking levels, turn coverage and VAD tuning; proactive video end to end on Windows (including rebuilding the Windows voice helper); stealth mode with decision tracing; the OpenCode parent (any model/agent/variant, files, sessions, worktrees) with its panel UI; animated overlay cards and `show_ui`; the Hermes-style self-improving harness; full-virtual-desktop screenshots; the PC mic echo/noise gate; quiet-wake sensitivity with AGC; speaker-verified wake gating; mute/hold; extremely detailed, obedient replies; the standalone Android app with on-phone control; the Arch pacman package and PKGBUILD; and the Windows build fixes that make Live work at all on this platform.
+- **This fork — Bhugol Gautam ([@13hugol](https://github.com/13hugol)), 2026**: Gemini 4 Live thinking levels, turn coverage and VAD tuning; proactive video end to end on Windows (including rebuilding the Windows voice helper); stealth mode with decision tracing; the OpenCode parent (any model/agent/variant, files, sessions, worktrees) with its panel UI; animated overlay cards and `show_ui`; the Hermes-style self-improving harness; full-virtual-desktop screenshots; quiet-wake sensitivity with AGC; speaker-verified wake gating; mute/hold; extremely detailed, obedient replies; the standalone Android app with on-phone control; the Arch pacman package and PKGBUILD; and the Windows build fixes that make Live work at all on this platform.
 - Based on [Eric Tech's Jarvis](https://github.com/EricTechPro/jarvis) (2026-11-22): renamed from Roamies, second brain, updater off
 - Based on [Roamies](https://github.com/KenKaiii/Roamies) by Ken Kai; agent framework: Ken Kai's [gg-framework](https://github.com/KenKaiii/gg-framework)
 - License: [AGPL-3.0](LICENSE). Share source if you ship changes

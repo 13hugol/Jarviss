@@ -30,7 +30,7 @@ const until = async (fn, ms = 2000) => {
   while (!fn()) { if (Date.now() - t0 > ms) throw new Error('timed out'); await new Promise((r) => setTimeout(r, 5)); }
 };
 
-const voiceB64 = (() => { const b = Buffer.alloc(4); b.writeInt16LE(8192, 0); b.writeInt16LE(8192, 2); return b.toString('base64'); })(); // a voice-level frame, passed by the mic gate
+const voiceB64 = (() => { const b = Buffer.alloc(4); b.writeInt16LE(8192, 0); b.writeInt16LE(8192, 2); return b.toString('base64'); })(); // a voice-level mic frame
 const setup = ({ tools = [], key = 'k', answer = null, newTurn, now } = {}) => {
   const t = fakeTransport();
   const uis = [], sends = [], asks = [], switched = [];
@@ -46,6 +46,25 @@ const setup = ({ tools = [], key = 'k', answer = null, newTurn, now } = {}) => {
   });
   return { t, call, uis, sends, asks, switched, agentEvents: () => uis.filter((m) => m.kind === 'agent').map((m) => m.e) };
 };
+
+{ // The noise-gate strength applies live to an open call, with no reconnection: 50 gates near-silence, 0 passes it.
+  const { t, call } = setup();
+  await call.toggle();
+  await until(() => t.calls.length === 1);
+  const quiet = Buffer.alloc(320); quiet.writeInt16LE(Math.round(0.002 * 0x7fff), 0);
+  const quietB64 = quiet.toString('base64');
+  call.pcm(quietB64);
+  assert.ok(Buffer.from(t.calls[0].sent.at(-1).realtime.audio.data, 'base64').every((x) => x === 0), 'the default gate silences near-silence');
+  call.setNoiseGate(0);
+  assert.equal(call.noiseGate, 0);
+  assert.equal(call.open, true, 'changing the gate keeps the call open');
+  call.pcm(quietB64);
+  assert.equal(t.calls[0].sent.at(-1).realtime.audio.data, quietB64, 'gate off passes the mic straight through');
+  call.setNoiseGate(75);
+  assert.equal(call.noiseGate, 75);
+  assert.equal(t.calls.length, 1, 'no new connection was made');
+  await call.toggle();
+}
 
 { // A tap opens the call and starts the mic; mic frames go in; another tap hangs up and stops the mic.
   const { t, call, uis, sends } = setup();
@@ -129,6 +148,28 @@ const setup = ({ tools = [], key = 'k', answer = null, newTurn, now } = {}) => {
   assert.deepEqual(ev.find((e) => e.type === 'tool_end'), { type: 'tool_end', id: 'c1', isError: false });
 }
 
+{ // While Jarvis is speaking, echo at her playback level is gated out but a voice clearly above it passes, and a
+  // tool running does not force speech or listening to stop.
+  const tools = [{ name: 'list_commitments', description: 'List.', parameters: (await import('zod')).z.object({}), execute: async () => 'none' }];
+  const { t, call, uis } = setup({ tools });
+  await call.toggle();
+  await until(() => t.calls.length === 1);
+  const s = t.calls[0];
+  s.server({ serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: voiceB64 } }] }, outputTranscription: { text: 'Still waiting on it.' } } });
+  assert.ok(uis.some((m) => m.kind === 'speech' && m.pcm), 'model audio is playing');
+  call.pcm(voiceB64); // same level as her playback: treated as speaker echo and silenced
+  const echoed = s.sent.at(-1);
+  assert.equal(echoed.realtime.audio.mimeType, 'audio/pcm;rate=16000');
+  assert.ok(Buffer.from(echoed.realtime.audio.data, 'base64').every((x) => x === 0), 'echo at her playback level is gated to silence');
+  const loud = Buffer.alloc(4); loud.writeInt16LE(19660, 0); loud.writeInt16LE(19660, 2); // 0.6: a voice cutting in
+  call.pcm(loud.toString('base64'));
+  assert.equal(s.sent.at(-1).realtime.audio.data, loud.toString('base64'), 'a voice clearly above her echo passes untouched');
+  s.server({ toolCall: { functionCalls: [{ id: 'duplex-tool', name: 'list_commitments', args: {} }] } });
+  await until(() => uis.some((m) => m.kind === 'agent' && m.e.type === 'tool_end'));
+  assert.ok(uis.some((m) => m.kind === 'speech' && m.pcm) && !uis.some((m) => m.kind === 'speech' && m.stop), 'tool start does not force speech or listening to stop');
+  call.hangUp('tap');
+}
+
 { // A Live tool call is logged as Classic logs one: 'tool' with { turn, id, name, args }, typed text as its length.
   const { z } = await import('zod');
   const tools = [{ name: 'write_file', description: 'Write.', parameters: z.object({ path: z.string(), content: z.string() }), execute: async () => 'Wrote it.' }];
@@ -206,6 +247,16 @@ const setup = ({ tools = [], key = 'k', answer = null, newTurn, now } = {}) => {
   assert.match(liveErrorText('mic_permission'), /Privacy settings/);
   assert.match(liveErrorText('mic_permission'), /Classic/);
   assert.doesNotMatch(liveErrorText('mic'), /Privacy/);
+}
+
+{ // Quota card: Duplex names its 5 free calls and the reset time; a plain Gemini Live quota keeps the old words.
+  const duplex = liveErrorText('quota', '429 Rate limit exceeded for model gemini-live-duplex-1 (limit: 5 requests per day on Free Tier). Please retry in 3h4m40s or upgrade your tier');
+  assert.match(duplex, /Duplex has used its 5 free calls/);
+  assert.match(duplex, /resets in 3 h 4 min/);
+  assert.match(duplex, /Gemini 4 Live or Gemini Live 1/);
+  assert.match(duplex, /Switch to Classic/);
+  assert.equal(liveErrorText('quota'), 'Gemini Live is out of quota for now. Switch to Classic to keep talking?');
+  assert.match(liveErrorText('quota', 'quota exceeded; Please retry in 59s'), /resets in 59 s/);
 }
 
 { // "Not now" leaves the mode alone; no key at all gives the key card too.
@@ -493,6 +544,36 @@ const setup = ({ tools = [], key = 'k', answer = null, newTurn, now } = {}) => {
   assert.match(src, /m\.type === 'live_cancel'\) cancelHighlightOpen\(liveCall\)/);
   const rust = fs.readFileSync(new URL('../../src-tauri/src/voice.rs', import.meta.url), 'utf8');
   assert.match(rust, /Some\("live_cancel"\) => Some\(json!\(\{ "type": "live_cancel" \}\)\)/, 'the shell passes live_cancel straight to the sidecar');
+}
+
+{ // Each finished turn of theirs reaches onUserTurn as it is heard (for the flows memory), once per turn, never
+  // while they're still talking and never for a silence directive.
+  const heard = [];
+  const t = fakeTransport();
+  const call = createLiveCall({
+    makeBrain: async (emit) => createLiveBrain({ emit, connect: t.connect, key: 'k', tools: [], system: () => 'You are Jarvis.' }),
+    ui: () => {}, send: () => {}, ask: async () => null, toClassic: () => {},
+    onUserTurn: (text) => heard.push(text),
+  });
+  await call.toggle();
+  await until(() => t.calls.length === 1);
+  const s = t.calls[0];
+  s.server({ serverContent: { inputTranscription: { text: 'Set up my portfolio' } } });
+  s.server({ serverContent: { inputTranscription: { text: ' site with a projects page.' } } });
+  assert.deepEqual(heard, [], 'nothing until the turn finishes');
+  s.server({ serverContent: { turnComplete: true } });
+  assert.deepEqual(heard, ['Set up my portfolio site with a projects page.']);
+  s.server({ serverContent: { inputTranscription: { text: 'Jarvis, stop talking.' } } });
+  s.server({ serverContent: { turnComplete: true } });
+  assert.equal(heard.length, 1, 'silence directives are not recorded as statements');
+  s.server({ serverContent: { inputTranscription: { text: 'Make the header blue.' } } });
+  s.server({ serverContent: { turnComplete: true } });
+  assert.equal(heard.at(-1), 'Make the header blue.');
+  assert.equal(heard.length, 2);
+  s.server({ serverContent: { inputTranscription: { text: 'And then the footer' } } });
+  call.hangUp('tap');
+  assert.equal(heard.at(-1), 'And then the footer', 'a turn cut off by the hang-up is recorded too');
+  assert.equal(heard.length, 3);
 }
 
 console.log('livecall tests passed');

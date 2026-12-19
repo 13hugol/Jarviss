@@ -346,6 +346,8 @@ html, body { height: 100%; background: transparent; }
   .effort-ticks span:not(:first-child):not(:last-child):not(.on) { visibility: hidden; }
 }
 .effort-hint { margin: 0; }
+/* Noise gate: its name on the left, the current strength on the right, the slider under them. */
+.noise-val { font: 700 var(--t-small)/1.2 var(--mono); color: var(--accent); }
 
 /* Tooltip: a small LED-framed card against its control, dissolving in like the rows. */
 .tip {
