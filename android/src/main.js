@@ -468,8 +468,8 @@ async function startMic() {
   micMute = inCtx.createGain();
   micMute.gain.value = 0;
   const actualRate = inCtx.sampleRate || IN_RATE;
-  // Larger audio buffer on 48 kHz devices cuts JS/WebSocket callbacks in half while staying ~85 ms responsive.
-  const bufSize = actualRate >= 32000 ? 4096 : 2048;
+  // Low-latency mic buffer: 64 ms at 16 kHz (1024), 42 ms at 48 kHz (2048).
+  const bufSize = actualRate >= 32000 ? 2048 : 1024;
   micNode = inCtx.createScriptProcessor(bufSize, 1, 1);
   src.connect(micNode);
   micNode.connect(micMute);
@@ -491,15 +491,14 @@ async function startMic() {
     }
     if (muted || !engine.isOpen) return;
     const isDuplex = isDuplexModel(engine.activeModel || data.config.liveModel);
-    const baseGate = (Number(data.config.noiseGate) || 0) * 0.45;
-    // Raise effective gate slightly while Jarvis plays on loudspeaker to prevent self-echo without forcing Call Mode.
-    const gate = native && now < assistantSpeakingUntil + 250 ? Math.max(baseGate, 30) : baseGate;
+    // Gentle noise-gate scale: normal arm's-length phone speech is rms 0.008–0.025 (micLevel 3–10),
+    // so noiseGate * 0.45 dropped real speech completely! Keep it subtle and let Google's VAD detect turns.
+    const baseGate = (Number(data.config.noiseGate) || 0) * 0.12;
+    const gate = native && now < assistantSpeakingUntil + 200 ? Math.max(baseGate, 10) : baseGate;
+    // Continuous PCM streaming: when below the optional gate, ALWAYS send zeroed silence (never drop frames)
+    // so Gemini's server-side VAD detects end-of-speech instantly and never stalls on "Thinking…".
     if (gate > 0 && micLevel < gate) {
-      if (isDuplex) return; // Duplex 1 keeps its own 200 ms silence keepalive inside transports.js.
-      // Smart silence tail: send 700 ms of zeros after speech so VAD ends turn fast, then stop streaming to save battery & TPM quota!
-      if (now - lastVoiceAt <= 700) {
-        engine.pushAudio(reusableSilentBuf);
-      }
+      if (!isDuplex) engine.pushAudio(reusableSilentBuf);
       return;
     }
     lastVoiceAt = now;
@@ -1367,7 +1366,7 @@ function renderListening() {
   const pane = $('pane-listening');
   const c = data.config;
   const wakeIn = el('input', { type: 'text', value: c.wakeName || 'Jarvis', on: { input: (e) => { c.wakeName = e.target.value; scheduleSave(); } } });
-  const gateSlider = el('input', { type: 'range', min: 0, max: 100, value: c.noiseGate ?? 20, on: { input: (e) => { c.noiseGate = Number(e.target.value); scheduleSave(); const mark = $('gate-mark'); if (mark) mark.style.left = `${c.noiseGate * 0.45}%`; } } });
+  const gateSlider = el('input', { type: 'range', min: 0, max: 100, value: c.noiseGate ?? 0, on: { input: (e) => { c.noiseGate = Number(e.target.value); scheduleSave(); const mark = $('gate-mark'); if (mark) mark.style.left = `${c.noiseGate * 0.12}%`; } } });
 
   pane.replaceChildren(
     gHead('Listening', 'Wake word, background "Hey Jarvis", microphone noise gate, live input meter, and screen wake lock.'),
@@ -1395,9 +1394,9 @@ function renderListening() {
       el('p', { className: 'sub', textContent: 'Wake Word Name' }),
       el('span', { className: 'px field' }, wakeIn),
       el('div', { className: 'range-row' },
-        el('p', { className: 'sub', textContent: `Mic Noise Gate (${c.noiseGate ?? 20}%)` }),
+        el('p', { className: 'sub', textContent: `Mic Noise Gate (${c.noiseGate ?? 0}%)` }),
         gateSlider,
-        el('div', { className: 'mic-meter' }, el('i', { id: 'mic-fill' }), el('span', { className: 'gate-mark', id: 'gate-mark', style: `left:${(c.noiseGate ?? 20) * 0.45}%` }))),
+        el('div', { className: 'mic-meter' }, el('i', { id: 'mic-fill' }), el('span', { className: 'gate-mark', id: 'gate-mark', style: `left:${(c.noiseGate ?? 0) * 0.12}%` }))),
       toggleRow('Keep screen awake while Live', 'Prevents the phone from sleeping mid-call.', c.keepAwake, () => { c.keepAwake = !c.keepAwake; scheduleSave(); renderListening(); }, 'awake'),
     ),
   );
