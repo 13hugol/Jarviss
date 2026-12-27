@@ -141,12 +141,12 @@ class JarvisCallService : Service() {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle("Jarvis Live call active")
-            .setContentText("Microphone stays active in background · tap Hang up to end")
+            .setContentTitle("Jarvis assistant active")
+            .setContentText("Listening in background · tap Stop to end")
             .setContentIntent(openPi)
-            .addAction(0, "Hang up", hangPi)
+            .addAction(0, "Stop", hangPi)
             .setOngoing(true)
-            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .build()
     }
 }

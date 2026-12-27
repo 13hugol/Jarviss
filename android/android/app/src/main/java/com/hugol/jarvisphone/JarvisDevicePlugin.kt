@@ -16,7 +16,11 @@ import android.hardware.Sensor
 import android.hardware.SensorManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioTrack
 import android.media.projection.MediaProjectionManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -1032,6 +1036,178 @@ class JarvisDevicePlugin : Plugin() {
         } catch (e: Exception) {
             call.reject("Could not search web: ${e.message ?: e.javaClass.simpleName}")
         }
+    }
+
+    // ---- Native AI Assistant PCM player (USAGE_ASSISTANT + MAY_DUCK, MODE_NORMAL — avoids Samsung Call Mode!) ----
+    private val audioLock = Any()
+    private val audioQueue = java.util.concurrent.LinkedBlockingQueue<ByteArray>(200)
+    @Volatile private var audioTrack: AudioTrack? = null
+    @Volatile private var audioTrackRate = 0
+    @Volatile private var audioWriterRunning = false
+    private var audioThread: Thread? = null
+    private var focusRequest: AudioFocusRequest? = null
+    private var hasAudioFocus = false
+
+    private fun assistantAttrs(): AudioAttributes = AudioAttributes.Builder()
+        .setUsage(
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) AudioAttributes.USAGE_ASSISTANT
+            else AudioAttributes.USAGE_MEDIA
+        )
+        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+        .build()
+
+    private fun requestAssistantFocus() {
+        if (hasAudioFocus) return
+        try {
+            val am = context.getSystemService(AudioManager::class.java) ?: return
+            if (am.mode != AudioManager.MODE_NORMAL) am.mode = AudioManager.MODE_NORMAL
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val req = focusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                    .setAudioAttributes(assistantAttrs())
+                    .setOnAudioFocusChangeListener {}
+                    .build()
+                    .also { focusRequest = it }
+                hasAudioFocus = am.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            } else {
+                @Suppress("DEPRECATION")
+                hasAudioFocus = am.requestAudioFocus({}, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun abandonAssistantFocus() {
+        if (!hasAudioFocus) return
+        hasAudioFocus = false
+        try {
+            val am = context.getSystemService(AudioManager::class.java) ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                focusRequest?.let { am.abandonAudioFocusRequest(it) }
+            }
+        } catch (_: Exception) {}
+    }
+
+    @PluginMethod
+    fun setAssistantAudioMode(call: PluginCall) {
+        try {
+            val am = context.getSystemService(AudioManager::class.java)
+            if (am != null && am.mode != AudioManager.MODE_NORMAL) {
+                am.mode = AudioManager.MODE_NORMAL
+            }
+        } catch (_: Exception) {}
+        call.resolve(JSObject().put("ok", true))
+    }
+
+    private fun ensureAudioTrackLocked(rate: Int): AudioTrack? {
+        val existing = audioTrack
+        if (existing != null && audioTrackRate == rate && existing.state == AudioTrack.STATE_INITIALIZED) {
+            requestAssistantFocus()
+            if (existing.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                try { existing.play() } catch (_: Exception) {}
+            }
+            return existing
+        }
+        try { existing?.stop(); existing?.release() } catch (_: Exception) {}
+        audioTrack = null
+        requestAssistantFocus()
+        val minBuf = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val bufBytes = maxOf(minBuf * 2, rate * 2 / 4) // ~250 ms smooth playback buffer
+        val attrs = assistantAttrs()
+        val fmt = AudioFormat.Builder()
+            .setSampleRate(rate)
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+            .build()
+        val builder = AudioTrack.Builder()
+            .setAudioAttributes(attrs)
+            .setAudioFormat(fmt)
+            .setBufferSizeInBytes(bufBytes)
+            .setTransferMode(AudioTrack.MODE_STREAM)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+        }
+        return try {
+            val t = builder.build()
+            t.play()
+            audioTrack = t
+            audioTrackRate = rate
+            t
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun startAudioThreadIfNeeded() {
+        synchronized(audioLock) {
+            if (audioWriterRunning) return
+            audioWriterRunning = true
+            audioThread = Thread {
+                try {
+                    while (audioWriterRunning) {
+                        val chunk = audioQueue.poll(600L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                        if (chunk == null) {
+                            abandonAssistantFocus() // Ducking ends cleanly when Jarvis stops talking!
+                            continue
+                        }
+                        val tr = synchronized(audioLock) { audioTrack } ?: continue
+                        try {
+                            tr.write(chunk, 0, chunk.size)
+                        } catch (_: Exception) {}
+                    }
+                } finally {
+                    audioWriterRunning = false
+                    abandonAssistantFocus()
+                }
+            }.apply {
+                isDaemon = true
+                name = "JarvisAudioOut"
+                start()
+            }
+        }
+    }
+
+    @PluginMethod
+    fun playPcm(call: PluginCall) {
+        val data = call.getString("data") ?: run { call.resolve(); return }
+        val rate = (call.getInt("rate") ?: 24000).coerceIn(8000, 48000)
+        val pcm = try { Base64.decode(data, Base64.DEFAULT) } catch (_: Exception) { call.resolve(); return }
+        if (pcm.isEmpty()) { call.resolve(); return }
+        synchronized(audioLock) { ensureAudioTrackLocked(rate) }
+        startAudioThreadIfNeeded()
+        if (!audioQueue.offer(pcm)) {
+            audioQueue.poll()
+            audioQueue.offer(pcm)
+        }
+        call.resolve()
+    }
+
+    @PluginMethod
+    fun stopAudio(call: PluginCall) {
+        audioQueue.clear()
+        abandonAssistantFocus()
+        synchronized(audioLock) {
+            val tr = audioTrack
+            if (tr != null) {
+                try {
+                    tr.pause()
+                    tr.flush()
+                    tr.play()
+                } catch (_: Exception) {}
+            }
+        }
+        call.resolve()
+    }
+
+    @PluginMethod
+    fun releaseAudio(call: PluginCall) {
+        audioQueue.clear()
+        abandonAssistantFocus()
+        synchronized(audioLock) {
+            audioWriterRunning = false
+            try { audioTrack?.stop(); audioTrack?.release() } catch (_: Exception) {}
+            audioTrack = null
+            audioTrackRate = 0
+        }
+        call.resolve()
     }
 
     // ---- Built-in background shell (/system/bin/sh inside Jarvis's own sandbox — no external terminal app) ----

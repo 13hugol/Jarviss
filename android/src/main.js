@@ -277,13 +277,25 @@ function finalizeChat(who = null, segId = null) {
   }
 }
 
+let assistantSpeakingUntil = 0;
+
 function stopPlayback() {
+  assistantSpeakingUntil = 0;
+  if (native) Device.stopAudio().catch(() => {});
   for (const s of audioSources) { try { s.stop(); } catch {} }
   audioSources.clear();
   nextPlayAt = 0;
 }
 
 function playPcm(pcmB64, rate = OUT_RATE) {
+  const approxBytes = Math.floor((pcmB64.length * 3) / 4);
+  const durMs = Math.max(0, (approxBytes / 2 / rate) * 1000);
+  assistantSpeakingUntil = Math.max(Date.now(), assistantSpeakingUntil) + durMs;
+  if (native) {
+    // Native Android AudioTrack (USAGE_ASSISTANT + MAY_DUCK, MODE_NORMAL) plays clearly even when backgrounded.
+    Device.playPcm({ data: pcmB64, rate }).catch(() => {});
+    return;
+  }
   if (!outCtx) return;
   if (outCtx.state === 'suspended') outCtx.resume().catch(() => {});
   const bytes = unb64(pcmB64);
@@ -443,7 +455,13 @@ function releaseWakeLock() {
 }
 
 async function startMic() {
-  micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+  // On native Android, skip browser echoCancellation so Chromium does NOT force Samsung into MODE_IN_COMMUNICATION (Call Mode).
+  micStream = await navigator.mediaDevices.getUserMedia({
+    audio: native
+      ? { echoCancellation: false, noiseSuppression: true, autoGainControl: true }
+      : { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+  });
+  if (native) Device.setAssistantAudioMode().catch(() => {});
   inCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: IN_RATE });
   await inCtx.resume();
   const src = inCtx.createMediaStreamSource(micStream);
@@ -473,7 +491,9 @@ async function startMic() {
     }
     if (muted || !engine.isOpen) return;
     const isDuplex = isDuplexModel(engine.activeModel || data.config.liveModel);
-    const gate = (Number(data.config.noiseGate) || 0) * 0.45;
+    const baseGate = (Number(data.config.noiseGate) || 0) * 0.45;
+    // Raise effective gate slightly while Jarvis plays on loudspeaker to prevent self-echo without forcing Call Mode.
+    const gate = native && now < assistantSpeakingUntil + 250 ? Math.max(baseGate, 30) : baseGate;
     if (gate > 0 && micLevel < gate) {
       if (isDuplex) return; // Duplex 1 keeps its own 200 ms silence keepalive inside transports.js.
       // Smart silence tail: send 700 ms of zeros after speech so VAD ends turn fast, then stop streaming to save battery & TPM quota!
@@ -586,6 +606,7 @@ function teardownMedia() {
   if (micMute) { try { micMute.disconnect(); } catch {} micMute = null; }
   if (inCtx) { const c = inCtx; inCtx = null; c.close().catch(() => {}); }
   stopCamera(); stopScreen(); stopPlayback();
+  if (native) Device.releaseAudio().catch(() => {});
   micLevel = 0; updateMicBar();
 }
 
@@ -613,8 +634,10 @@ async function startCall({ modelOverride = null, micOptional = false } = {}) {
       micReady = false;
     }
   }
-  outCtx ||= new (window.AudioContext || window.webkitAudioContext)({ sampleRate: OUT_RATE });
-  await outCtx.resume().catch(() => {});
+  if (!native) {
+    outCtx ||= new (window.AudioContext || window.webkitAudioContext)({ sampleRate: OUT_RATE });
+    await outCtx.resume().catch(() => {});
+  }
   if (native && micReady) {
     // Pause background "Hey Jarvis" wake listener first so Live call gets exclusive mic access.
     try { await Device.pauseWakeService(); } catch {}
