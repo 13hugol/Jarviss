@@ -491,10 +491,15 @@ async function startMic() {
     }
     if (muted || !engine.isOpen) return;
     const isDuplex = isDuplexModel(engine.activeModel || data.config.liveModel);
-    // Gentle noise-gate scale: normal arm's-length phone speech is rms 0.008–0.025 (micLevel 3–10),
-    // so noiseGate * 0.45 dropped real speech completely! Keep it subtle and let Google's VAD detect turns.
-    const baseGate = (Number(data.config.noiseGate) || 0) * 0.12;
-    const gate = native && now < assistantSpeakingUntil + 200 ? Math.max(baseGate, 10) : baseGate;
+    // While Jarvis speaks on the phone loudspeaker (no hardware AEC in MODE_NORMAL Assistant mode),
+    // forward clean silence instead of loudspeaker bleed so Jarvis never hears its own voice.
+    // The moment playback finishes (+400 ms room tail), the mic is 100% open again with zero dropped speech.
+    if (native && now < assistantSpeakingUntil + 400) {
+      if (!isDuplex) engine.pushAudio(reusableSilentBuf);
+      return;
+    }
+    // Gentle noise-gate scale: normal arm's-length phone speech is rms 0.008–0.025 (micLevel 3–10).
+    const gate = (Number(data.config.noiseGate) || 0) * 0.12;
     // Continuous PCM streaming: when below the optional gate, ALWAYS send zeroed silence (never drop frames)
     // so Gemini's server-side VAD detects end-of-speech instantly and never stalls on "Thinking…".
     if (gate > 0 && micLevel < gate) {
