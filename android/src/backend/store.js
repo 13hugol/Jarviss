@@ -27,6 +27,7 @@ export const DEFAULT_CONFIG = {
   backgroundWake: false,
   wakeName: 'Jarvis',
   noiseGate: 0,               // 0–100 (0 = off, let Gemini's neural VAD detect speech like Google Assistant)
+  bargeIn: true,              // Headset: full-duplex; Loudspeaker: adaptive echo-gated cut-in (no Call Mode)
   keepAwake: true,
   privacyEnabled: true,
   privacyExtra: [],

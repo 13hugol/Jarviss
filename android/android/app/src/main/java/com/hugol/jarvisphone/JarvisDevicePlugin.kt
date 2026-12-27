@@ -350,29 +350,33 @@ class JarvisDevicePlugin : Plugin() {
     @PluginMethod fun openAccessibilitySettings(call: PluginCall) = openSettingsIntent(Settings.ACTION_ACCESSIBILITY_SETTINGS, call)
     @PluginMethod fun openNotificationSettings(call: PluginCall) = openSettingsIntent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS, call)
 
+    private fun resolveSettingsAction(panel: String?): Pair<String, Boolean> = when (panel?.trim()?.lowercase()) {
+        "wifi" -> Settings.ACTION_WIFI_SETTINGS to false
+        "bluetooth" -> Settings.ACTION_BLUETOOTH_SETTINGS to false
+        "airplane" -> Settings.ACTION_AIRPLANE_MODE_SETTINGS to false
+        "display" -> Settings.ACTION_DISPLAY_SETTINGS to false
+        "sound" -> Settings.ACTION_SOUND_SETTINGS to false
+        "battery" -> Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS to false
+        "apps" -> Settings.ACTION_APPLICATION_SETTINGS to false
+        "storage" -> Settings.ACTION_INTERNAL_STORAGE_SETTINGS to false
+        "developer", "wireless_debug" -> Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS to false
+        "accessibility" -> Settings.ACTION_ACCESSIBILITY_SETTINGS to false
+        "notifications" -> Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS to false
+        "overlay" -> Settings.ACTION_MANAGE_OVERLAY_PERMISSION to true
+        "write_settings" -> Settings.ACTION_MANAGE_WRITE_SETTINGS to true
+        "usage_access" -> Settings.ACTION_USAGE_ACCESS_SETTINGS to false
+        "location" -> Settings.ACTION_LOCATION_SOURCE_SETTINGS to false
+        "security" -> Settings.ACTION_SECURITY_SETTINGS to false
+        "date" -> Settings.ACTION_DATE_SETTINGS to false
+        else -> Settings.ACTION_SETTINGS to false
+    }
+
     @PluginMethod
     fun openSettingsPanel(call: PluginCall) {
-        when (call.getString("panel")?.trim()?.lowercase()) {
-            "wifi" -> openSettingsIntent(Settings.ACTION_WIFI_SETTINGS, call)
-            "bluetooth" -> openSettingsIntent(Settings.ACTION_BLUETOOTH_SETTINGS, call)
-            "airplane" -> openSettingsIntent(Settings.ACTION_AIRPLANE_MODE_SETTINGS, call)
-            "display" -> openSettingsIntent(Settings.ACTION_DISPLAY_SETTINGS, call)
-            "sound" -> openSettingsIntent(Settings.ACTION_SOUND_SETTINGS, call)
-            "battery" -> openSettingsIntent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS, call)
-            "apps" -> openSettingsIntent(Settings.ACTION_APPLICATION_SETTINGS, call)
-            "storage" -> openSettingsIntent(Settings.ACTION_INTERNAL_STORAGE_SETTINGS, call)
-            "developer" -> openSettingsIntent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS, call)
-            "wireless_debug" -> openSettingsIntent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS, call)
-            "accessibility" -> openSettingsIntent(Settings.ACTION_ACCESSIBILITY_SETTINGS, call)
-            "notifications" -> openSettingsIntent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS, call)
-            "overlay" -> openOverlaySettings(call)
-            "write_settings" -> openSettingsIntent(Settings.ACTION_MANAGE_WRITE_SETTINGS, call, packageScoped = true)
-            "usage_access" -> openSettingsIntent(Settings.ACTION_USAGE_ACCESS_SETTINGS, call)
-            "location" -> openSettingsIntent(Settings.ACTION_LOCATION_SOURCE_SETTINGS, call)
-            "security" -> openSettingsIntent(Settings.ACTION_SECURITY_SETTINGS, call)
-            "date" -> openSettingsIntent(Settings.ACTION_DATE_SETTINGS, call)
-            else -> openSettingsIntent(Settings.ACTION_SETTINGS, call)
-        }
+        val p = call.getString("panel")?.trim()?.lowercase()
+        if (p == "overlay") { openOverlaySettings(call); return }
+        val (action, scoped) = resolveSettingsAction(p)
+        openSettingsIntent(action, call, packageScoped = scoped)
     }
 
     @PluginMethod
@@ -393,7 +397,9 @@ class JarvisDevicePlugin : Plugin() {
     fun tapIndex(call: PluginCall) {
         val s = svc(call) ?: return
         val idx = call.getInt("index") ?: run { call.reject("tapIndex needs index"); return }
-        if (s.tapByIndex(idx)) call.resolve(JSObject().put("ok", true)) else call.reject("No control with index #$idx (call read_screen first)")
+        val res = s.tapByIndexSmart(idx)
+        if (res.ok) call.resolve(JSObject().put("ok", true).put("detail", res.detail).put("changed", res.changed))
+        else call.reject(res.detail)
     }
 
     @PluginMethod
@@ -401,7 +407,27 @@ class JarvisDevicePlugin : Plugin() {
         val s = svc(call) ?: return
         val text = call.getString("text")?.trim()
         if (text.isNullOrEmpty()) { call.reject("tapText needs text"); return }
-        if (s.tapByText(text)) call.resolve(JSObject().put("ok", true)) else call.reject("No tappable control matching \"$text\" on this screen")
+        val res = s.tapSmart(
+            query = text,
+            role = call.getString("role")?.trim()?.ifEmpty { null },
+            occurrence = call.getInt("occurrence") ?: 1,
+            scrollToFind = call.getBoolean("scrollToFind", false) == true,
+            maxScrolls = call.getInt("maxScrolls") ?: 5
+        )
+        if (res.ok) call.resolve(JSObject().put("ok", true).put("detail", res.detail).put("changed", res.changed))
+        else call.reject(res.detail)
+    }
+
+    @PluginMethod
+    fun waitForText(call: PluginCall) {
+        val s = svc(call) ?: return
+        val text = call.getString("text")?.trim()
+        if (text.isNullOrEmpty()) { call.reject("waitForText needs text"); return }
+        val gone = call.getBoolean("gone", false) == true
+        val timeoutMs = (call.getInt("timeoutMs") ?: 6000).toLong()
+        val ok = s.waitForText(text, gone = gone, timeoutMs = timeoutMs)
+        if (ok) call.resolve(JSObject().put("ok", true).put("detail", if (gone) "\"$text\" disappeared" else "\"$text\" appeared"))
+        else call.reject(if (gone) "\"$text\" is still on screen after ${timeoutMs}ms" else "\"$text\" did not appear within ${timeoutMs}ms")
     }
 
     @PluginMethod
@@ -409,7 +435,9 @@ class JarvisDevicePlugin : Plugin() {
         val s = svc(call) ?: return
         val text = call.getString("text")?.trim()
         if (text.isNullOrEmpty()) { call.reject("longPressText needs text"); return }
-        if (s.longPressByText(text)) call.resolve(JSObject().put("ok", true)) else call.reject("No long-pressable control matching \"$text\"")
+        val dur = (call.getInt("durationMs") ?: 650).toLong()
+        if (s.longPressByText(text, dur)) call.resolve(JSObject().put("ok", true))
+        else call.reject("No long-pressable control matching \"$text\"")
     }
 
     @PluginMethod
@@ -417,20 +445,37 @@ class JarvisDevicePlugin : Plugin() {
         val s = svc(call) ?: return
         val x = JarvisLogic.normalizeCoord(call.getDouble("x"), 500.0) ?: run { call.reject("Invalid x"); return }
         val y = JarvisLogic.normalizeCoord(call.getDouble("y"), 500.0) ?: run { call.reject("Invalid y"); return }
-        if (s.longPressRelative(x, y)) call.resolve(JSObject().put("ok", true)) else call.reject("Long-press gesture failed")
+        val dur = (call.getInt("durationMs") ?: 650).toLong()
+        if (s.longPressRelative(x, y, dur)) call.resolve(JSObject().put("ok", true))
+        else call.reject("Long-press gesture failed")
     }
 
     @PluginMethod
     fun typeText(call: PluginCall) {
         val s = svc(call) ?: return
         val text = call.getString("text") ?: run { call.reject("typeText needs text"); return }
-        if (s.typeText(text)) call.resolve(JSObject().put("ok", true)) else call.reject("No text field is focused/on screen to type into")
+        val res = s.typeSmart(
+            text = text,
+            target = call.getString("target")?.trim()?.ifEmpty { null },
+            index = call.getInt("index"),
+            clearFirst = call.getBoolean("clear", false) == true,
+            pressEnterAfter = call.getBoolean("enter", false) == true
+        )
+        if (res.ok) call.resolve(JSObject().put("ok", true).put("detail", res.detail).put("changed", res.changed))
+        else call.reject(res.detail)
     }
 
     @PluginMethod
     fun clearText(call: PluginCall) {
         val s = svc(call) ?: return
-        if (s.typeText("", clearOnly = true)) call.resolve(JSObject().put("ok", true)) else call.reject("No editable field found")
+        val res = s.typeSmart(
+            text = "",
+            target = call.getString("target")?.trim()?.ifEmpty { null },
+            index = call.getInt("index"),
+            clearFirst = true
+        )
+        if (res.ok) call.resolve(JSObject().put("ok", true).put("detail", "Cleared field"))
+        else call.reject(res.detail)
     }
 
     @PluginMethod
@@ -473,6 +518,245 @@ class JarvisDevicePlugin : Plugin() {
         val name = call.getString("key")?.trim()
         if (name.isNullOrEmpty()) { call.reject("key needs a name"); return }
         if (s.global(name)) call.resolve(JSObject().put("ok", true)) else call.reject("Unknown or failed key \"$name\"")
+    }
+
+    /** Looks up a launchable app package by exact package name or fuzzy label. */
+    private fun findLaunchPackage(pkgOrName: String): String? {
+        val q = pkgOrName.trim()
+        if (q.isEmpty()) return null
+        val pm = context.packageManager
+        if (pm.getLaunchIntentForPackage(q) != null) return q
+        val launchIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.queryIntentActivities(launchIntent, PackageManager.ResolveInfoFlags.of(0))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.queryIntentActivities(launchIntent, 0)
+        }
+        val low = q.lowercase()
+        var partialHit: String? = null
+        for (ri in resolved) {
+            val pkg = ri.activityInfo?.packageName ?: continue
+            val label = try { ri.loadLabel(pm).toString() } catch (_: Exception) { pkg }
+            if (label.equals(q, ignoreCase = true) || pkg.equals(q, ignoreCase = true)) return pkg
+            if (partialHit == null && (label.lowercase().contains(low) || pkg.lowercase().contains(low))) partialHit = pkg
+        }
+        return partialHit
+    }
+
+    /** Executes an ordered multi-step Android UI workflow atomically in a single native round-trip. */
+    @PluginMethod
+    fun runWorkflow(call: PluginCall) {
+        val s = svc(call) ?: return
+        val stepsArr = call.getArray("steps")
+        if (stepsArr == null || stepsArr.length() == 0) { call.reject("runWorkflow needs a non-empty steps array"); return }
+        if (stepsArr.length() > 25) { call.reject("Workflow too long (max 25 steps)"); return }
+        val stopOnError = call.getBoolean("stopOnError", true) != false
+        val readAfter = call.getBoolean("readAfter", true) != false
+
+        Thread {
+            val startedAll = SystemClock.uptimeMillis()
+            val deadline = startedAll + 45_000L
+            val results = JSArray()
+            var completed = 0
+            var failedStep = -1
+            var allOk = true
+
+            for (i in 0 until stepsArr.length()) {
+                if (SystemClock.uptimeMillis() > deadline) {
+                    allOk = false
+                    failedStep = i + 1
+                    results.put(JSObject().put("step", i + 1).put("action", "timeout").put("ok", false).put("detail", "Workflow exceeded 45s budget"))
+                    break
+                }
+                val stepObj = try { stepsArr.getJSONObject(i) } catch (_: Exception) { null }
+                val action = stepObj?.optString("action")?.trim()?.lowercase().orEmpty()
+                val optional = stepObj?.optBoolean("optional", false) == true
+                val maxRetries = (stepObj?.optInt("retry", 1) ?: 1).coerceIn(0, 2)
+                val stepStart = SystemClock.uptimeMillis()
+                var ok = false
+                var detail = ""
+
+                if (stepObj == null || action.isEmpty()) {
+                    ok = false; detail = "Missing action"
+                } else {
+                    for (attempt in 0..maxRetries) {
+                        val res = runCatching {
+                            when (action) {
+                                "open_app" -> {
+                                    val want = stepObj.optString("package").ifBlank { stepObj.optString("name") }
+                                    val pkg = findLaunchPackage(want)
+                                        ?: return@runCatching false to "No app matching \"$want\""
+                                    val intent = context.packageManager.getLaunchIntentForPackage(pkg)?.apply {
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    } ?: return@runCatching false to "Cannot launch $pkg"
+                                    val beforePkg = s.currentAppInfo()["packageName"].orEmpty()
+                                    context.startActivity(intent)
+                                    // Wait briefly until the new app actually takes focus.
+                                    val waitEnd = SystemClock.uptimeMillis() + 3500L
+                                    while (SystemClock.uptimeMillis() < waitEnd) {
+                                        val cur = s.currentAppInfo()["packageName"].orEmpty()
+                                        if (cur == pkg || (cur.isNotEmpty() && cur != beforePkg)) break
+                                        Thread.sleep(150L)
+                                    }
+                                    Thread.sleep(250L)
+                                    true to "Opened $pkg"
+                                }
+                                "tap" -> {
+                                    val idx = if (stepObj.has("index") && !stepObj.isNull("index")) stepObj.optInt("index") else -1
+                                    val txt = stepObj.optString("text").trim()
+                                    when {
+                                        idx > 0 -> s.tapByIndexSmart(idx).let { it.ok to it.detail }
+                                        txt.isNotEmpty() -> s.tapSmart(
+                                            query = txt,
+                                            role = stepObj.optString("role").trim().ifEmpty { null },
+                                            occurrence = stepObj.optInt("occurrence", 1),
+                                            scrollToFind = stepObj.optBoolean("scrollToFind", false),
+                                            maxScrolls = stepObj.optInt("maxScrolls", 5)
+                                        ).let { it.ok to it.detail }
+                                        stepObj.has("x") && stepObj.has("y") -> {
+                                            val x = JarvisLogic.normalizeCoord(stepObj.optDouble("x"), 500.0)
+                                            val y = JarvisLogic.normalizeCoord(stepObj.optDouble("y"), 500.0)
+                                            if (x == null || y == null) false to "Invalid x/y"
+                                            else {
+                                                val tapped = s.tapRelative(x, y)
+                                                if (tapped) s.waitForUiSettled(SystemClock.uptimeMillis() - 50)
+                                                tapped to if (tapped) "Tapped (${stepObj.optInt("x")},${stepObj.optInt("y")})" else "Tap gesture cancelled"
+                                            }
+                                        }
+                                        else -> false to "tap needs text, index, or x/y"
+                                    }
+                                }
+                                "long_press" -> {
+                                    val txt = stepObj.optString("text").trim()
+                                    val dur = stepObj.optLong("durationMs", 650L)
+                                    if (txt.isNotEmpty()) {
+                                        val lp = s.longPressByText(txt, dur)
+                                        lp to if (lp) "Long-pressed \"$txt\"" else "No control matching \"$txt\""
+                                    } else {
+                                        val x = JarvisLogic.normalizeCoord(stepObj.optDouble("x"), 500.0)
+                                        val y = JarvisLogic.normalizeCoord(stepObj.optDouble("y"), 500.0)
+                                        if (x == null || y == null) false to "Invalid x/y"
+                                        else s.longPressRelative(x, y, dur).let { it to if (it) "Long-pressed coords" else "Long-press cancelled" }
+                                    }
+                                }
+                                "type" -> {
+                                    val text = stepObj.optString("text", "")
+                                    val target = stepObj.optString("target").trim().ifEmpty { null }
+                                    val idx = if (stepObj.has("index") && !stepObj.isNull("index")) stepObj.optInt("index") else null
+                                    val clear = stepObj.optBoolean("clear", false)
+                                    val enter = stepObj.optBoolean("enter", false)
+                                    s.typeSmart(text, target = target, index = idx, clearFirst = clear, pressEnterAfter = enter)
+                                        .let { it.ok to it.detail }
+                                }
+                                "scroll" -> {
+                                    val dir = stepObj.optString("direction", "down").trim().lowercase()
+                                    val count = stepObj.optInt("count", 1).coerceIn(1, 6)
+                                    var did = 0
+                                    for (k in 0 until count) {
+                                        if (s.scroll(dir)) { did++; Thread.sleep(160L) } else break
+                                    }
+                                    (did == count) to "Scrolled $dir x$did"
+                                }
+                                "swipe" -> {
+                                    val x1 = JarvisLogic.normalizeCoord(stepObj.optDouble("x1"), 500.0)
+                                    val y1 = JarvisLogic.normalizeCoord(stepObj.optDouble("y1"), 700.0)
+                                    val x2 = JarvisLogic.normalizeCoord(stepObj.optDouble("x2"), 500.0)
+                                    val y2 = JarvisLogic.normalizeCoord(stepObj.optDouble("y2"), 300.0)
+                                    val dur = stepObj.optLong("durationMs", 300L)
+                                    if (x1 == null || y1 == null || x2 == null || y2 == null) false to "Invalid swipe coords"
+                                    else s.swipeRelative(x1, y1, x2, y2, dur).let { it to if (it) "Swiped" else "Swipe cancelled" }
+                                }
+                                "key" -> {
+                                    val k = stepObj.optString("key").trim()
+                                    val okKey = s.global(k)
+                                    if (okKey) Thread.sleep(200L)
+                                    okKey to if (okKey) "Pressed $k" else "Unknown/failed key \"$k\""
+                                }
+                                "wait" -> {
+                                    val ms = stepObj.optLong("ms", 500L).coerceIn(50L, 10_000L)
+                                    Thread.sleep(ms)
+                                    true to "Waited ${ms}ms"
+                                }
+                                "wait_for" -> {
+                                    val txt = stepObj.optString("text").trim()
+                                    val gone = stepObj.optBoolean("gone", false)
+                                    val tmo = stepObj.optLong("timeoutMs", 6000L)
+                                    if (txt.isEmpty()) false to "wait_for needs text"
+                                    else s.waitForText(txt, gone = gone, timeoutMs = tmo)
+                                        .let { it to if (it) (if (gone) "\"$txt\" gone" else "Found \"$txt\"") else "Timed out waiting for \"$txt\"" }
+                                }
+                                "assert_text" -> {
+                                    val txt = stepObj.optString("text").trim()
+                                    val gone = stepObj.optBoolean("gone", false)
+                                    if (txt.isEmpty()) false to "assert_text needs text"
+                                    else {
+                                        val present = s.hasText(txt)
+                                        val hit = if (gone) !present else present
+                                        hit to if (hit) "Verified \"$txt\"" else "Assert failed for \"$txt\" (present=$present)"
+                                    }
+                                }
+                                "open_url" -> {
+                                    val raw = stepObj.optString("url").trim()
+                                    val scheme = raw.substringBefore(':', "").lowercase()
+                                    if (scheme !in setOf("https", "http", "geo", "mailto", "tel")) {
+                                        false to "Blocked URL scheme \"$scheme\""
+                                    } else {
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(raw)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                        Thread.sleep(600L)
+                                        true to "Opened $raw"
+                                    }
+                                }
+                                "open_settings" -> {
+                                    val panel = stepObj.optString("panel").trim().lowercase()
+                                    val (act, scoped) = resolveSettingsAction(panel)
+                                    val i = Intent(act).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    if (scoped) i.data = Uri.fromParts("package", context.packageName, null)
+                                    context.startActivity(i)
+                                    Thread.sleep(450L)
+                                    true to "Opened $panel settings"
+                                }
+                                "read" -> {
+                                    val txt = if (stepObj.optBoolean("structured", true)) s.readScreenStructured() else s.readScreenText()
+                                    true to txt.take(1200)
+                                }
+                                else -> false to "Unknown action \"$action\""
+                            }
+                        }.getOrElse { e -> false to (e.message ?: e.javaClass.simpleName) }
+                        ok = res.first
+                        detail = res.second
+                        if (ok || action in setOf("wait", "wait_for", "assert_text", "open_app", "open_url", "open_settings", "read")) break
+                        if (attempt < maxRetries) try { Thread.sleep(280L) } catch (_: InterruptedException) { break }
+                    }
+                }
+
+                val elapsed = SystemClock.uptimeMillis() - stepStart
+                results.put(JSObject()
+                    .put("step", i + 1)
+                    .put("action", action)
+                    .put("ok", ok || optional)
+                    .put("skipped", !ok && optional)
+                    .put("detail", detail)
+                    .put("ms", elapsed))
+                if (ok || optional) {
+                    completed++
+                } else {
+                    allOk = false
+                    failedStep = i + 1
+                    if (stopOnError) break
+                }
+            }
+
+            val screen = if (readAfter) s.readScreenStructured().take(4500) else ""
+            call.resolve(JSObject()
+                .put("ok", allOk)
+                .put("completed", completed)
+                .put("total", stepsArr.length())
+                .put("failedStep", failedStep)
+                .put("elapsedMs", SystemClock.uptimeMillis() - startedAll)
+                .put("results", results)
+                .put("screen", screen))
+        }.start()
     }
 
     // ---- hardware & system controls ----
@@ -1095,6 +1379,34 @@ class JarvisDevicePlugin : Plugin() {
             }
         } catch (_: Exception) {}
         call.resolve(JSObject().put("ok", true))
+    }
+
+    /** Detects wired/Bluetooth/USB headphones so full-duplex barge-in runs ungated when there's zero speaker bleed. */
+    @PluginMethod
+    fun audioOutputInfo(call: PluginCall) {
+        var route = "speaker"
+        var headset = false
+        try {
+            val am = context.getSystemService(AudioManager::class.java)
+            if (am != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                for (dev in am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+                    when (dev.type) {
+                        android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+                        android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> { route = "bluetooth"; headset = true; break }
+                        android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                        android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> { route = "wired"; headset = true; break }
+                        android.media.AudioDeviceInfo.TYPE_USB_HEADSET,
+                        android.media.AudioDeviceInfo.TYPE_USB_DEVICE -> { route = "usb"; headset = true; break }
+                        else -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                            (dev.type == android.media.AudioDeviceInfo.TYPE_BLE_HEADSET || dev.type == android.media.AudioDeviceInfo.TYPE_BLE_SPEAKER)) {
+                            route = "bluetooth"; headset = dev.type == android.media.AudioDeviceInfo.TYPE_BLE_HEADSET
+                            if (headset) break
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+        call.resolve(JSObject().put("headset", headset).put("route", route))
     }
 
     private fun ensureAudioTrackLocked(rate: Int): AudioTrack? {

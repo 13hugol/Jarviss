@@ -3,8 +3,16 @@
 // - Live Interactions API (gemini-live-1, gemini-live-duplex-1) with silence keepalive + streamed tool steps
 // - Classic multi-turn chat (gemini-2.5-flash / pro) with tool execution loop + optional Web Speech TTS
 import { GoogleGenAI, Modality } from '@google/genai';
-import { isDuplexModel, isInteractionsModel, createLiveMeter } from './features.js';
+import { isDuplexModel, isInteractionsModel, supportsProactiveVideo, createLiveMeter } from './features.js';
 import { liveDeclarations, classicDeclarations, interactionsDeclarations } from './tools.js';
+
+const URGENT_TOOLS = new Set(['phone_screenshot', 'phone_read_screen', 'phone_workflow', 'phone_wait_for', 'pc_ask']);
+const PARALLEL_READ_TOOLS = new Set([
+  'phone_battery', 'phone_network', 'phone_device_info', 'phone_list_apps', 'phone_current_app',
+  'phone_notifications', 'phone_usage_stats', 'phone_sensors', 'phone_setting_get',
+  'search_flows', 'list_flows', 'list_commitments', 'search_moments', 'list_moments',
+  'read_note', 'search_notes', 'list_notes', 'self_status', 'pc_status', 'pc_messages',
+]);
 
 export const IN_RATE = 16000;
 export const OUT_RATE = 24000;
@@ -135,33 +143,49 @@ export function createEngine({ backend, execTool, getKey, getVersion, onEvent })
         ...(model === 'gemini-4-live' ? { turnCoverage: 'TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO' } : {}),
       },
       ...(level !== 'minimal' ? { thinkingConfig: { thinkingLevel: level, includeThoughts: true } } : {}),
-      ...(cfg.proactiveVideo && (cfg.camera || cfg.screen) && model === 'gemini-4-live'
-        ? { mediaResolution: 'MEDIA_RESOLUTION_MEDIUM', proactivity: { proactiveAudio: true, proactiveVideo: true } } : {}),
+      ...(cfg.proactiveVideo && supportsProactiveVideo(model)
+        ? { mediaResolution: 'MEDIA_RESOLUTION_HIGH', proactivity: { proactiveAudio: true, proactiveVideo: true } } : {}),
     };
   }
 
-  async function runCalls(calls, callGen, sendReply) {
-    onEvent({ type: 'status', state: 'thinking', text: 'Working…' });
-    const results = [];
-    for (const fc of calls) {
-      const id = fc.id || fc.call_id || `call-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      if (stopped || callGen !== gen || cancelled.has(id)) continue;
-      onEvent({ type: 'tool', id, name: fc.name, args: fc.args || {} });
-      let output, isError = false;
-      try {
-        output = await execTool(fc.name, fc.args || {});
-        meter.noteTool(true);
-      } catch (e) {
-        isError = true;
-        output = `Error: ${e?.message || e}`;
-        meter.noteTool(false);
-      }
-      if (stopped || callGen !== gen || cancelled.has(id)) { cancelled.delete(id); continue; }
-      onEvent({ type: 'toolEnd', id, name: fc.name, ok: !isError, output: String(output).slice(0, 220) });
-      results.push({ id, name: fc.name, isError, output: String(output).slice(0, 6000) });
+  async function runOneCall(fc, callGen, sendSingle) {
+    const id = fc.id || fc.call_id || `call-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    if (stopped || callGen !== gen || cancelled.has(id)) return;
+    onEvent({ type: 'tool', id, name: fc.name, args: fc.args || {} });
+    let output, isError = false;
+    try {
+      output = await execTool(fc.name, fc.args || {});
+      meter.noteTool(true);
+    } catch (e) {
+      isError = true;
+      output = `Error: ${e?.message || e}`;
+      meter.noteTool(false);
     }
-    if (results.length && !stopped && callGen === gen && session) sendReply(results);
+    if (stopped || callGen !== gen || cancelled.has(id)) { cancelled.delete(id); return; }
+    const clipped = String(output).slice(0, 6000);
+    onEvent({ type: 'toolEnd', id, name: fc.name, ok: !isError, output: clipped.slice(0, 220) });
+    if (sendSingle && !stopped && callGen === gen && session) sendSingle({ id, name: fc.name, isError, output: clipped });
     emitMeter();
+  }
+
+  async function runCalls(calls, callGen, sendReply, streamEach = false) {
+    onEvent({ type: 'status', state: 'thinking', text: 'Working…' });
+    const reads = calls.filter((c) => PARALLEL_READ_TOOLS.has(c.name));
+    const serial = calls.filter((c) => !PARALLEL_READ_TOOLS.has(c.name));
+    const collected = [];
+    const onDone = (r) => {
+      if (streamEach) sendReply([r]);
+      else collected.push(r);
+    };
+    const readJob = reads.length ? Promise.all(reads.map((fc) => runOneCall(fc, callGen, onDone))) : Promise.resolve();
+    const serialJob = (async () => {
+      for (const fc of serial) {
+        if (stopped || callGen !== gen) break;
+        await runOneCall(fc, callGen, onDone);
+      }
+    })();
+    await Promise.all([readJob, serialJob]);
+    if (!streamEach && collected.length && !stopped && callGen === gen && session) sendReply(collected);
   }
 
   function handleBidiMessage(m, callGen) {
@@ -170,20 +194,20 @@ export function createEngine({ backend, execTool, getKey, getVersion, onEvent })
       for (const id of m.toolCallCancellation.ids) cancelled.add(id);
     }
     if (m.toolCall?.functionCalls?.length) {
+      const level = backend.data().config.liveThinking || 'minimal';
+      const supportsSched = supportsProactiveVideo(activeModel) && level === 'minimal';
       runCalls(m.toolCall.functionCalls, callGen, (results) => {
-        const level = backend.data().config.liveThinking || 'minimal';
-        const supportsSched = backend.data().config.liveModel === 'gemini-4-live' && level === 'minimal';
         try {
           session.sendToolResponse({
             functionResponses: results.map((r) => ({
               id: r.id,
               name: r.name,
               response: { output: r.output },
-              ...(supportsSched ? { scheduling: r.name === 'phone_screenshot' || r.name === 'phone_read_screen' ? 'INTERRUPT' : 'WHEN_IDLE' } : {}),
+              ...(supportsSched ? { scheduling: URGENT_TOOLS.has(r.name) ? 'INTERRUPT' : 'WHEN_IDLE' } : {}),
             })),
           });
         } catch {}
-      });
+      }, true);
     }
     const c = m.serverContent;
     if (m.sessionResumptionUpdate?.resumable && m.sessionResumptionUpdate.newHandle) handle = m.sessionResumptionUpdate.newHandle;

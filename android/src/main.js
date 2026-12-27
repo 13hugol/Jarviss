@@ -278,9 +278,41 @@ function finalizeChat(who = null, segId = null) {
 }
 
 let assistantSpeakingUntil = 0;
+let headsetConnected = false;
+let audioRoute = 'speaker';
+let audioRouteTimer = null;
+let echoGain = null; // Adaptive speaker->mic bleed coupling (inspired by PC audiogate.mjs)
+let speakerPeakRms = 0;
+let speakerRmsAt = 0;
+let bargeFrames = 0;
+
+function sampleRmsB64(pcmB64) {
+  try {
+    const bytes = unb64(pcmB64);
+    const n = Math.floor(bytes.length / 2);
+    if (!n) return 0;
+    const step = Math.max(1, Math.floor(n / 128));
+    const v = new DataView(bytes.buffer, bytes.byteOffset, n * 2);
+    let sum = 0, cnt = 0;
+    for (let i = 0; i < n; i += step) { const x = v.getInt16(i * 2, true) / 0x7fff; sum += x * x; cnt++; }
+    return cnt ? Math.sqrt(sum / cnt) : 0;
+  } catch { return 0; }
+}
+
+async function refreshAudioRoute() {
+  if (!native) return;
+  try {
+    const r = await Device.audioOutputInfo();
+    headsetConnected = !!r?.headset;
+    audioRoute = r?.route || 'speaker';
+  } catch {}
+}
 
 function stopPlayback() {
   assistantSpeakingUntil = 0;
+  echoGain = null;
+  speakerPeakRms = 0;
+  bargeFrames = 0;
   if (native) Device.stopAudio().catch(() => {});
   for (const s of audioSources) { try { s.stop(); } catch {} }
   audioSources.clear();
@@ -290,7 +322,12 @@ function stopPlayback() {
 function playPcm(pcmB64, rate = OUT_RATE) {
   const approxBytes = Math.floor((pcmB64.length * 3) / 4);
   const durMs = Math.max(0, (approxBytes / 2 / rate) * 1000);
-  assistantSpeakingUntil = Math.max(Date.now(), assistantSpeakingUntil) + durMs;
+  const now = Date.now();
+  assistantSpeakingUntil = Math.max(now, assistantSpeakingUntil) + durMs;
+  const rms = sampleRmsB64(pcmB64);
+  if (now - speakerRmsAt > 350 || rms > speakerPeakRms) speakerPeakRms = rms;
+  else speakerPeakRms = speakerPeakRms * 0.7 + rms * 0.3;
+  speakerRmsAt = now;
   if (native) {
     // Native Android AudioTrack (USAGE_ASSISTANT + MAY_DUCK, MODE_NORMAL) plays clearly even when backgrounded.
     Device.playPcm({ data: pcmB64, rate }).catch(() => {});
@@ -461,7 +498,12 @@ async function startMic() {
       ? { echoCancellation: false, noiseSuppression: true, autoGainControl: true }
       : { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
   });
-  if (native) Device.setAssistantAudioMode().catch(() => {});
+  if (native) {
+    Device.setAssistantAudioMode().catch(() => {});
+    refreshAudioRoute();
+    clearInterval(audioRouteTimer);
+    audioRouteTimer = setInterval(refreshAudioRoute, 3000);
+  }
   inCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: IN_RATE });
   await inCtx.resume();
   const src = inCtx.createMediaStreamSource(micStream);
@@ -491,12 +533,41 @@ async function startMic() {
     }
     if (muted || !engine.isOpen) return;
     const isDuplex = isDuplexModel(engine.activeModel || data.config.liveModel);
-    // While Jarvis speaks on the phone loudspeaker (no hardware AEC in MODE_NORMAL Assistant mode),
-    // forward clean silence instead of loudspeaker bleed so Jarvis never hears its own voice.
-    // The moment playback finishes (+400 ms room tail), the mic is 100% open again with zero dropped speech.
-    if (native && now < assistantSpeakingUntil + 400) {
-      if (!isDuplex) engine.pushAudio(reusableSilentBuf);
-      return;
+    const speakingNow = native && now < assistantSpeakingUntil + 350;
+    if (speakingNow && !headsetConnected) {
+      // Adaptive echo gate + local barge-in (PC audiogate parity, zero Samsung Call Mode):
+      // Learn how loudly Jarvis's loudspeaker bleeds into the mic, mute echo to pure zeros,
+      // and when your voice rises clearly above echo for 2 frames (~110 ms), barge in instantly!
+      const ref = now - speakerRmsAt <= 450 ? speakerPeakRms : 0;
+      const allowBarge = data.config.bargeIn !== false;
+      if (ref >= 0.004) {
+        if (echoGain === null) echoGain = 1.4;
+        const ratio = rms / ref;
+        const bargeBar = Math.max(0.055, echoGain * ref * 1.45);
+        if (allowBarge && rms >= bargeBar) {
+          bargeFrames++;
+          if (bargeFrames >= 2) {
+            stopPlayback();
+            setStatus(`Listening · ${modelLabel()}`, 'listening');
+            // Fall through and stream the user's interrupting speech immediately!
+          } else {
+            if (!isDuplex) engine.pushAudio(reusableSilentBuf);
+            return;
+          }
+        } else {
+          bargeFrames = 0;
+          echoGain = Math.max(0.05, Math.min(3.0, echoGain + (ratio - echoGain) * (ratio < echoGain ? 0.3 : 0.12)));
+          if (!isDuplex) engine.pushAudio(reusableSilentBuf);
+          return;
+        }
+      } else if (rms < 0.045 || !allowBarge) {
+        bargeFrames = 0;
+        if (!isDuplex) engine.pushAudio(reusableSilentBuf);
+        return;
+      }
+    } else {
+      echoGain = null;
+      bargeFrames = 0;
     }
     // Gentle noise-gate scale: normal arm's-length phone speech is rms 0.008–0.025 (micLevel 3–10).
     const gate = (Number(data.config.noiseGate) || 0) * 0.12;
@@ -601,6 +672,7 @@ async function startScreen() {
 }
 
 function teardownMedia() {
+  clearInterval(audioRouteTimer); audioRouteTimer = null;
   if (native) {
     Device.stopCallService().catch(() => {});
     if (data.config.backgroundWake) Device.resumeWakeService().catch(() => {});
@@ -1360,8 +1432,13 @@ function renderSpeaking() {
         if (c.screen) await startScreen().catch(() => { c.screen = false; }); else stopScreen();
         renderSpeaking();
       }, 'scr'),
-      toggleRow('Proactive video', supportsProactiveVideo(c.liveModel) ? 'May speak up briefly when camera or screen changes.' : 'Best on Gemini 4 Live.', c.proactiveVideo, () => {
-        c.proactiveVideo = !c.proactiveVideo; scheduleSave(); renderSpeaking();
+      toggleRow('Barge-in', headsetConnected ? `Full-duplex (${audioRoute}) — talk over Jarvis anytime.` : 'Loudspeaker adaptive echo-gated cut-in (keeps Assistant Mode).', c.bargeIn !== false, () => {
+        c.bargeIn = c.bargeIn === false; scheduleSave(); renderSpeaking();
+      }, 'barge'),
+      toggleRow('Proactive video', supportsProactiveVideo(c.liveModel) ? 'Speaks briefly on meaningful screen or camera changes (high detail on Gemini 4 Live).' : 'Turn on screen/camera; best on Gemini 4 Live.', c.proactiveVideo, () => {
+        c.proactiveVideo = !c.proactiveVideo; scheduleSave();
+        if (engine.isActive && engine.mode === 'bidi') { hangUpCall(); setTimeout(() => startCall(), 150); }
+        renderSpeaking();
       }, 'proactive'),
     ),
   );

@@ -20,10 +20,18 @@ export const TOOL_DEFS = [
   def('phone_open_app', 'Open an app by package name or app name.', { package: str, name: str }),
   def('phone_current_app', 'Report the foreground app name and package.', {}),
   def('phone_read_screen', 'Read indexed interactive controls and visible text on screen (PC read_window parity).', { structured: bool }),
-  def('phone_tap_index', 'Tap a control by its index number from phone_read_screen.', { index: num }, ['index']),
-  def('phone_tap_text', 'Tap the on-screen control matching visible text.', { text: str }, ['text']),
-  def('phone_long_press', 'Long press a control by text or coordinates (0-1000).', { text: str, x: num, y: num }, [], { duplex: false }),
-  def('phone_type', 'Type text into the focused/first editable field (optionally clear or press enter).', { text: str, clear: bool, enter: bool }),
+  def('phone_tap_index', 'Tap a control by index from phone_read_screen (re-resolves live node semantically, then verified gesture fallback).', { index: num }, ['index']),
+  def('phone_tap_text', 'Smart-tap a control by fuzzy text/hint/viewId across all dialogs/sheets/IME. Supports scrollToFind, role, occurrence.', { text: str, role: str, occurrence: num, scrollToFind: bool, maxScrolls: num }, ['text']),
+  def('phone_long_press', 'Long press a control by text or coordinates (0-1000).', { text: str, x: num, y: num, durationMs: num }, [], { duplex: false }),
+  def('phone_type', 'Type text into a target field (label/hint/index) or focused field with paste fallback, optional clear, and enter/submit.', { text: str, target: str, index: num, clear: bool, enter: bool }),
+  def('phone_wait_for', 'Wait until visible text appears (or gone:true disappears) on screen, up to timeoutMs (default 6000).', { text: str, gone: bool, timeoutMs: num }, ['text']),
+  def('phone_workflow', 'Run a multi-step phone workflow atomically in ONE call (max 25 steps) or replay/save a named workflow. Step actions: open_app{name|package}, tap{text|index|x,y,role,occurrence,scrollToFind,optional}, long_press{text|x,y}, type{text,target,index,clear,enter}, scroll{direction,count}, swipe{x1,y1,x2,y2}, key{key}, wait{ms}, wait_for{text,gone,timeoutMs}, assert_text{text,gone}, open_url{url}, open_settings{panel}, read{structured}. Returns step log + fresh screen snapshot.', {
+    steps: { type: 'array', items: { type: 'object' } },
+    saved: str,
+    saveAs: str,
+    stopOnError: bool,
+    readAfter: bool,
+  }),
   def('phone_tap_position', 'Tap screen coordinates (0-1000 x, y). Last resort.', { x: num, y: num }, ['x', 'y'], { duplex: false }),
   def('phone_scroll', 'Scroll the current screen up, down, left, or right.', { direction: { type: 'string', enum: ['up', 'down', 'left', 'right'] } }, ['direction']),
   def('phone_swipe', 'Swipe from (x1,y1) to (x2,y2) in 0-1000 coordinates.', { x1: num, y1: num, x2: num, y2: num, durationMs: num }, [], { duplex: false }),
@@ -241,28 +249,93 @@ export function createToolExecutor({ Device, native, backend, pushFrame, getVers
       }
       case 'phone_tap_index': {
         needNative('Tap by index');
-        await Device.tapIndex({ index: Math.round(Number(args.index)) });
-        return `Tapped #${args.index}.`;
+        const r = await Device.tapIndex({ index: Math.round(Number(args.index)) });
+        return r.detail || `Tapped #${args.index}.`;
       }
       case 'phone_tap_text': {
         needNative('Screen control');
-        await Device.tapText({ text: args.text });
-        backend.logActivity('did', `Tapped "${args.text}"`);
-        return `Tapped "${args.text}".`;
+        const r = await Device.tapText({
+          text: args.text,
+          ...(args.role ? { role: String(args.role) } : {}),
+          ...(args.occurrence ? { occurrence: Math.round(Number(args.occurrence)) } : {}),
+          scrollToFind: !!args.scrollToFind,
+          ...(args.maxScrolls ? { maxScrolls: Math.round(Number(args.maxScrolls)) } : {}),
+        });
+        backend.logActivity('did', r.detail || `Tapped "${args.text}"`);
+        return `${r.detail || `Tapped "${args.text}"`}${r.changed ? ' (screen changed)' : ''}`;
       }
       case 'phone_long_press': {
         needNative('Long press');
-        if (args.text) { await Device.longPressText({ text: args.text }); return `Long-pressed "${args.text}".`; }
-        await Device.longPressPosition({ x: Number(args.x), y: Number(args.y) });
+        const dur = args.durationMs ? { durationMs: Math.round(Number(args.durationMs)) } : {};
+        if (args.text) { await Device.longPressText({ text: args.text, ...dur }); return `Long-pressed "${args.text}".`; }
+        await Device.longPressPosition({ x: Number(args.x), y: Number(args.y), ...dur });
         return `Long-pressed at ${args.x},${args.y}.`;
       }
       case 'phone_type': {
         needNative('Typing into apps');
-        if (args.clear) { await Device.clearText(); if (!args.text) return 'Cleared field.'; }
-        if (args.text != null) await Device.typeText({ text: String(args.text) });
-        if (args.enter) await Device.pressEnter();
+        if (args.clear && args.text == null) {
+          await Device.clearText({ ...(args.target ? { target: String(args.target) } : {}), ...(args.index ? { index: Math.round(Number(args.index)) } : {}) });
+          return 'Cleared field.';
+        }
+        const r = await Device.typeText({
+          text: String(args.text ?? ''),
+          ...(args.target ? { target: String(args.target) } : {}),
+          ...(args.index ? { index: Math.round(Number(args.index)) } : {}),
+          clear: !!args.clear,
+          enter: !!args.enter,
+        });
         backend.logActivity('did', 'Typed text in app');
-        return args.enter ? 'Typed and pressed enter.' : 'Typed.';
+        return r.detail || (args.enter ? 'Typed and pressed enter.' : 'Typed.');
+      }
+      case 'phone_wait_for': {
+        needNative('Waiting for screen text');
+        const r = await Device.waitForText({
+          text: String(args.text || ''),
+          gone: !!args.gone,
+          timeoutMs: Number(args.timeoutMs) || 6000,
+        });
+        return r.detail || `Verified "${args.text}".`;
+      }
+      case 'phone_workflow': {
+        needNative('Multi-step workflow');
+        const guard = await checkScreenPrivacy();
+        if (guard.blocked) return guard.reason;
+        let steps = Array.isArray(args.steps) ? args.steps : null;
+        if (!steps?.length && args.saved) {
+          const q = String(args.saved).trim().toLowerCase();
+          const saved = backend.data().flows.find((f) => Array.isArray(f.workflowSteps) && (f.id === args.saved || String(f.title || '').toLowerCase() === q || String(f.title || '').toLowerCase().includes(q)));
+          if (!saved) throw new Error(`No saved workflow matching "${args.saved}".`);
+          steps = saved.workflowSteps;
+        }
+        if (!steps?.length) throw new Error('phone_workflow needs steps (or saved workflow name).');
+        const saveAs = typeof args.saveAs === 'string' ? args.saveAs.trim() : '';
+        if (saveAs && looksSecret(JSON.stringify(steps))) throw new Error('Refused to save a workflow containing a secret.');
+        const res = await Device.runWorkflow({
+          steps,
+          stopOnError: args.stopOnError !== false,
+          readAfter: args.readAfter !== false,
+        });
+        if (saveAs && res.ok) {
+          const labelList = steps.map((s) => `${s.action}${s.name || s.text || s.target || s.panel ? `(${s.name || s.text || s.target || s.panel})` : ''}`).join(' | ');
+          const existing = backend.data().flows.find((f) => String(f.title || '').toLowerCase() === saveAs.toLowerCase());
+          if (existing) {
+            existing.workflowSteps = steps;
+            existing.text = `Saved phone workflow: ${saveAs}`;
+            existing.steps = steps.map((s) => `${s.action}${s.text || s.name || s.target ? ` ${s.text || s.name || s.target}` : ''}`);
+            existing.updatedAt = Date.now();
+            backend.commit();
+          } else {
+            const added = backend.flows.add({ title: saveAs, text: `Saved phone workflow: ${saveAs}`, status: 'done', steps: labelList, mode: 'workflow' });
+            added.workflowSteps = steps;
+            backend.commit();
+          }
+        }
+        backend.logActivity('did', `Workflow ${res.completed}/${res.total} (${res.elapsedMs}ms)`);
+        const lines = (res.results || []).map((r) => `${r.step}. ${r.action}: ${r.skipped ? 'skipped' : r.ok ? 'ok' : 'FAIL'} - ${r.detail} (${r.ms}ms)`);
+        const head = res.ok
+          ? `Workflow done (${res.completed}/${res.total} in ${res.elapsedMs}ms)${saveAs ? `, saved as "${saveAs}"` : ''}.`
+          : `Workflow stopped at step ${res.failedStep}/${res.total} (${res.completed} ok, ${res.elapsedMs}ms).`;
+        return clip(`${head}\n${lines.join('\n')}${res.screen ? `\n\nScreen now:\n${res.screen}` : ''}`, 6000);
       }
       case 'phone_tap_position': {
         needNative('Screen control');
