@@ -38,7 +38,14 @@ repositories {
     }
 }
 
+configurations {
+    aec3Aar {
+        transitive = false
+    }
+}
+
 dependencies {
+    aec3Aar 'cn.enaium.webrtc.aec3:webrtc-aec3-kmp-android:1.0.3@aar'
     implementation fileTree(include: ['*.jar'], dir: 'libs')
     implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
     implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
@@ -49,6 +56,24 @@ dependencies {
     androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
     implementation project(':capacitor-cordova-android-plugins')
 }
+
+// Extract only libwebrtc_aec3_jni.so from Maven Central's standalone WebRTC AEC3 AAR
+// so we keep Kotlin 1.9 / compileSdk 35 and avoid committing native binaries to git.
+def aec3JniOutDir = layout.buildDirectory.dir("generated/aec3JniLibs")
+def extractAec3Jni = tasks.register("extractAec3Jni", Copy) {
+    from({ zipTree(configurations.aec3Aar.singleFile) }) {
+        include 'jni/arm64-v8a/libwebrtc_aec3_jni.so'
+        include 'jni/armeabi-v7a/libwebrtc_aec3_jni.so'
+        include 'jni/x86_64/libwebrtc_aec3_jni.so'
+        eachFile { fcp ->
+            fcp.relativePath = new RelativePath(true, *fcp.relativePath.segments.drop(1))
+        }
+        includeEmptyDirs = false
+    }
+    into aec3JniOutDir
+}
+android.sourceSets.main.jniLibs.srcDir(aec3JniOutDir)
+tasks.named("preBuild").configure { dependsOn(extractAec3Jni) }
 
 apply from: 'capacitor.build.gradle'
 

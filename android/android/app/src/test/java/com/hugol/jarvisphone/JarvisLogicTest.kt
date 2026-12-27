@@ -103,4 +103,19 @@ class JarvisLogicTest {
         assertEquals("Regular text", JarvisLogic.pickNotificationText("Regular text", " "))
         assertEquals("", JarvisLogic.pickNotificationText(null, null))
     }
+
+    @Test
+    fun resamplePcm16To16kPreservesLengthAndRange() {
+        val pcm24k = ByteArray(48 * 2) // 2 ms at 24 kHz -> 32 samples at 16 kHz
+        for (i in 0 until 48) {
+            val v = (i * 200).toShort()
+            pcm24k[i * 2] = (v.toInt() and 0xff).toByte()
+            pcm24k[i * 2 + 1] = ((v.toInt() ushr 8) and 0xff).toByte()
+        }
+        val out = JarvisLogic.resamplePcm16To16kFloats(pcm24k, 0, pcm24k.size, 24_000)
+        assertEquals(32, out.size)
+        assertEquals(0f, out[0], 0.1f)
+        assertTrue(out.last() > 8000f)
+        assertEquals(0, JarvisLogic.resamplePcm16To16kFloats(ByteArray(0), 0, 0, 24_000).size)
+    }
 }

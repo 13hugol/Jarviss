@@ -281,23 +281,9 @@ let assistantSpeakingUntil = 0;
 let headsetConnected = false;
 let audioRoute = 'speaker';
 let audioRouteTimer = null;
-let echoGain = null; // Adaptive speaker->mic bleed coupling (inspired by PC audiogate.mjs)
-let speakerPeakRms = 0;
-let speakerRmsAt = 0;
-let bargeFrames = 0;
-
-function sampleRmsB64(pcmB64) {
-  try {
-    const bytes = unb64(pcmB64);
-    const n = Math.floor(bytes.length / 2);
-    if (!n) return 0;
-    const step = Math.max(1, Math.floor(n / 128));
-    const v = new DataView(bytes.buffer, bytes.byteOffset, n * 2);
-    let sum = 0, cnt = 0;
-    for (let i = 0; i < n; i += step) { const x = v.getInt16(i * 2, true) / 0x7fff; sum += x * x; cnt++; }
-    return cnt ? Math.sqrt(sum / cnt) : 0;
-  } catch { return 0; }
-}
+let nativeMicSub = null;
+let nativeAecLoaded = false;
+let nativeAecActive = false;
 
 async function refreshAudioRoute() {
   if (!native) return;
@@ -310,9 +296,6 @@ async function refreshAudioRoute() {
 
 function stopPlayback() {
   assistantSpeakingUntil = 0;
-  echoGain = null;
-  speakerPeakRms = 0;
-  bargeFrames = 0;
   if (native) Device.stopAudio().catch(() => {});
   for (const s of audioSources) { try { s.stop(); } catch {} }
   audioSources.clear();
@@ -322,12 +305,7 @@ function stopPlayback() {
 function playPcm(pcmB64, rate = OUT_RATE) {
   const approxBytes = Math.floor((pcmB64.length * 3) / 4);
   const durMs = Math.max(0, (approxBytes / 2 / rate) * 1000);
-  const now = Date.now();
-  assistantSpeakingUntil = Math.max(now, assistantSpeakingUntil) + durMs;
-  const rms = sampleRmsB64(pcmB64);
-  if (now - speakerRmsAt > 350 || rms > speakerPeakRms) speakerPeakRms = rms;
-  else speakerPeakRms = speakerPeakRms * 0.7 + rms * 0.3;
-  speakerRmsAt = now;
+  assistantSpeakingUntil = Math.max(Date.now(), assistantSpeakingUntil) + durMs;
   if (native) {
     // Native Android AudioTrack (USAGE_ASSISTANT + MAY_DUCK, MODE_NORMAL) plays clearly even when backgrounded.
     Device.playPcm({ data: pcmB64, rate }).catch(() => {});
@@ -492,18 +470,52 @@ function releaseWakeLock() {
 }
 
 async function startMic() {
-  // On native Android, skip browser echoCancellation so Chromium does NOT force Samsung into MODE_IN_COMMUNICATION (Call Mode).
-  micStream = await navigator.mediaDevices.getUserMedia({
-    audio: native
-      ? { echoCancellation: false, noiseSuppression: true, autoGainControl: true }
-      : { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-  });
   if (native) {
-    Device.setAssistantAudioMode().catch(() => {});
-    refreshAudioRoute();
+    // Google-style non-call full-duplex capture:
+    // Native AudioRecord(MIC, 16 kHz) + WebRTC AEC3 fed directly with AudioTrack(USAGE_ASSISTANT) render frames.
+    // Keeps AudioManager in MODE_NORMAL (zero Samsung Call Mode) while cancelling speaker echo mathematically.
+    await Device.setAssistantAudioMode().catch(() => {});
+    await refreshAudioRoute();
     clearInterval(audioRouteTimer);
     audioRouteTimer = setInterval(refreshAudioRoute, 3000);
+    reusableSilentBuf = new Uint8Array(640 * 2); // 40 ms @ 16 kHz PCM16
+    if (nativeMicSub) { try { await nativeMicSub.remove(); } catch {} nativeMicSub = null; }
+    nativeMicSub = await Device.addListener('micPcm', (ev) => {
+      if (!ev?.data) return;
+      const rms = Number(ev.rms) || 0;
+      nativeAecActive = !!ev.aecActive;
+      micLevel = Math.min(100, Math.round(rms * 380));
+      const now = Date.now();
+      if (!document.hidden && activePage === 'listening' && now - lastMicBarAt >= 100) {
+        lastMicBarAt = now;
+        updateMicBar();
+      }
+      if (muted || !engine.isOpen) return;
+      const isDuplex = isDuplexModel(engine.activeModel || data.config.liveModel);
+      const speaking = !!ev.speaking || now < assistantSpeakingUntil + 250;
+      // If user disabled barge-in, or on rare devices where native AEC3 .so couldn't load, mute loudspeaker bleed cleanly.
+      if (speaking && (data.config.bargeIn === false || (!headsetConnected && !nativeAecActive))) {
+        if (!isDuplex) engine.pushAudio(reusableSilentBuf);
+        return;
+      }
+      // Optional gentle user noise gate (default 0 = off, let WebRTC AEC3 + Gemini's neural VAD handle turns).
+      const gate = (Number(data.config.noiseGate) || 0) * 0.12;
+      if (gate > 0 && micLevel < gate) {
+        if (!isDuplex) engine.pushAudio(reusableSilentBuf);
+        return;
+      }
+      lastVoiceAt = now;
+      engine.pushAudioB64(ev.data, 1280);
+    });
+    const st = await Device.startAudioCapture();
+    nativeAecLoaded = !!st?.aecLoaded;
+    nativeAecActive = !!st?.aecActive;
+    lastVoiceAt = Date.now();
+    return;
   }
+  micStream = await navigator.mediaDevices.getUserMedia({
+    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+  });
   inCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: IN_RATE });
   await inCtx.resume();
   const src = inCtx.createMediaStreamSource(micStream);
@@ -533,46 +545,8 @@ async function startMic() {
     }
     if (muted || !engine.isOpen) return;
     const isDuplex = isDuplexModel(engine.activeModel || data.config.liveModel);
-    const speakingNow = native && now < assistantSpeakingUntil + 350;
-    if (speakingNow && !headsetConnected) {
-      // Adaptive echo gate + local barge-in (PC audiogate parity, zero Samsung Call Mode):
-      // Learn how loudly Jarvis's loudspeaker bleeds into the mic, mute echo to pure zeros,
-      // and when your voice rises clearly above echo for 2 frames (~110 ms), barge in instantly!
-      const ref = now - speakerRmsAt <= 450 ? speakerPeakRms : 0;
-      const allowBarge = data.config.bargeIn !== false;
-      if (ref >= 0.004) {
-        if (echoGain === null) echoGain = 1.4;
-        const ratio = rms / ref;
-        const bargeBar = Math.max(0.055, echoGain * ref * 1.45);
-        if (allowBarge && rms >= bargeBar) {
-          bargeFrames++;
-          if (bargeFrames >= 2) {
-            stopPlayback();
-            setStatus(`Listening · ${modelLabel()}`, 'listening');
-            // Fall through and stream the user's interrupting speech immediately!
-          } else {
-            if (!isDuplex) engine.pushAudio(reusableSilentBuf);
-            return;
-          }
-        } else {
-          bargeFrames = 0;
-          echoGain = Math.max(0.05, Math.min(3.0, echoGain + (ratio - echoGain) * (ratio < echoGain ? 0.3 : 0.12)));
-          if (!isDuplex) engine.pushAudio(reusableSilentBuf);
-          return;
-        }
-      } else if (rms < 0.045 || !allowBarge) {
-        bargeFrames = 0;
-        if (!isDuplex) engine.pushAudio(reusableSilentBuf);
-        return;
-      }
-    } else {
-      echoGain = null;
-      bargeFrames = 0;
-    }
     // Gentle noise-gate scale: normal arm's-length phone speech is rms 0.008–0.025 (micLevel 3–10).
     const gate = (Number(data.config.noiseGate) || 0) * 0.12;
-    // Continuous PCM streaming: when below the optional gate, ALWAYS send zeroed silence (never drop frames)
-    // so Gemini's server-side VAD detects end-of-speech instantly and never stalls on "Thinking…".
     if (gate > 0 && micLevel < gate) {
       if (!isDuplex) engine.pushAudio(reusableSilentBuf);
       return;
@@ -673,7 +647,10 @@ async function startScreen() {
 
 function teardownMedia() {
   clearInterval(audioRouteTimer); audioRouteTimer = null;
+  if (nativeMicSub) { try { nativeMicSub.remove(); } catch {} nativeMicSub = null; }
+  nativeAecActive = false;
   if (native) {
+    Device.stopAudioCapture().catch(() => {});
     Device.stopCallService().catch(() => {});
     if (data.config.backgroundWake) Device.resumeWakeService().catch(() => {});
   }
@@ -1432,7 +1409,7 @@ function renderSpeaking() {
         if (c.screen) await startScreen().catch(() => { c.screen = false; }); else stopScreen();
         renderSpeaking();
       }, 'scr'),
-      toggleRow('Barge-in', headsetConnected ? `Full-duplex (${audioRoute}) — talk over Jarvis anytime.` : 'Loudspeaker adaptive echo-gated cut-in (keeps Assistant Mode).', c.bargeIn !== false, () => {
+      toggleRow('Barge-in', headsetConnected ? `Full-duplex (${audioRoute}) — WebRTC AEC3 bypassed for pure earbud audio.` : nativeAecLoaded || native ? 'Real WebRTC AEC3 on speakerphone (keeps Assistant Mode — no Call Mode).' : 'Loudspeaker echo cancellation while speaking.', c.bargeIn !== false, () => {
         c.bargeIn = c.bargeIn === false; scheduleSave(); renderSpeaking();
       }, 'barge'),
       toggleRow('Proactive video', supportsProactiveVideo(c.liveModel) ? 'Speaks briefly on meaningful screen or camera changes (high detail on Gemini 4 Live).' : 'Turn on screen/camera; best on Gemini 4 Live.', c.proactiveVideo, () => {

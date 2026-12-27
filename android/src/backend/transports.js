@@ -562,6 +562,16 @@ export function createEngine({ backend, execTool, getKey, getVersion, onEvent })
     } catch {}
   }
 
+  function pushAudioB64(data, byteLen = 1280) {
+    if (stopped || !session || !data) return;
+    meter.noteAudioIn(new Uint8Array(byteLen));
+    lastAudioAt = Date.now();
+    try {
+      if (mode === 'interactions') session.send({ event_type: 'input.audio.append', data });
+      else session.sendRealtimeInput({ audio: { data, mimeType: `audio/pcm;rate=${IN_RATE}` } });
+    } catch {}
+  }
+
   function pushFrame(data, mimeType = 'image/jpeg') {
     if (stopped || !session || !data) return;
     meter.noteFrame();
@@ -654,6 +664,7 @@ export function createEngine({ backend, execTool, getKey, getVersion, onEvent })
     startLive,
     hangUp,
     pushAudio,
+    pushAudioB64,
     pushFrame,
     sendLiveText,
     sendClassic,

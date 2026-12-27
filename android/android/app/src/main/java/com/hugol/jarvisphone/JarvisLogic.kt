@@ -197,4 +197,31 @@ object JarvisLogic {
         val b = bigText?.trim().orEmpty()
         return if (b.length > t.length) b else t
     }
+
+    /** Resamples little-endian PCM16 mono bytes from [srcRate] to 16 kHz floats in int16 range (-32768f..32767f) for WebRTC AEC3. */
+    fun resamplePcm16To16kFloats(pcm: ByteArray, offset: Int, length: Int, srcRate: Int): FloatArray {
+        val safeLen = length.coerceAtMost((pcm.size - offset).coerceAtLeast(0))
+        val inSamples = safeLen / 2
+        if (inSamples <= 0 || srcRate <= 0) return FloatArray(0)
+        fun sampleAt(idx: Int): Float {
+            val i = idx.coerceIn(0, inSamples - 1)
+            val bi = offset + i * 2
+            val lo = pcm[bi].toInt() and 0xff
+            val hi = pcm[bi + 1].toInt()
+            return ((hi shl 8) or lo).toShort().toFloat()
+        }
+        if (srcRate == 16_000) {
+            return FloatArray(inSamples) { sampleAt(it) }
+        }
+        val ratio = srcRate.toDouble() / 16_000.0
+        val outLen = maxOf(1, (inSamples / ratio).toInt())
+        return FloatArray(outLen) { o ->
+            val pos = o * ratio
+            val i0 = pos.toInt()
+            val frac = (pos - i0).toFloat()
+            val s0 = sampleAt(i0)
+            val s1 = sampleAt(i0 + 1)
+            s0 + (s1 - s0) * frac
+        }
+    }
 }
