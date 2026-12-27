@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="live_call"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_live">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.hugol.jarvisphone"
+            android:targetClass="com.hugol.jarvisphone.MainActivity">
+            <extra android:name="jarvis_action" android:value="live" />
+        </intent>
+    </shortcut>
+    <shortcut
+        android:shortcutId="float_orb"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_float">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.hugol.jarvisphone"
+            android:targetClass="com.hugol.jarvisphone.MainActivity">
+            <extra android:name="jarvis_action" android:value="overlay" />
+        </intent>
+    </shortcut>
+    <shortcut
+        android:shortcutId="abilities"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_controls">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.hugol.jarvisphone"
+            android:targetClass="com.hugol.jarvisphone.MainActivity">
+            <extra android:name="jarvis_action" android:value="abilities" />
+        </intent>
+    </shortcut>
+</shortcuts>

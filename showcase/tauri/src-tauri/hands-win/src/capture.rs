@@ -21,12 +21,17 @@ pub struct Shot {
 
 /// Draws into a fresh top-down 32-bit bitmap and hands back its pixels (BGRA turned into RGBA, opaque).
 fn with_bitmap(w: i32, h: i32, draw: impl FnOnce(HDC) -> bool) -> Option<Shot> {
-    if w <= 0 || h <= 0 {
-        return None;
-    }
+    let n = (w > 0 && h > 0).then(|| (w as usize).checked_mul(h as usize)?.checked_mul(4))??;
     unsafe {
         let screen = GetDC(None);
+        if screen.0.is_null() {
+            return None;
+        }
         let mem = CreateCompatibleDC(Some(screen));
+        if mem.0.is_null() {
+            ReleaseDC(None, screen);
+            return None;
+        }
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -45,22 +50,25 @@ fn with_bitmap(w: i32, h: i32, draw: impl FnOnce(HDC) -> bool) -> Option<Shot> {
             ReleaseDC(None, screen);
             return None;
         };
-        let old = SelectObject(mem, bmp.into());
-        let ok = draw(mem);
-        let n = (w * h * 4) as usize;
-        let mut rgba = std::slice::from_raw_parts(bits as *const u8, n).to_vec();
-        SelectObject(mem, old);
+        let out = if !bits.is_null() {
+            let old = SelectObject(mem, bmp.into());
+            let ok = draw(mem);
+            let mut rgba = ok.then(|| std::slice::from_raw_parts(bits as *const u8, n).to_vec());
+            SelectObject(mem, old);
+            if let Some(px) = rgba.as_mut() {
+                for p in px.chunks_exact_mut(4) {
+                    p.swap(0, 2);
+                    p[3] = 255;
+                }
+            }
+            rgba.map(|rgba| Shot { w: w as usize, h: h as usize, rgba })
+        } else {
+            None
+        };
         let _ = DeleteObject(bmp.into());
         let _ = DeleteDC(mem);
         ReleaseDC(None, screen);
-        if !ok {
-            return None;
-        }
-        for p in rgba.chunks_exact_mut(4) {
-            p.swap(0, 2);
-            p[3] = 255;
-        }
-        Some(Shot { w: w as usize, h: h as usize, rgba })
+        out
     }
 }
 
@@ -69,6 +77,9 @@ pub fn grab_screen(r: RECT) -> Option<Shot> {
     let (w, h) = (r.right - r.left, r.bottom - r.top);
     with_bitmap(w, h, |mem| unsafe {
         let screen = GetDC(None);
+        if screen.0.is_null() {
+            return false;
+        }
         let ok = BitBlt(mem, 0, 0, w, h, Some(screen), r.left, r.top, SRCCOPY | CAPTUREBLT).is_ok();
         ReleaseDC(None, screen);
         ok
@@ -90,7 +101,7 @@ pub fn grab_window(h: HWND) -> Option<(Shot, RECT)> {
     let (wr, fr) = (window_rect_px(h), frame_px(h));
     let full = with_bitmap(wr.right - wr.left, wr.bottom - wr.top, |mem| unsafe { PrintWindow(h, mem, PRINT_WINDOW_FLAGS(2)).as_bool() });
     if let Some(full) = full {
-        let s = crop(&full, (fr.left - wr.left).max(0) as usize, (fr.top - wr.top).max(0) as usize, (fr.right - fr.left) as usize, (fr.bottom - fr.top) as usize);
+        let s = crop(&full, (fr.left - wr.left).max(0) as usize, (fr.top - wr.top).max(0) as usize, (fr.right - fr.left).max(0) as usize, (fr.bottom - fr.top).max(0) as usize);
         let blank = s.rgba.chunks_exact(4).all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0);
         if s.w > 0 && s.h > 0 && !blank {
             return Some((s, fr));

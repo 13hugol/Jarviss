@@ -143,7 +143,8 @@ fn file_description(path: &str) -> Option<String> {
     let query = |sub: &str| -> Option<(*const u8, u32)> {
         let s = wide(sub);
         let (mut ptr, mut len) = (std::ptr::null_mut::<c_void>(), 0u32);
-        unsafe { VerQueryValueW(data.as_ptr() as *const c_void, PCWSTR(s.as_ptr()), &mut ptr, &mut len) }.as_bool().then_some((ptr as *const u8, len))
+        unsafe { VerQueryValueW(data.as_ptr() as *const c_void, PCWSTR(s.as_ptr()), &mut ptr, &mut len) }.as_bool().then_some(())?;
+        (!ptr.is_null()).then_some((ptr as *const u8, len))
     };
     let mut langs = vec![];
     if let Some((ptr, len)) = query("\\VarFileInfo\\Translation") {

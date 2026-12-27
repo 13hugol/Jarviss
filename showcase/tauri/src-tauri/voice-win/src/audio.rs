@@ -184,7 +184,7 @@ pub fn read_wav(path: &Path) -> Result<(Vec<f32>, u32), String> {
     let raw: Vec<f32> = match spec.sample_format {
         hound::SampleFormat::Float => r.samples::<f32>().map(|s| s.unwrap_or(0.0)).collect(),
         hound::SampleFormat::Int => {
-            let scale = (1i64 << (spec.bits_per_sample - 1)) as f32;
+            let scale = (1i64 << (spec.bits_per_sample.clamp(1, 32) - 1)) as f32;
             r.samples::<i32>().map(|s| s.unwrap_or(0) as f32 / scale).collect()
         }
     };

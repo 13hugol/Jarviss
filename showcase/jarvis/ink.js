@@ -755,6 +755,60 @@
       }, { title: m.title || 'answer', live: () => !reduced() });
       c.more = () => hits.map((q) => ({ ...q, part: m.part }));
     },
+    // A custom panel (built on the fly, from draw or a saved extension): a heading, text, items, sources and a row of
+    // action buttons. Everything is data drawn by this card; no model-written code runs. Motion stops with reduced motion.
+    async custom(m) {
+      const HEAD = `800 22px ${DOTO}`, srcs = loadIcons(m.sources), acts = (m.actions ?? []).slice(0, 4);
+      const btn = acts.map((a) => ({ a, w: Math.min(260, Math.max(76, Math.round(textW(a.label, CHIP(1)) + 28))) }));
+      const BTN_H = 26, BTN_STEP = 34;
+      const lay = (w) => {
+        const heads = m.heading ? wrapRows(m.heading, w - 40, HEAD) : [], rows = m.text ? wrapRows(m.text, w - 40, BODY) : [];
+        const items = (m.items ?? []).map((it) => wrapRows(it, w - 64, BODY));
+        const lines = []; let line = [], lw = 0;
+        for (const [i, q] of btn.entries()) {
+          if (line.length && lw + 8 + q.w > w - 40) { lines.push(line); line = []; lw = 0; }
+          const at = lw ? lw + 8 : 0; line.push({ ...q, i, x: at }); lw = at + q.w;
+        }
+        if (line.length) lines.push(line);
+        let y = 18;
+        const headY = y; y += heads.length ? heads.length * 26 + 12 : 0;
+        const textY = y; y += rows.length ? rows.length * 19 + (items.length || btn.length || srcs.length ? 10 : 0) : 0;
+        const itemYs = items.map((r) => { const at = y; y += r.length * 19 + 6; return at; });
+        if (items.length) y += 2;
+        const btnYs = lines.map(() => { const at = y + 4; y += BTN_STEP; return at; });
+        if (lines.length) y += 2;
+        const srcY = y + (srcs.length ? 14 : 0); if (srcs.length) y = srcY + 8;
+        return { w, heads, rows, items, lines, btnYs, itemYs, srcY, headY, textY, h: 26 + y + 12 };
+      };
+      let L = lay(340);
+      for (const wide of [440, 560]) if (L.h > maxCardH()) L = lay(wide);
+      const { w, heads, rows, items, lines, btnYs, itemYs, srcY, headY, textY, h } = L;
+      const dots = items.map(() => handLine([0, 0], [8, 0], { jitter: 0.3 }));
+      let hits = [];
+      const c = await card(m, w, h, function (b, l, t, x, y, age) {
+        heads.forEach((r, i) => typed(b, r, x + 20, y + headY + 18 + i * 26, HEAD, TEXT, (age - i * 0.25) / 0.6));
+        wrapped(b, rows, x + 20, y + textY + 6, 19, BODY, TEXT, (age - 0.15) / (0.4 + rows.join(' ').length * 0.012));
+        items.forEach((r, i) => {
+          const a = age - 0.35 - i * 0.15; if (a <= 0) return;
+          pen(b, l, this, dots[i].map(([px, py]) => [px + x + 24, py + y + itemYs[i] + 1]), clamp(a / 0.2, 0, 1), this.color, { key: 'k' + i, w: 2.4 });
+          if (!reduced() && a > 0.25) { const p = pulse(t, 2.4, i * 0.8); l.save(); l.globalAlpha *= 0.16 + 0.3 * p; l.strokeStyle = this.color; l.lineWidth = 1.2; l.beginPath(); l.arc(x + 28, y + itemYs[i] + 1, 6.5 + p * 2, 0, Math.PI * 2); l.stroke(); l.restore(); }
+          wrapped(b, r, x + 40, y + itemYs[i] + 6, 19, BODY, TEXT, a / 0.5);
+        });
+        hits = [];
+        lines.forEach((line, li) => line.forEach((q) => {
+          const a = age - 0.45 - li * 0.12; if (a <= 0) return;
+          const id = `a${q.i}`, bx = x + 20 + q.x, by = y + btnYs[li];
+          chip(b, bx, by, q.w, BTN_H, q.a.label, a, { color: this.color, hover: this.hoverId === id, down: now() - this.down < 0.15 && this.downId === id });
+          hits.push({ rect: [bx, by, q.w, BTN_H], kind: 'button', part: m.part, action: q.i, id });
+        }));
+        if (srcs.length) hits.push(...sourcesRow(b, srcs, x + 20, y + srcY, w - 40, age - 0.6, t));
+        // Live motion: a soft scan line travels down the panel once its content is in.
+        if (!reduced() && age > 0.5) { const u = clamp((age - 0.5) / 0.4, 0, 1), sy2 = y + 6 + ((t * 0.09) % 1) * (h - 44); b.save(); b.globalAlpha *= 0.1 * u; b.fillStyle = ACC; b.fillRect(x + 10, sy2, w - 20, 1); b.restore(); }
+      }, { title: m.title || 'panel', live: () => !reduced() });
+      if (acts.length) c.keep = true;
+      c.more = () => hits.map((q) => ({ ...q, part: m.part }));
+      sfx('pop');
+    },
     async note(m) {
       // All of it; a long note goes wider rather than very tall.
       const narrow = wrapRows(m.text, 210 - 28, `500 13px ${MONO}`), w = narrow.length > 12 ? 320 : 210;
@@ -2415,20 +2469,21 @@
   const setHover = (h) => {
     const m = h?.m ?? null;
     if (hovered && hovered !== m) { hovered.hover = false; hovered.hoverClose = false; hovered.hoverFull = false; hovered.hoverSave = false; hovered.hoverPin = false; hovered.hoverGrip = false; hovered.hoverId = null; hovered.setHover?.(false); }
-    if (m) { m.hover = h.kind === 'button' || h.kind === 'link' || h.kind === 'clearall'; m.hoverClose = h.kind === 'close'; m.hoverFull = h.kind === 'full'; m.hoverSave = h.kind === 'save'; m.hoverPin = h.kind === 'pin'; m.hoverGrip = h.kind === 'resize'; m.hoverId = h.kind === 'tick' || h.kind === 'pick' ? h.id : null; m.setHover?.(h.kind === 'button'); }
+    if (m) { m.hover = h.kind === 'button' || h.kind === 'link' || h.kind === 'clearall'; m.hoverClose = h.kind === 'close'; m.hoverFull = h.kind === 'full'; m.hoverSave = h.kind === 'save'; m.hoverPin = h.kind === 'pin'; m.hoverGrip = h.kind === 'resize'; m.hoverId = h.kind === 'tick' || h.kind === 'pick' || (h.kind === 'button' && h.id != null) ? h.id : null; m.setHover?.(h.kind === 'button'); }
     if (hovered !== m || m) touch(0.2);
     hovered = m;
     document.documentElement.style.cursor = h && (h.kind === 'button' || h.kind === 'close' || h.kind === 'full' || h.kind === 'save' || h.kind === 'pin' || h.kind === 'link' || h.kind === 'clearall' || h.kind === 'tick' || h.kind === 'pick') ? 'pointer' : h?.kind === 'drag' ? 'grab' : h?.kind === 'resize' ? 'nwse-resize' : 'default';
   };
   const ours = (e) => !!hitAt(e.clientX, e.clientY) || !!drag || !!sizing;
   addEventListener('pointerdown', (e) => {
+    if (R.screenPen?.active()) return;
     const h = hitAt(e.clientX, e.clientY);
     if (!h) return;
     e.stopPropagation(); e.preventDefault();
     if (h.kind === 'pin') { pinPart(h.part, !h.m.pinned); return; }
     if (h.kind === 'close') { sfx('tick'); if (!h.m.local) R.ink.send?.({ type: 'ink_closed', part: h.part }); fadeOut(partMarks(h.part)); }
     else if (h.kind === 'tick') { sfx(h.done ? 'tick' : 'pip'); REM.until = Math.max(REM.until, now() + 4); R.ink.send?.({ type: 'list_toggle', id: h.id }); }
-    else if (h.kind === 'button') { h.m.down = now(); h.m.press?.(); sfx('pip'); touch(0.3); R.ink.send?.({ type: 'ink_action', part: h.part }); }
+    else if (h.kind === 'button') { h.m.down = now(); h.m.downId = h.id ?? null; h.m.press?.(); sfx('pip'); touch(0.3); R.ink.send?.({ type: 'ink_action', part: h.part, ...(h.action != null ? { action: h.action } : {}) }); }
     else if (h.kind === 'link') { sfx('pip'); R.ink.send?.({ type: 'open_link', url: h.url }); }
     else if (h.kind === 'pick') { h.m.pick?.(h.id); touch(1); }
     else if (h.kind === 'clearall') clearEverything();
@@ -2445,6 +2500,7 @@
     else if (h.kind === 'drag' || h.kind === 'card') { drag = { part: h.part, x: e.clientX, y: e.clientY, ms: partMarks(h.part), start: partMarks(h.part).map((m) => [m.dx, m.dy]) }; sfx('grab'); touch(); }
   }, true);
   addEventListener('pointermove', (e) => {
+    if (R.screenPen?.active()) { drag = sizing = null; return; }
     if (drag) { const dx = e.clientX - drag.x, dy = e.clientY - drag.y; drag.ms.forEach((m, i) => { m.dx = drag.start[i][0] + dx; m.dy = drag.start[i][1] + dy; }); touch(0.2); return; }
     // Resizing: the corner follows the pointer, keeping the card's shape (it zooms from its top left).
     if (sizing) {
@@ -2456,6 +2512,7 @@
   }, true);
   addEventListener('pointerup', (e) => { if (drag || sizing) { drag = null; sizing = null; e.stopPropagation(); touch(0.2); } }, true);
   addEventListener('wheel', (e) => {
+    if (R.screenPen?.active()) return;
     if (!ours(e)) return;
     e.stopPropagation();
     // Over a card too tall for the screen: scroll its insides.

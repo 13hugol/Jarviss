@@ -343,10 +343,18 @@ mod imp {
 
     /// What's on screen in a physical-pixel rect, as RGBA.
     fn grab(x: i32, y: i32, w: i32, h: i32) -> Option<Vec<u8>> {
+        let n = (w > 0 && h > 0).then(|| (w as usize).checked_mul(h as usize)?.checked_mul(4))??;
         // SAFETY: a memory DC and a top-down 32-bit DIB of w×h, read once BitBlt has filled it, then freed.
         unsafe {
             let screen = GetDC(std::ptr::null_mut());
+            if screen.is_null() {
+                return None;
+            }
             let mem = CreateCompatibleDC(screen);
+            if mem.is_null() {
+                ReleaseDC(std::ptr::null_mut(), screen);
+                return None;
+            }
             let mut bmi: BITMAPINFO = std::mem::zeroed();
             bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
             bmi.bmiHeader.biWidth = w;
@@ -360,7 +368,7 @@ mod imp {
             if !bmp.is_null() && !bits.is_null() {
                 let old = SelectObject(mem, bmp);
                 if BitBlt(mem, 0, 0, w, h, screen, x, y, SRCCOPY | CAPTUREBLT) != 0 {
-                    let mut px = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize).to_vec();
+                    let mut px = std::slice::from_raw_parts(bits as *const u8, n).to_vec();
                     for p in px.chunks_exact_mut(4) {
                         p.swap(0, 2);
                         p[3] = 255;
@@ -368,6 +376,8 @@ mod imp {
                     out = Some(px);
                 }
                 SelectObject(mem, old);
+            }
+            if !bmp.is_null() {
                 DeleteObject(bmp);
             }
             DeleteDC(mem);

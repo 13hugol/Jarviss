@@ -252,7 +252,7 @@ for (const { skipAllow, answer, runs, asks } of [
   assert.equal(brain.quiet(), true);
   s.server({ serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: 'AQID' } }] } } });
   assert.equal(brain.quiet(), false, 'speaking is not quiet');
-  brain.news('Agent "docs" finished.');
+  assert.equal(brain.news('Agent "docs" finished.'), true, 'the unified model takes text turns');
   assert.deepEqual(notes(), []);
   s.server({ serverContent: { turnComplete: true } });
   assert.deepEqual(notes(), ['Agent "docs" finished.'], 'sent once she stops talking');
@@ -391,9 +391,14 @@ for (const { skipAllow, answer, runs, asks } of [
   assert.equal(fr.scheduling, undefined);
   assert.ok(out.some((e) => e.type === 'tool' && e.name === 'web_search'));
   assert.ok(out.some((e) => e.type === 'toolEnd' && e.name === 'web_search' && e.ok));
-  brain.news('background news');
-  await new Promise((r) => setTimeout(r, 20));
-  assert.ok(!c.sent.some((e) => e.event_type === 'input'), 'no mid-session text input on the Interactions API');
+  assert.equal(brain.news('background news'), true, 'Gemini Live 1 accepts mid-session text input');
+  c.push({ event_type: 'interaction.status_update', status: 'idle' });
+  await until(() => c.sent.some((e) => e.event_type === 'input'));
+  assert.deepEqual(c.sent.find((e) => e.event_type === 'input'), {
+    event_type: 'input',
+    content: [{ type: 'text', text: 'background news' }],
+    mode: 'immediate',
+  }, 'Gemini Live 1 sends mid-session text input with mode immediate');
   brain.stop();
   const hiFake = fakeApi();
   const hi = setup({ tools, model: 'gemini-live-1', thinking: { level: 'medium', summaries: true }, voice: 'Alnilam', api: async () => hiFake });
@@ -429,7 +434,7 @@ for (const { skipAllow, answer, runs, asks } of [
   const params = fake.created[0];
   assert.equal(params.model, 'gemini-live-duplex-1');
   assert.equal(params.store, false);
-  assert.equal(params.generation_config.thinking_level, 'low', 'Minimal/default maps to Low, the fastest supported Duplex tool setting');
+  assert.equal(params.generation_config.thinking_level, 'medium', 'Minimal/default maps to Medium, Google\'s documented Duplex default for reliable tool calling');
   assert.deepEqual(params.generation_config.audio_config, { input_stream: 'audio/pcm;rate=16000' });
   assert.equal(params.generation_config.speech_config, undefined, 'no voice picked: the Duplex default (Fola)');
   assert.equal(params.tools.length, 1, 'Duplex declares the real tools directly (native asymmetric function calling)');

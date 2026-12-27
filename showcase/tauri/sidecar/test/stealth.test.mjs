@@ -61,4 +61,43 @@ assert.match(side, /msg\.e\?\.type === 'error'.*stealthTurnFailed = true/, 'a fa
 assert.match(side, /name: 'self_status'/, 'self-awareness tool');
 assert.match(side, /name: 'self_configure'/, 'self-configuration tool');
 assert.match(side, /m\.type === 'stealth_abort'/, 'trigger again drops the running task');
+
+// Wiring: turning stealth on stops sound and clears every surface before the UI gate closes, hidden asks never hang,
+// the helper stays up for the stealth chord, and a typed turn never toggles a connecting call or spins forever.
+const setBlock = side.slice(side.indexOf('function setStealth(on)'), side.indexOf('const ob = (msg)'));
+assert.match(setBlock, /speech\.stop\(\);/, 'turning stealth on stops any speech');
+assert.ok(setBlock.indexOf('speech.stop()') < setBlock.indexOf('config.stealthMode = on'), 'speech stops before the UI gate closes');
+assert.match(setBlock, /interruptQuietly\('stealth'\);/, 'a running Classic reply is aborted');
+assert.match(setBlock, /send\(\{ type: 'ui', msg: \{ kind: 'stealth_hide' \} \}\);/, 'the overlay clears everything on screen');
+assert.match(setBlock, /send\(\{ type: 'panel_hide' \}\);/, 'the panel closes too');
+assert.match(setBlock, /stealthTurnFailed = false;/, 'a fresh stealth session starts clean');
+assert.match(side, /function stealthTouch\(\)/, 'activity refreshes the working cursor timer');
+assert.match(side, /stealthTouch\(\);\s*if \(msg\.kind === 'agent'/, 'the stealth UI gate touches the cursor timer');
+assert.match(side, /stealthCursorTimer = setTimeout\(stealthCursorDone, 45_000\)/, 'working cursor timeout');
+assert.match(side, /if \(config\.stealthMode && !onboarding && !intro\) return Promise\.resolve\(null\);/, 'hidden stealth asks resolve instead of hanging');
+assert.match(side, /enabled: VOICE_OK && \(!!config\.stealthMode \|\| liveTalk\(\) \|\| \(config\.voice && voiceReady\(\)\)\)/, 'stealth keeps the helper running for the hidden capture hook');
+assert.match(side, /sound: !!config\.sound && !config\.stealthMode/, 'no helper sound in stealth');
+assert.match(side, /wake: WAKE_OK && !!config\.wakeWord && !config\.stealthMode/, 'no wake-word listening in stealth');
+assert.match(submitBlock, /liveCall\.opening/, 'never toggles a call that is still connecting');
+assert.match(submitBlock, /if \(!liveCall\.news\(text\)\) failText/, 'a typed turn no call can take stops the spinner');
+assert.doesNotMatch(submitBlock, /\.finally\(\(\) => liveCall\.news\(text\)\)/, 'no late news after a failed open');
+assert.match(side, /onNewsDropped: \(\) => \{/, 'a dropped queued note clears the cursor');
+assert.match(side, /stealth_text_failed/, 'dropped typed turns leave a trace');
+
+const host = src('../../../jarvis/host.js');
+assert.match(host, /m\.kind === 'stealth_hide'/, 'the overlay has a full silent hide');
+const hideBlock = host.slice(host.indexOf("m.kind === 'stealth_hide'"), host.indexOf("if (m.kind === 'speech')"));
+for (const part of ['finishAsk(null)', 'endTalk()', 'listen?.close()', 'Jarvis.voiceOut?.stop()', 'Jarvis.askBar?.close()', 'a.hide({ instant: true })', 'Jarvis.notch?.close()', 'Jarvis.ink?.clear({ all: true })', 'panel()?.close()']) {
+  assert.ok(hideBlock.includes(part), `stealth_hide clears ${part}`);
+}
+const rust = src('../../src-tauri/src/main.rs');
+assert.match(rust, /Some\("panel_hide"\) => hide_panel\(app, "stealth"\),/, 'sidecar panel_hide closes the panel');
+assert.match(rust, /let stealth = msg\.get\("stealth"\)/, 'voice_config reads stealth for both branches');
+assert.equal((rust.match(/set_tray_hidden\(app, stealth\)/g) ?? []).length, 2, 'tray hiding follows stealth whether the helper starts or stops');
+assert.match(rust, /cfg!\(windows\)[\s\S]{0,300}Control\+Shift\+KeyT[\s\S]{0,160}Control\+Alt\+KeyT/, 'Windows starts with Ctrl+Shift shortcuts (Ctrl+Alt is AltGr)');
+assert.match(side, /stealthCursor\('error'\)/, 'failed stealth turns flash the silent error cursor badge');
+assert.match(side, /state === 'done' \|\| state === 'error'/, 'error cursor badge auto-clears cleanly');
+const stealthRs = src('../../src-tauri/voice-win/src/stealth.rs');
+assert.match(stealthRs, /SetWindowDisplayAffinity\(hwnd as isize, 0x11\)/, 'stealth cursor window excluded from screen capture');
+assert.match(stealthRs, /fn apply_with_mods/, 'stealth capture respects Ctrl/Alt/Win modifiers');
 console.log('stealth tests: passed');

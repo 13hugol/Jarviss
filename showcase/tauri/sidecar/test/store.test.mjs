@@ -35,6 +35,15 @@ s.messages = disk;
 await S.saveSession(s);
 const f = path.join(dir, 'sessions', `${s.id}.json`);
 assert.ok(fs.existsSync(f));
+// Transient Windows lock errors (EPERM/EBUSY/EACCES) during rename are retried; other errors fail immediately.
+{
+  let n = 0;
+  await S.renameWithRetry('a.tmp', 'a.json', { waitMs: 1, rename: async () => { if (++n <= 2) throw Object.assign(new Error('locked'), { code: n === 1 ? 'EPERM' : 'EBUSY' }); } });
+  assert.equal(n, 3, 'rename retries transient lock errors');
+  let m = 0;
+  await assert.rejects(() => S.renameWithRetry('a.tmp', 'a.json', { waitMs: 1, rename: async () => { m++; throw Object.assign(new Error('missing'), { code: 'ENOENT' }); } }), /missing/);
+  assert.equal(m, 1, 'non-transient error is not retried');
+}
 // Unix permission bits don't exist on Windows (NTFS reports 0666), so only check them elsewhere.
 if (process.platform !== 'win32') assert.equal((fs.statSync(f).mode & 0o777).toString(8), '600', 'private file');
 assert.equal(fs.readdirSync(path.join(dir, 'sessions')).some((n) => n.endsWith('.tmp')), false, 'no temp leftovers');

@@ -16,21 +16,37 @@ const FLOWS = path.join(DIR, 'flows.json');
 const SESSION_FILE = /^\d{8}-\d{6}-[a-z0-9]{6}\.json$/;
 const KEEP_SESSIONS = 60;
 
+const TRANSIENT_RENAME = new Set(['EPERM', 'EBUSY', 'EACCES']);
+/** Retries atomic rename briefly on Windows when a concurrent reader/AV holds the destination open. */
+export async function renameWithRetry(tmp, file, { rename = fs.rename, tries = 8, waitMs = 20 } = {}) {
+  for (let i = 0; ; i++) {
+    try { await rename(tmp, file); return; } catch (e) {
+      if (i + 1 >= tries || !TRANSIENT_RENAME.has(e?.code)) throw e;
+      await new Promise((r) => setTimeout(r, Math.min(waitMs * 2 ** i, 250)));
+    }
+  }
+}
+
 const chains = new Map();
 /** Atomic JSON write. `backup` keeps the previous version as <file>.bak. */
 export function writeJson(file, data, { backup = false } = {}) {
   const run = async () => {
     await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
     const tmp = `${file}.${process.pid}.${randomBytes(3).toString('hex')}.tmp`;
-    const fh = await fs.open(tmp, 'w', 0o600);
     try {
-      await fh.writeFile(JSON.stringify(data, null, 2));
-      await fh.sync();
-    } finally {
-      await fh.close();
+      const fh = await fs.open(tmp, 'w', 0o600);
+      try {
+        await fh.writeFile(JSON.stringify(data, null, 2));
+        await fh.sync();
+      } finally {
+        await fh.close();
+      }
+      if (backup && existsSync(file)) await fs.copyFile(file, `${file}.bak`).catch(() => {});
+      await renameWithRetry(tmp, file);
+    } catch (e) {
+      await fs.unlink(tmp).catch(() => {});
+      throw e;
     }
-    if (backup && existsSync(file)) await fs.copyFile(file, `${file}.bak`).catch(() => {});
-    await fs.rename(tmp, file);
   };
   const next = (chains.get(file) ?? Promise.resolve()).then(run, run);
   chains.set(file, next.catch(() => {}));

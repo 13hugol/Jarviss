@@ -6,27 +6,51 @@
   const { clamp } = R;
   const G = R.glass;
   const BODY = `400 13px ${G.MONO}`, NOW = `500 13px ${G.MONO}`, SMALL = `400 11px ${G.MONO}`, HEAD = `500 10px ${G.MONO}`;
+  const reduceMQ = typeof matchMedia === 'function' ? matchMedia('(prefers-reduced-motion: reduce)') : { matches: false };
   const now = () => performance.now() / 1000;
+  const overlaps = (a, b) => a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3];
 
-  // ---------- a card beside the Sidekick: placed and sprung beside it, opening from its top-left corner ----------
+  // ---------- a card: placed once on calm space, then fixed to the screen (never chasing the cursor) ----------
   class Card {
-    constructor() { this.open = false; this.age = 0; this.closing = 0; this.until = Infinity; this.x = { x: 0, v: 0 }; this.y = { x: 0, v: 0 }; this.placed = false; this.geo = null; }
-    show(k) { if (!this.open || this.closing) { this.open = true; this.closing = 0; this.age = 0; this.placed = false; k.S('page'); } this.until = Infinity; }
+    constructor() { this.open = false; this.age = 0; this.closing = 0; this.until = Infinity; this.x = { x: 0, v: 0 }; this.y = { x: 0, v: 0 }; this.placed = false; this.anchor = null; this.geo = null; }
+    show(k) { if (!this.open || this.closing) { this.open = true; this.closing = 0; this.age = 0; this.placed = false; this.anchor = null; k.S('page'); } this.until = Infinity; }
     close(k, after = 0) { this.until = Math.min(this.until, now() + after); }
     fade() { return this.closing ? clamp(1 - this.closing / 0.3, 0, 1) : clamp(this.age / 0.22, 0, 1); }
-    update(dt, k, side, slot) {
+    // Where the card lands: the ink layer's calm free spot when there is one, else beside the body at that moment.
+    place(k, side, slot, other) {
+      const { w, h } = this.size(k), S = R.safe ?? { left: 0, top: 0, right: 0, bottom: 0 }, m = k.m;
+      const l = S.left, t = S.top, r = innerWidth - S.right, b = innerHeight - S.bottom, gap = k.R * 1.35 + k.P * 3;
+      let tx, ty;
+      const spot = R.ink?.spot?.(w, h); // [x, y, w, h] in this overlay's points
+      if (spot) { tx = spot[0]; ty = spot[1]; }
+      else {
+        tx = side === 'right' ? m.x + gap : m.x - gap - w;
+        ty = Math.min(m.y - h / 2 + slot, m.y + k.R * 1.2 - h);
+        if (tx < l + 8 || tx + w > r - 8) { tx = m.x - w / 2; ty = m.y - k.R * 1.4 - h - k.P * 4 - Math.abs(slot); if (ty < t + 8) ty = m.y + k.R * 1.4 + k.P * 4 + Math.abs(slot); }
+      }
+      tx = clamp(tx, l + 8, Math.max(l + 8, r - w - 8)); ty = clamp(ty, t + 8, Math.max(t + 8, b - h - 8));
+      // Keep clear of the other agent card when both are up: step below, else above, else to the right or left.
+      if (other && overlaps([tx, ty, w, h], [other.x, other.y, other.w, other.h])) {
+        const below = other.y + other.h + 12, above = other.y - h - 12;
+        const right = other.x + other.w + 12, left = other.x - w - 12;
+        if (below + h <= b - 8) ty = below;
+        else if (above >= t + 8) ty = above;
+        else if (right + w <= r - 8) tx = right;
+        else if (left >= l + 8) tx = left;
+      }
+      return { x: tx, y: ty };
+    }
+    update(dt, k, side, slot, other) {
       if (!this.open) return;
       if (this.closing) { this.closing += dt; if (this.closing > 0.35) { this.open = false; this.closing = 0; } }
       else { this.age += dt; if (now() > this.until) { this.closing = 0.0001; k.S('poof'); } }
-      const { w, h } = this.size(k), P = k.P, S = R.safe ?? { left: 0, top: 0, right: 0, bottom: 0 }, m = k.m;
-      const l = S.left, t = S.top, r = innerWidth - S.right, b = innerHeight - S.bottom, gap = k.R * 1.35 + P * 3;
-      // Beside the body, its bottom kept above the task tag that can open under it.
-      let tx = side === 'right' ? m.x + gap : m.x - gap - w, ty = Math.min(m.y - h / 2 + slot, m.y + k.R * 1.2 - h);
-      if (tx < l + 8 || tx + w > r - 8) { tx = m.x - w / 2; ty = m.y - k.R * 1.4 - h - P * 4 - Math.abs(slot); if (ty < t + 8) ty = m.y + k.R * 1.4 + P * 4 + Math.abs(slot); }
-      tx = clamp(tx, l + 8, Math.max(l + 8, r - w - 8)); ty = clamp(ty, t + 8, Math.max(t + 8, b - h - 8));
+      const { w, h } = this.size(k), S = R.safe ?? { left: 0, top: 0, right: 0, bottom: 0 };
+      const l = S.left, t = S.top, r = innerWidth - S.right, b = innerHeight - S.bottom;
+      if (!this.placed) { this.anchor = this.place(k, side, slot, other); this.x.x = this.anchor.x; this.y.x = this.anchor.y; this.placed = true; }
+      // The anchor stays where it was put; only clamped so a resized screen keeps the card in view.
+      const ax = clamp(this.anchor.x, l + 8, Math.max(l + 8, r - w - 8)), ay = clamp(this.anchor.y, t + 8, Math.max(t + 8, b - h - 8));
       const spring = (s, target) => { s.v += ((target - s.x) * 70 - s.v * 11) * dt; s.x += s.v * dt; };
-      if (!this.placed) { this.x.x = tx; this.y.x = ty; this.placed = true; }
-      spring(this.x, tx); spring(this.y, ty);
+      spring(this.x, ax); spring(this.y, ay);
       this.geo = { x: Math.round(this.x.x), y: Math.round(this.y.x), w, h };
     }
   }
@@ -97,7 +121,7 @@
             G.pen(ctx, [[x + 27.5, ry + 8], [x + 20.5, ry + 16]], G.CORAL, 2, (u - 0.1) / 0.15);
           }
           // The step being done: its ring pulses outward.
-          if (s.state === 'now' && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+          if (s.state === 'now' && !reduceMQ.matches) {
             const p = (t % 1.4) / 1.4;
             ctx.save(); ctx.globalAlpha *= 1 - p; ctx.strokeStyle = G.ACC; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.arc(x + 24, ry + 12, 8 + p * 9, 0, Math.PI * 2); ctx.stroke(); ctx.restore();
           }
@@ -157,7 +181,7 @@
         ctx.save(); ctx.beginPath(); ctx.rect(x + 2, y + 27, w - 4, L.h - 29); ctx.clip();
         L.rows.forEach((r, n) => {
           const ra = a - 0.12 - n * 0.05;
-          if (ra > 0) G.typed(ctx, r.text, x + 16, r.y + 14, r.font, r.color, clamp(ra / 0.4, 0, 1));
+          if (ra > 0) G.typed(ctx, r.text, x + 16, y + r.y + 14, r.font, r.color, clamp(ra / 0.4, 0, 1));
         });
         if (this.progress != null) {
           const py = y + L.h - 18, pw = w - 32;
@@ -194,8 +218,9 @@
       let side = k.m.x < mid ? 'right' : 'left';
       const bs = p.api?.bubble && !p.api.bubble.closing ? p.api.bubble.side : null;
       if (bs === side) side = side === 'right' ? 'left' : 'right';
-      trail.update(dt, k, side, 0);
-      notice.update(dt, k, trail.open ? (side === 'right' ? 'left' : 'right') : side, trail.open ? 110 : 0);
+      // Each card lands once on calm space and stays fixed to the screen; the second keeps clear of the first.
+      trail.update(dt, k, side, 0, notice.open && notice.geo ? notice.geo : null);
+      notice.update(dt, k, trail.open ? (side === 'right' ? 'left' : 'right') : side, trail.open ? 110 : 0, trail.open && trail.geo ? trail.geo : null);
     };
     if (p.api) {
       const keep = () => p.api.show?.({ summoned: true });

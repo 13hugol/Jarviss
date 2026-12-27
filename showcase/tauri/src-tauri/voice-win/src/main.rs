@@ -381,6 +381,7 @@ impl Voice {
         if self.stealth_mode {
             if stealth::is_armed() {
                 stealth::cancel();
+                stealth::cursor_state(None);
             } else if self.stealth_busy {
                 emit(json!({ "type": "stealth_abort" }));
             } else {
@@ -1077,19 +1078,21 @@ impl Voice {
             return;
         };
         log(&format!("wake: heard the phrase (distance {})", scan.distance.unwrap_or(0)));
-        if self.speaker_on && self.speaker_session.is_some() {
-            let seg = self.wake_segment.clone();
-            match speaker::embed(self.speaker_session.as_mut().unwrap(), &seg) {
-                Some(e) => {
-                    if self.speaker_samples >= 2 && !self.speaker_centroid.is_empty() && speaker::cosine(&e, &self.speaker_centroid) < self.speaker_threshold {
-                        log("wake: speaker mismatch, ignored");
-                        self.wake_cooldown_until = self.now() + WAKE_COOLDOWN;
-                        self.utter = None;
-                        return;
+        if self.speaker_on {
+            if let Some(session) = self.speaker_session.as_mut() {
+                let seg = self.wake_segment.clone();
+                match speaker::embed(session, &seg) {
+                    Some(e) => {
+                        if self.speaker_samples >= 2 && !self.speaker_centroid.is_empty() && speaker::cosine(&e, &self.speaker_centroid) < self.speaker_threshold {
+                            log("wake: speaker mismatch, ignored");
+                            self.wake_cooldown_until = self.now() + WAKE_COOLDOWN;
+                            self.utter = None;
+                            return;
+                        }
+                        if self.speaker_samples < 3 { self.enroll_speaker(e); }
                     }
-                    if self.speaker_samples < 3 { self.enroll_speaker(e); }
+                    None => log("speaker: embedding failed, letting it through"),
                 }
-                None => log("speaker: embedding failed, letting it through"),
             }
         }
         let now = self.now();
@@ -1154,9 +1157,18 @@ impl Voice {
                 Some("stealth_mode") => {
                     self.stealth_mode = msg.get("on").and_then(Value::as_bool) == Some(true);
                     self.apply_live_capture(); // mic closes in stealth, reopens after if a call is still open
-                    // No mic in stealth: wake listening (the open mic) stops at once; the chord keeps working.
-                    if self.stealth_mode && self.phase == Phase::Wake { self.stop_wake(); }
-                    if !self.stealth_mode { stealth::cursor_state(None); }
+                    // No mic in stealth: stop wake listening or any active Classic take; the chord keeps working.
+                    if self.stealth_mode {
+                        if self.phase == Phase::Wake {
+                            self.stop_wake();
+                        } else if self.phase != Phase::Idle {
+                            self.cancel();
+                        }
+                    } else {
+                        stealth::cancel();
+                        stealth::cursor_state(None);
+                        self.stealth_busy = false;
+                    }
                 }
                 Some("stealth_busy") => {
                     let st = msg.get("state").and_then(Value::as_str).map(str::to_owned)
@@ -1592,6 +1604,23 @@ mod tests {
         v.handle(Ev::AudioFailed(MicError::new("lost", "unplugged")));
         assert_eq!(v.phase, Phase::Idle, "the take ends");
         assert!(v.source.is_none(), "the microphone is off");
+        let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn stealth_mode_cancels_active_take_and_resets_busy_on_exit() {
+        let (mut v, _jobs, wav) = voice();
+        v.toggle();
+        assert_eq!(v.phase, Phase::HandsFree);
+        assert!(v.source.is_some());
+        v.handle(Ev::Cmd(json!({ "cmd": "stealth_mode", "on": true })));
+        assert!(v.stealth_mode);
+        assert_eq!(v.phase, Phase::Idle, "active Classic take stops in stealth");
+        assert!(v.source.is_none(), "mic closes in stealth");
+        v.stealth_busy = true;
+        v.handle(Ev::Cmd(json!({ "cmd": "stealth_mode", "on": false })));
+        assert!(!v.stealth_mode);
+        assert!(!v.stealth_busy, "busy flag clears when leaving stealth");
         let _ = std::fs::remove_file(wav);
     }
 }

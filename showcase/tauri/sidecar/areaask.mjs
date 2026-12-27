@@ -11,7 +11,9 @@ export const LISTEN_MS = 12_000;
  */
 export async function listenThenAsk({ pending, drop, voice, listen, ask, enqueue, ms = LISTEN_MS, step = 150 }) {
   if (voice) {
-    pending().waitingVoice = true;
+    const s0 = pending();
+    if (!s0) return 'spoken';
+    s0.waitingVoice = true;
     listen();
     const t0 = Date.now();
     while (pending()?.waitingVoice && Date.now() - t0 < ms) await new Promise((r) => setTimeout(r, step));
@@ -23,6 +25,6 @@ export async function listenThenAsk({ pending, drop, voice, listen, ask, enqueue
   if (!s) return 'spoken'; // already sent by voice
   drop();
   if (q === null) return 'dropped';
-  enqueue(q.trim() || 'What is this? Explain it simply.', { image: s.image });
+  enqueue(q.trim() || 'What is this? Explain it simply.', { image: s.image, ...(s.note ? { note: s.note } : {}) });
   return 'typed';
 }

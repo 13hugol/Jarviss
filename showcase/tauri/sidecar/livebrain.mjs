@@ -28,8 +28,8 @@ export const LIVE_GUIDANCE = `You're in a live voice call: everything you say is
 // (direct action commands like "open Notepad" are then answered by the voice itself and the function is skipped), so
 // Duplex gets a short prompt with the action rule first and only the essential call rules. Tests check this stays
 // concise: it can grow by a line, not back into the long Classic prompt.
-export const DUPLEX_GUIDANCE = `For ANY request that needs an action, a lookup, the screen, files, web, memory or a setting — including short direct commands like "open Notepad", "type this", "search for X" or "what's on my screen" — you MUST silently call the matching declared tool by its exact name (e.g. open, web_search, take_screenshot) with the arguments its schema asks for, through your background reasoning worker, then wait for the function result. Never invent a tool name and never wrap the call in another tool. While the tool is running, stay silent: no filler, progress claims or guesses. After you hand the request to the tool, say NOTHING at all until the function result comes back: do not announce that you are checking, pulling something up, looking, working on it or still waiting, and never ask the user to wait — just stay completely silent. Once it returns, ground lookup answers in its result; if the result is incomplete, say so or search again. You are the voice only: you have no hands and cannot open apps, see or touch the screen, click, type, read or write files, run commands, search the web, remember, schedule or change anything yourself — only your background reasoning worker can, by calling the declared tools. Never answer an action request yourself, never say you cannot, never narrate doing it instead of making the call, and never say something is open, typed, clicked, saved, found, changed or done unless a function result confirms it. If no function result comes back, say plainly you could not do it. Never speak a function name or its arguments aloud.
-You're in a live full-duplex voice call: everything you say is heard out loud at once. Speak plainly with no markdown, lists, emoji, links, or code. For a quiz, test or form, read every visible question first, batch all the actions and finish the whole thing without pausing between questions. Before any click, read the window's controls and click them by name or id. ${duplexWakeGuidance('Jarvis')} If they say not to talk, don't speak or confirm that you understood; just stay silent for that turn. Reply in the language they're speaking and keep that one language for the whole call; if you're not sure, use English.`;
+export const DUPLEX_GUIDANCE = `For ANY request needing an action, lookup, screen, files, web, memory or setting — including short commands like "open Notepad", "type this", "scroll down", "open my memory", "set a timer", "search for X" or "what's on my screen" — you MUST silently call the matching declared tool by its exact name (e.g. open, read_window, act_in_app, take_screenshot, web_search, list_flows, list_moments, timer, snippet, undo) with schema arguments through your background reasoning worker BEFORE answering, then wait for the function result. Never invent a tool name or wrap a call in another tool. While the tool is running, stay silent: no filler, progress claims or guesses. Do not announce that you are checking, pulling something up, working on it or waiting; once the function result arrives, answer immediately from it (if incomplete, say so or call again). You are the voice only: you have no hands and cannot open apps, see or touch the screen, click, type, read or write files, run commands, search, remember, schedule or change anything yourself — only your background reasoning worker can, via declared tools. Never answer an action request yourself, never say "working on it" without calling a tool, and never say something is open, typed, clicked, saved, found, changed or done unless a function result confirms it. If none returns, say plainly you could not do it. Never speak tool names or arguments aloud.
+You're in a live full-duplex voice call: everything you say is heard out loud at once. Speak plainly with no markdown, lists, emoji, links or code. For a quiz, test or form, read every visible question first, batch all actions and finish without pausing between questions. Before any click, read the window's controls and click by name or id. ${duplexWakeGuidance('Jarvis')} If they say not to talk, don't speak or confirm that you understood; just stay silent for that turn. Reply in the language they're speaking and keep that one language for the whole call; if you're not sure, use English.`;
 
 /** Non-blocking visual tools whose results should interrupt with an immediate response. */
 export const URGENT_TOOLS = new Set(['draw', 'take_screenshot', 'read_window', 'see_photo']);
@@ -66,7 +66,23 @@ export function liveDeclarations(tools, opts = {}) {
 // directly (type: 'function', name, description, parameters) so calls come back with the real tool's name, its own
 // arguments and a matching call_id. Descriptions are trimmed (the docs ask for concise schemas; the full Classic
 // descriptions run to ~14k chars) and parameters keep their exact JSON Schema. Duplex has no behavior/scheduling fields.
-const DUPLEX_DESCRIPTION_LIMIT = 240;
+const DUPLEX_DESCRIPTION_LIMIT = 140;
+// Classic-only, rare, or oversized schemas dropped from Duplex's live toolset (draw alone is ~10.8 KB): sending all
+// 71 tools (~43.8 KB) forced Duplex's reasoning worker through ~11k schema tokens on every turn. Gemini 4 Live,
+// Gemini Live 1 and Classic still receive every tool; Duplex keeps desktop, screen, web, file, command, reminder,
+// flow, moment, timer, snippet, undo, privacy and self-config tools.
+export const DUPLEX_SKIP_TOOLS = new Set([
+  'draw', 'show_custom_ui',
+  'create_extension', 'list_extensions', 'forget_extension',
+  'install_skill', 'save_skill', 'forget_skill', 'use_skill',
+  'schedule_job', 'update_job', 'list_jobs',
+  'plan_steps', 'agent_report', 'start_focus', 'stop_focus',
+  'send_agent', 'tell_agent', 'stop_agent', 'answer_agent',
+  'delegate_opencode', 'show_ui', 'parent_status', 'parent_cancel', 'parent_models', 'parent_agents', 'parent_sessions',
+  'hermes_status', 'hermes_reflect', 'hermes_apply',
+  'add_connection', 'remove_connection', 'connection_tools', 'use_connection',
+]);
+export const duplexToolList = (tools) => (tools ?? []).filter((t) => !DUPLEX_SKIP_TOOLS.has(t.name));
 export function duplexDeclarations(tools, resolve = resolveToolSchema, { limit = DUPLEX_DESCRIPTION_LIMIT } = {}) {
   const declarations = [];
   for (const tool of tools ?? []) {
@@ -85,7 +101,7 @@ export function duplexDeclarations(tools, resolve = resolveToolSchema, { limit =
 
 // Gemini rejects the JSON-schema propertyNames keyword (some zod record schemas emit it): strip it everywhere.
 export const stripPropNames = (v) => (Array.isArray(v) ? v.map(stripPropNames)
-  : v !== null && typeof v === 'object' ? Object.fromEntries(Object.entries(v).filter(([k]) => k !== 'propertyNames').map(([k, x]) => [k, stripPropNames(x)])) : v);
+  : v !== null && typeof v === 'object' ? Object.fromEntries(Object.entries(v).filter(([k]) => k !== 'propertyNames' && k !== '$schema').map(([k, x]) => [k, stripPropNames(x)])) : v);
 const stripNulls = (v) => (Array.isArray(v) ? v.map(stripNulls)
   : v !== null && typeof v === 'object' ? Object.fromEntries(Object.entries(v).filter(([, x]) => x !== null).map(([k, x]) => [k, stripNulls(x)])) : v);
 const parse = (tool, args) => {
@@ -115,7 +131,7 @@ export function stripClassicVoiceCueGuidance(systemPrompt) {
  * is named in the prompt. Native-audio Live models take their language from the conversation and the system
  * instruction (the Live API guide), so it isn't sent as speechConfig.languageCode.
  */
-export function createLiveBrain({ emit, tools, system, duplexSystem, slow = SLOW_TOOLS, urgent = URGENT_TOOLS, silent = SILENT_TOOLS, speechLang = 'auto', shouldSilence = () => false, ...liveOpts }) {
+export function createLiveBrain({ emit, tools, system, duplexSystem, duplexLean = false, slow = SLOW_TOOLS, urgent = URGENT_TOOLS, silent = SILENT_TOOLS, speechLang = 'auto', shouldSilence = () => false, log = () => {}, ...liveOpts }) {
   const model = liveOpts.model ?? DEFAULT_LIVE_MODEL;
   const duplex = isDuplexModel(model);
   const interactions = isInteractionsModel(model);
@@ -127,19 +143,19 @@ export function createLiveBrain({ emit, tools, system, duplexSystem, slow = SLOW
   // Declarations stay NON_BLOCKING at every level (required above MINIMAL); result scheduling is dropped there
   // because neither model supports it outside the default/MINIMAL mode. Gemini Live Duplex 1 and Gemini Live 1 run
   // on the Live Interactions API (duplex.mjs), which has native function tools and no result scheduling or mid-session
-  // text turns (notes). Duplex accepts LOW/MEDIUM/HIGH only: map the app's unset/MINIMAL choice to LOW for
-  // straightforward tool calls. Gemini Live 1 accepts MINIMAL too, so unset/MINIMAL goes through as MINIMAL (the fast
-  // default) and LOW/MEDIUM/HIGH are preserved.
+  // text turns (notes). Duplex accepts LOW/MEDIUM/HIGH only: map the app's unset/MINIMAL choice to MEDIUM (Google's
+  // documented Duplex default for reliable tool calling; LOW can skip calling tools or stall in filler). Gemini Live 1
+  // accepts MINIMAL too, so unset/MINIMAL goes through as MINIMAL (the fast default) and LOW/MEDIUM/HIGH are preserved.
   const requestedLevel = String(requestedThinking?.level ?? '').toLowerCase();
   const thinking = duplex
-    ? { level: ['low', 'medium', 'high'].includes(requestedLevel) ? requestedLevel : 'low' }
+    ? { level: ['low', 'medium', 'high'].includes(requestedLevel) ? requestedLevel : 'medium' }
     : interactions
       ? { level: ['minimal', 'low', 'medium', 'high'].includes(requestedLevel) ? requestedLevel : 'minimal' }
       : requestedThinking;
   const thinkingLevel = String(thinking?.level ?? 'minimal').toLowerCase();
   const allNonBlocking = unified || extended || !!requestedThinking;
   const schedulingSupported = !interactions && (!unified || thinkingLevel === 'minimal');
-  const canNote = !interactions;
+  const canNote = !duplex;
   const translation = liveOpts.translation ?? null;
   const wakeName = val(liveOpts.wakeName) || 'Jarvis';
   // Duplex gets its own short guidance and a short prompt (duplexSystem from sidekick): the full Classic prompt plus
@@ -163,11 +179,13 @@ export function createLiveBrain({ emit, tools, system, duplexSystem, slow = SLOW
     ...liveOpts,
     model,
     thinking,
+    log,
+    speechLang: () => val(speechLang),
     systemInstruction: () => translation
       ? `Translate incoming speech into ${translation.languageName}. Preserve the speaker's meaning and tone. Output only the translation; do not answer, explain, or add commentary.`
       : `${stripClassicVoiceCueGuidance(duplex && duplexSystem != null ? val(duplexSystem) : val(system))}\n\n${guidance}${langLine(val(speechLang))}`,
     tools: () => translation ? undefined : (interactions
-      ? duplexDeclarations(val(tools), resolveToolSchema, { limit: duplex ? DUPLEX_DESCRIPTION_LIMIT : 0 })
+      ? duplexDeclarations(duplex && duplexLean ? duplexToolList(val(tools)) : val(tools), resolveToolSchema, { limit: duplex ? DUPLEX_DESCRIPTION_LIMIT : 0 })
       : liveDeclarations(val(tools), { slow, allNonBlocking })),
     emit: (e) => {
       if (e.type === 'toolCall') {
@@ -243,6 +261,7 @@ export function createLiveBrain({ emit, tools, system, duplexSystem, slow = SLOW
   }
 
   return {
+    get model() { return model; },
     get state() { return live.state; },
     get inProgress() { return live.inProgress; },
     start: () => live.start(),
@@ -254,8 +273,9 @@ export function createLiveBrain({ emit, tools, system, duplexSystem, slow = SLOW
     silence() { held.length = 0; for (const ac of running.values()) ac.abort(); },
     /** True when nothing is going on in the call: she isn't talking or thinking and no tool is running. */
     quiet,
-    /** A background agent's news (newsDesk's enqueue text): into the call now if quiet, else at the next quiet moment. */
-    news(text) { if (!canNote) return; held.push(String(text)); flush(); },
+    /** A background agent's news (newsDesk's enqueue text): into the call now if quiet, else at the next quiet moment.
+     *  False when this model has no mid-session text turns (Duplex 1). */
+    news(text) { if (!canNote) return false; held.push(String(text)); flush(); return true; },
     pushAudio: (pcm) => live.pushAudio(pcm),
     endAudioStream: () => live.endAudioStream(),
     pushImage: (data, mimeType) => live.pushImage(data, mimeType),

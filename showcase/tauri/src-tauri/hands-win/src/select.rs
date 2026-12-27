@@ -82,6 +82,7 @@ fn point(l: LPARAM) -> (i32, i32) {
 }
 
 fn finish(hwnd: HWND, r: Option<RECT>) {
+    let _ = unsafe { ReleaseCapture() };
     SNAP.with(|s| {
         if let Some(s) = s.borrow_mut().as_mut() {
             s.done = Some(r);
@@ -175,14 +176,28 @@ pub fn select(file: &str) -> Result<Option<[u32; 2]>, String> {
     }
     unsafe {
         let screen = GetDC(None);
+        if screen.0.is_null() {
+            return Err("Couldn't access the display.".into());
+        }
         let mem = CreateCompatibleDC(Some(screen));
         ReleaseDC(None, screen);
+        if mem.0.is_null() {
+            return Err("Couldn't prepare the selection surface.".into());
+        }
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: vw, biHeight: -vh, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
             ..Default::default()
         };
         let mut bits: *mut c_void = std::ptr::null_mut();
-        let bmp = CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).map_err(|e| e.to_string())?;
+        let Ok(bmp) = CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let _ = DeleteDC(mem);
+            return Err("Couldn't allocate the selection bitmap.".into());
+        };
+        if bits.is_null() {
+            let _ = DeleteObject(bmp.into());
+            let _ = DeleteDC(mem);
+            return Err("Couldn't allocate the selection bitmap.".into());
+        }
         let old = SelectObject(mem, bmp.into());
         let mut snap = Snap { full, bits: bits as *mut u8, mem, w: vw, h: vh, start: None, prev: None, done: None };
         snap.paint(RECT { left: 0, top: 0, right: vw, bottom: vh }, None);
@@ -213,6 +228,10 @@ pub fn select(file: &str) -> Result<Option<[u32; 2]>, String> {
         let _ = DeleteObject(bmp.into());
         let _ = DeleteDC(mem);
         let Some(Some(r)) = snap.done else { return Ok(None) };
+        let r = RECT { left: r.left.clamp(0, vw), top: r.top.clamp(0, vh), right: r.right.clamp(0, vw), bottom: r.bottom.clamp(0, vh) };
+        if r.right - r.left < 4 || r.bottom - r.top < 4 {
+            return Ok(None);
+        }
         let (w, h) = ((r.right - r.left) as usize, (r.bottom - r.top) as usize);
         let mut rgba = Vec::with_capacity(w * h * 4);
         for y in r.top..r.bottom {

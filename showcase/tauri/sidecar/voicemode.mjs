@@ -11,7 +11,7 @@ export const DUPLEX_LIVE_MODEL = 'gemini-live-duplex-1';
 export const LIVE_MODEL_CHOICES = [
   { id: DEFAULT_LIVE_MODEL, name: 'Gemini 4 Live', why: 'Free-tier option. For tool calls on a free API key, use Minimal reasoning and say your wake word first. Turn-based; supports tools, screen sharing and proactive video.' },
   { id: 'gemini-live-1', name: 'Gemini Live 1', why: 'Google\'s newest Live model, on the Live Interactions API with Minimal reasoning for fast tool calls: multi-step tool calls, 70+ languages and 2,000+ voices. Requires a paid-tier Gemini API key.' },
-  { id: DUPLEX_LIVE_MODEL, name: 'Gemini Live Duplex 1', why: 'Full-duplex on the Live Interactions API, optimized for English. Available on Free and Paid tiers; Free has 5 calls per day and 1 concurrent session. Low gives the fastest tool/search turnaround; Medium and High reason more deeply but take longer. Stealth typing switches to Gemini 4 Live.' },
+  { id: DUPLEX_LIVE_MODEL, name: 'Gemini Live Duplex 1', why: 'Full-duplex on the Live Interactions API, optimized for English. Available on Free and Paid tiers; Free has 5 calls per day and 1 concurrent session. Minimal maps to Medium (Google\'s default for reliable tool calling); Low is faster but can skip tools, High reasons more deeply. Stealth typing switches to Gemini 4 Live.' },
 ];
 
 // Gemini Live Duplex 1 uses the Live Interactions API instead of BidiGenerateContent.

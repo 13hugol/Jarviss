@@ -4,12 +4,12 @@ import { resolveToolSchema } from '@kenkaiiii/gg-ai';
 import { createTools, shellFor } from '../tools.mjs';
 
 const noop = async () => {};
-const { tools } = createTools({ allowActions: false, ui: () => {}, ask: async () => false, openUrl: noop, onCommitments: noop, showList: noop, fmtWhen: String, commitmentsText: () => '', userName: 'Test', focus: { start: () => 'ok', stop: () => 'ok' }, jobs: { changed: () => {}, run: async () => ({ id: 'a1' }) }, skills: { changed: () => {} } });
+const { tools } = createTools({ allowActions: false, ui: () => {}, ask: async () => false, openUrl: noop, onCommitments: noop, showList: noop, fmtWhen: String, commitmentsText: () => '', userName: 'Test', focus: { start: () => 'ok', stop: () => 'ok' }, jobs: { changed: () => {}, run: async () => ({ id: 'a1' }) }, skills: { changed: () => {} }, extensions: { changed: () => {} }, moments: { changed: () => {} }, timers: { set: () => {}, list: () => [], pause: () => {}, resume: () => {}, extend: () => {}, cancel: () => {}, restore: () => {} }, snippets: { save: () => {}, list: () => [], search: () => [], get: () => null, forget: () => null, restore: () => null }, undo: { list: () => [], undo: async () => '', recordFileWrite: async () => null, recordCustom: () => null }, privacy: { isEnabled: () => true, isSensitive: () => ({ blocked: false }), status: () => ({ enabled: true, defaults: 0, custom: [] }), add: () => ({}), remove: () => ({}), toggle: () => ({}) } });
 // Focus mode's tools are there where the window in front can be read (focus given), and checked below with the rest.
 assert.ok(tools.some((t) => t.name === 'start_focus') && tools.some((t) => t.name === 'stop_focus'), 'focus tools');
 
 // Scheduled jobs' tools are there when the chat runs jobs (jobs given), and checked below with the rest.
-for (const n of ['schedule_job', 'update_job', 'list_jobs', 'use_skill', 'save_skill', 'forget_skill', 'install_skill']) assert.ok(tools.some((t) => t.name === n), n);
+for (const n of ['schedule_job', 'update_job', 'list_jobs', 'use_skill', 'save_skill', 'forget_skill', 'install_skill', 'show_custom_ui', 'create_extension', 'list_extensions', 'forget_extension', 'save_moment', 'search_moments', 'list_moments', 'view_moment', 'update_moment', 'forget_moment', 'timer', 'snippet', 'undo', 'privacy_guard']) assert.ok(tools.some((t) => t.name === n), n);
 assert.ok(!createTools({ allowActions: false, ui: () => {}, ask: async () => false, openUrl: noop, onCommitments: noop, showList: noop, fmtWhen: String, commitmentsText: () => '', userName: 'Test' }).tools.some((t) => t.name === 'schedule_job'), 'no job tools without jobs (background agents)');
 
 // Connections' tools (mcp.mjs) are checked with the rest.
@@ -34,8 +34,11 @@ const walk = (name, node, at) => {
 for (const t of tools) walk(t.name, resolveToolSchema(t), '');
 // Live mode declares the same tools to Gemini Live: every one converts, none is left out.
 {
-  const { liveDeclarations } = await import('../livebrain.mjs');
+  const { duplexDeclarations, liveDeclarations } = await import('../livebrain.mjs');
   assert.deepEqual(liveDeclarations(tools)[0].functionDeclarations.map((d) => d.name), tools.map((t) => t.name), 'every tool is a Live declaration');
+  const dup = duplexDeclarations(tools);
+  assert.deepEqual(dup.map((d) => d.name), tools.map((t) => t.name), 'every tool is a Duplex declaration');
+  assert.ok(dup.every((d) => d.type === 'function' && (!d.description || d.description.length <= 240) && !JSON.stringify(d).includes('propertyNames')), 'Duplex declarations stay compact and valid');
 }
 assert.deepEqual(formats, [], 'no tool uses a string format');
 // draw replaced point_at, on every platform (pixels from a screenshot work everywhere).
@@ -56,7 +59,7 @@ assert.ok(!/"(oneOf|anyOf|allOf)"/.test(drawSchema), 'draw is one flat object sc
 {
   const d = tools.find((t) => t.name === 'draw'), mark = resolveToolSchema(d).properties.beats.items.properties.marks.items.properties;
   for (const f of ['nodes', 'links', 'columns', 'rows', 'bars', 'unit', 'labels', 'region', 'shade', 'pins', 'routes', 'steps', 'vertices', 'lines', 'angles', 'circles', 'questions']) assert.ok(mark[f], `a mark can have ${f}`);
-  for (const k of ['flow', 'table', 'bars', 'map', 'math', 'geometry', 'quiz']) assert.ok(mark.kind.enum.includes(k), `${k} is a kind of mark`);
+  for (const k of ['flow', 'table', 'bars', 'map', 'math', 'geometry', 'quiz', 'custom']) assert.ok(mark.kind.enum.includes(k), `${k} is a kind of mark`);
   assert.ok(mark.parts.items.properties.motion, 'a part can move');
   assert.ok(d.description.includes('\\frac{a}{b}, \\sqrt{x}') && d.description.includes('no \\begin, & or \\\\ line breaks'), 'the LaTeX in the description reaches the model with single backslashes');
   assert.ok(d.description.includes('At most 4 cards show at once (one more closes the oldest)'), 'the model knows only a few cards stay up');

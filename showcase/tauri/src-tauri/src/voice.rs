@@ -11,6 +11,8 @@ static SUMMON_ID: AtomicU32 = AtomicU32::new(0);
 /// Id of the registered "ask about an area" hotkey.
 static SNAP_ID: AtomicU32 = AtomicU32::new(0);
 static LIST_ID: AtomicU32 = AtomicU32::new(0);
+/// Id of the registered "draw on the screen" (user pen layer) hotkey.
+static PEN_ID: AtomicU32 = AtomicU32::new(0);
 /// Id of the registered stealth-mode toggle hotkey.
 static STEALTH_ID: AtomicU32 = AtomicU32::new(0);
 /// Id of the Esc hotkey, held only while Jarvis is on screen (0 when it isn't).
@@ -18,7 +20,7 @@ static ESC_ID: AtomicU32 = AtomicU32::new(0);
 
 thread_local! {
     // The hotkey manager must live on the main thread; it also owns the current show/hide hotkey.
-    static HOTKEYS: RefCell<Option<(global_hotkey::GlobalHotKeyManager, [Option<global_hotkey::hotkey::HotKey>; 4])>> = const { RefCell::new(None) };
+    static HOTKEYS: RefCell<Option<(global_hotkey::GlobalHotKeyManager, [Option<global_hotkey::hotkey::HotKey>; 5])>> = const { RefCell::new(None) };
     // The overlays that have Jarvis (or its card, or its ask field) on screen right now.
     static ESC_UP: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
 }
@@ -127,7 +129,7 @@ fn cancel_voice(app: &AppHandle) {
 pub(crate) fn init_hotkeys(app: &AppHandle) {
     use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
     match GlobalHotKeyManager::new() {
-        Ok(m) => HOTKEYS.with(|h| *h.borrow_mut() = Some((m, [None, None, None, None]))),
+        Ok(m) => HOTKEYS.with(|h| *h.borrow_mut() = Some((m, [None, None, None, None, None]))),
         Err(e) => return eprintln!("hotkeys unavailable: {e}"),
     }
     let app = app.clone();
@@ -135,11 +137,13 @@ pub(crate) fn init_hotkeys(app: &AppHandle) {
         if e.state() != HotKeyState::Pressed {
             return;
         }
-        let summon = e.id() == SUMMON_ID.load(Ordering::Relaxed);
-        let snap = e.id() == SNAP_ID.load(Ordering::Relaxed);
-        let list = e.id() == LIST_ID.load(Ordering::Relaxed);
-        let stealth = e.id() == STEALTH_ID.load(Ordering::Relaxed);
-        let esc = e.id() != 0 && e.id() == ESC_ID.load(Ordering::Relaxed);
+        let id = e.id();
+        let summon = id != 0 && id == SUMMON_ID.load(Ordering::Relaxed);
+        let snap = id != 0 && id == SNAP_ID.load(Ordering::Relaxed);
+        let list = id != 0 && id == LIST_ID.load(Ordering::Relaxed);
+        let stealth = id != 0 && id == STEALTH_ID.load(Ordering::Relaxed);
+        let pen = id != 0 && id == PEN_ID.load(Ordering::Relaxed);
+        let esc = id != 0 && id == ESC_ID.load(Ordering::Relaxed);
         if esc {
             // The panel has the keyboard: Esc closes it, as it would without this hotkey.
             let app2 = app.clone();
@@ -153,7 +157,7 @@ pub(crate) fn init_hotkeys(app: &AppHandle) {
             });
             return;
         }
-        if !summon && !snap && !list && !stealth {
+        if !summon && !snap && !list && !stealth && !pen {
             return;
         }
         let app2 = app.clone();
@@ -166,6 +170,8 @@ pub(crate) fn init_hotkeys(app: &AppHandle) {
                 to_sidecar(&app2, &json!({ "type": "menu", "id": "stealthmode" }));
             } else if list {
                 to_sidecar(&app2, &json!({ "type": "show_list" }));
+            } else if pen {
+                to_sidecar(&app2, &json!({ "type": "menu", "id": "pen" }));
             } else {
                 to_sidecar(&app2, &json!({ "type": "snap" }));
             }
@@ -173,12 +179,13 @@ pub(crate) fn init_hotkeys(app: &AppHandle) {
     }));
 }
 
-/// Swaps one global shortcut (0 = show/hide, 1 = ask about an area, 2 = show the list, 3 = stealth mode). On failure (bad format, or
+/// Swaps one global shortcut (0 = show/hide, 1 = ask about an area, 2 = show the list, 3 = stealth mode, 4 = the user's pen layer). On failure (bad format, or
 /// another app owns it) the old one stays.
 pub(crate) fn set_hotkey(slot: usize, accel: &str) -> Result<(), String> {
     use global_hotkey::hotkey::HotKey;
     let new: HotKey = accel.parse().map_err(|e| format!("{e}"))?;
-    let id_slot = [&SUMMON_ID, &SNAP_ID, &LIST_ID, &STEALTH_ID][slot];
+    let id_slots = [&SUMMON_ID, &SNAP_ID, &LIST_ID, &STEALTH_ID, &PEN_ID];
+    let id_slot = id_slots.get(slot).copied().ok_or_else(|| format!("invalid hotkey slot {slot}"))?;
     HOTKEYS.with(|h| {
         let mut h = h.borrow_mut();
         let Some((manager, keys)) = h.as_mut() else { return Err("hotkeys unavailable".to_string()) };

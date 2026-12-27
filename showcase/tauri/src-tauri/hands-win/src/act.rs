@@ -841,13 +841,13 @@ impl Ctx {
                 self.done.push(format!("pressed {key}"));
             }
             "click_at" => {
-                let (Some(x), Some(y)) = (s.get("x").and_then(Value::as_f64), s.get("y").and_then(Value::as_f64)) else {
-                    return Err(format!("Step {n}: click_at needs x and y"));
+                let (Some(x), Some(y)) = (s.get("x").and_then(Value::as_f64).filter(|v| v.is_finite()), s.get("y").and_then(Value::as_f64).filter(|v| v.is_finite())) else {
+                    return Err(format!("Step {n}: click_at needs finite x and y"));
                 };
                 let global = s.get("global").and_then(Value::as_bool) == Some(true);
                 let (gx, gy) = if global { (x, y) } else { (self.w.r.x + x, self.w.r.y + y) };
                 self.emit_step("click_at", None, Some((gx, gy)), "", None);
-                click(gx, gy);
+                self.real_click(gx, gy)?;
                 self.done.push(format!("clicked at {},{}", x as i64, y as i64));
                 self.clicked_spot = true;
             }
@@ -970,7 +970,7 @@ pub fn act(arg: &str) -> ! {
             }
         }
         if what == "click_at" {
-            if let (Some(x), Some(y)) = (s.get("x").and_then(Value::as_f64), s.get("y").and_then(Value::as_f64)) {
+            if let (Some(x), Some(y)) = (s.get("x").and_then(Value::as_f64).filter(|v| v.is_finite()), s.get("y").and_then(Value::as_f64).filter(|v| v.is_finite())) {
                 let global = s.get("global").and_then(Value::as_bool) == Some(true);
                 let (gx, gy) = if global { (x, y) } else { (c.w.r.x + x, c.w.r.y + y) };
                 if let Some(name) = window_at(gx, gy).and_then(|u| hands_off(&u.exe)) {

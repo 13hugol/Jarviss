@@ -13,6 +13,8 @@
 //   {type:'interrupted'}           you cut in: stop playback now
 //   {type:'toolCall', calls}       [{id, name, args}]; answer with respond()
 //   {type:'interactionStatus', status}  IN_PROGRESS | IDLE (reported on interaction.status_update)
+//   {type:'usage', usage}          server usage metadata when provided
+//   {type:'reconnecting', attempt} reattaching to the same interaction after requires_reconnection
 //   {type:'error', reason, message}  reason: key | quota | network | dropped; the call is over
 // Difference from BidiGenerateContent: Duplex has no mid-session text input (pushNote drops silently) and no
 // input.audio.stop (endAudioStream is a no-op); function results go back as function_result events (no scheduling).
@@ -56,18 +58,20 @@ export async function duplexApi(key, load = () => import('@google/genai')) {
 /**
  * key, systemInstruction and tools may be values or functions (read again when the interaction is created).
  * api defaults to duplexApi(key). thinking.level: Gemini Live Duplex 1 accepts low | medium | high (Minimal/absent
- * becomes Medium when this transport is called directly; createLiveBrain maps the app's default to Low for
- * straightforward tool calls); Gemini Live 1 accepts minimal | low | medium | high (Minimal/absent becomes Minimal).
+ * becomes Medium when this transport is called directly; createLiveBrain also maps the app's unset/Minimal default to
+ * Medium, Google's documented Duplex default for reliable tool calling); Gemini Live 1 accepts minimal | low | medium | high (Minimal/absent becomes Minimal).
  * voice: a prebuilt voice name; absent or a replica id leaves
  * Google's Duplex default (Fola). proactiveVideo
  * is accepted for the common transport options; Duplex streams video frames whenever pushImage is called.
  */
-export function createDuplexLive({ emit, key, model = DUPLEX_LIVE_MODEL, voice, systemInstruction = '', tools, thinking = null, api, load }) {
+export function createDuplexLive({ emit, key, model = DUPLEX_LIVE_MODEL, voice, speechLang = 'auto', systemInstruction = '', tools, thinking = null, log = () => {}, api, load }) {
   let client = null, session = null, interactionId = null, gen = 0, stopped = true, tries = 0;
   let keepTimer = null, lastAudioAt = 0;
   let audioSeq = 0, audioId = null, audioLive = false; // current spoken segment: id + whether real audio went out
   let callSeq = 0, inProgress = false, reconnectWanted = false;
   let sentTools; // declarations sent at create/update, for refreshContext's diff
+  const unseenEvents = new Set();
+  const safeLog = (kind, data) => { try { log(kind, data); } catch {} };
   const transcripts = new Map(); // transcript_id → { source: 'user' | 'model', text }
   // Streamed tool calls can arrive as step.start/step.delta (arguments_delta)/step.stop instead of one function_call
   // event. Accumulate them by step index and emit once, on step.stop or requires_action, deduped by call id so a
@@ -75,25 +79,33 @@ export function createDuplexLive({ emit, key, model = DUPLEX_LIVE_MODEL, voice, 
   const pending = new Map(); // step index → { id, name, raw, text, fromDelta }
   const emittedCalls = new Set();
   const parseArgs = (raw) => {
-    if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw;
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) return { args: raw, ok: true };
     if (typeof raw === 'string' && raw.trim()) {
-      try { const v = JSON.parse(raw); return v && typeof v === 'object' && !Array.isArray(v) ? v : {}; } catch { return {}; }
+      try {
+        const v = JSON.parse(raw);
+        return v && typeof v === 'object' && !Array.isArray(v) ? { args: v, ok: true } : { args: {}, ok: false };
+      } catch { return { args: {}, ok: false }; }
     }
-    return {};
+    return { args: {}, ok: true };
   };
-  const emitCall = (id, name, rawArgs) => {
+  const emitCall = (id, name, rawArgs, via = 'function_call') => {
     if (!name) return;
     const callId = id || ('duplex-call-' + (++callSeq));
     if (emittedCalls.has(callId)) return;
     emittedCalls.add(callId);
+    const { args, ok: parseOk } = parseArgs(rawArgs);
+    safeLog('duplex_tool_call', { via, id: callId, name, argKeys: Object.keys(args), parseOk });
     setState('thinking');
-    emit({ type: 'toolCall', calls: [{ id: callId, name, args: parseArgs(rawArgs) }] });
+    emit({ type: 'toolCall', calls: [{ id: callId, name, args }] });
   };
-  const flushPendingCalls = () => {
+  const flushPendingCalls = (via = 'requires_action') => {
+    let flushed = 0;
     for (const [index, p] of [...pending]) {
       pending.delete(index);
-      emitCall(p.id, p.name, p.fromDelta ? p.text : (p.raw ?? p.text));
+      emitCall(p.id, p.name, p.fromDelta ? p.text : (p.raw ?? p.text), via);
+      flushed++;
     }
+    return flushed;
   };
   const live = { state: 'closed', get inProgress() { return inProgress; } };
   const setState = (s) => { if (live.state !== s) { live.state = s; emit({ type: 'state', state: s }); } };
@@ -188,16 +200,17 @@ export function createDuplexLive({ emit, key, model = DUPLEX_LIVE_MODEL, voice, 
         return;
       }
       case 'function_call': {
-        emitCall(ev.call_id ?? ev.id, ev.name, ev.arguments);
+        emitCall(ev.call_id ?? ev.id, ev.name, ev.arguments ?? ev.args, 'function_call');
         return;
       }
       case 'step.start': {
         const st = ev.step;
         if (st?.type === 'function_call') {
+          const initial = st.arguments ?? st.args;
           pending.set(ev.index, {
             id: st.id ?? st.call_id, name: st.name,
-            raw: typeof st.arguments === 'string' ? undefined : st.arguments,
-            text: typeof st.arguments === 'string' ? st.arguments : '',
+            raw: typeof initial === 'string' ? undefined : initial,
+            text: typeof initial === 'string' ? initial : '',
             fromDelta: false,
           });
           // A complete call carried on step.start with no deltas is emitted at step.stop (or requires_action).
@@ -205,6 +218,9 @@ export function createDuplexLive({ emit, key, model = DUPLEX_LIVE_MODEL, voice, 
         return;
       }
       case 'step.delta': {
+        if (ev.metadata?.total_usage && typeof ev.metadata.total_usage === 'object') {
+          emit({ type: 'usage', usage: ev.metadata.total_usage });
+        }
         if (ev.delta?.type === 'arguments_delta') {
           const p = pending.get(ev.index);
           if (p && typeof ev.delta.arguments === 'string') { p.fromDelta = true; p.text += ev.delta.arguments; }
@@ -212,8 +228,10 @@ export function createDuplexLive({ emit, key, model = DUPLEX_LIVE_MODEL, voice, 
         return;
       }
       case 'step.stop': {
+        const u = ev.usage ?? ev.step_usage;
+        if (u && typeof u === 'object') emit({ type: 'usage', usage: u });
         const p = pending.get(ev.index);
-        if (p) { pending.delete(ev.index); emitCall(p.id, p.name, p.fromDelta ? p.text : (p.raw ?? p.text)); }
+        if (p) { pending.delete(ev.index); emitCall(p.id, p.name, p.fromDelta ? p.text : (p.raw ?? p.text), 'step.stop'); }
         return;
       }
       case 'output.interrupted': {
@@ -224,21 +242,27 @@ export function createDuplexLive({ emit, key, model = DUPLEX_LIVE_MODEL, voice, 
       }
       case 'interaction.status_update': {
         const st = String(ev.status ?? '').toLowerCase();
+        safeLog('duplex_status', { status: st });
         if (st === 'in_progress') {
           if (!inProgress) { inProgress = true; emit({ type: 'interactionStatus', status: 'IN_PROGRESS' }); }
         } else if (st === 'requires_action') {
           // The interaction is waiting on a tool result, not idle: release any buffered call now (a producer may stop
           // without a step.stop) and keep inProgress true so the brain does not think the call went quiet.
-          flushPendingCalls();
+          const n = flushPendingCalls('requires_action');
+          if (!n && !emittedCalls.size) safeLog('duplex_requires_action_empty', {});
           if (!inProgress) { inProgress = true; emit({ type: 'interactionStatus', status: 'IN_PROGRESS' }); }
         } else if (st === 'idle' || st === 'completed') {
-          flushPendingCalls();
+          flushPendingCalls('idle_flush');
           if (inProgress) { inProgress = false; emit({ type: 'interactionStatus', status: 'IDLE' }); }
           if (live.state === 'thinking' || live.state === 'speaking') setState('listening');
         }
         return;
       }
       case 'interaction.requires_reconnection': reconnectWanted = true; return;
+      case 'usage': {
+        if (ev.usage && typeof ev.usage === 'object') emit({ type: 'usage', usage: ev.usage });
+        return;
+      }
       case 'interaction.completed':
       case 'interaction.cancelled': if (!stopped) fail('dropped', 'The Live call ended.'); return;
       case 'error': {
@@ -246,7 +270,15 @@ export function createDuplexLive({ emit, key, model = DUPLEX_LIVE_MODEL, voice, 
         fail(reasonFor(msg) ?? 'network', msg);
         return;
       }
-      default: return; // interaction.connected/created, media.*, step.*, usage: informational
+      default: {
+        if (ev?.usage && typeof ev.usage === 'object') emit({ type: 'usage', usage: ev.usage });
+        const et = String(ev?.event_type ?? '');
+        if (et && !['interaction.connected', 'interaction.created', 'media.active', 'media.standby'].includes(et) && !unseenEvents.has(et)) {
+          unseenEvents.add(et);
+          safeLog('duplex_unhandled', { event_type: et.slice(0, 64) });
+        }
+        return;
+      }
     }
   }
 
@@ -268,6 +300,8 @@ export function createDuplexLive({ emit, key, model = DUPLEX_LIVE_MODEL, voice, 
     if (++tries > RETRIES) { fail('dropped', 'The Live call kept dropping'); return; }
     stopKeepalive();
     session = null;
+    audioId = null; audioLive = false;
+    emit({ type: 'reconnecting', attempt: tries });
     await delay(250 * tries);
     if (g !== gen || stopped) return;
     await open(true);
@@ -292,13 +326,15 @@ export function createDuplexLive({ emit, key, model = DUPLEX_LIVE_MODEL, voice, 
         const levels = isDuplexModel(model) ? ['low', 'medium', 'high'] : ['minimal', 'low', 'medium', 'high'];
         const level = levels.includes(requested) ? requested : (isDuplexModel(model) ? 'medium' : 'minimal');
         const voiceName = voice && !/^voice(?:key)?_/i.test(voice) ? voice : null;
+        const lang = val(speechLang);
+        const speechLocale = lang && lang !== 'auto' && /^[a-z]{2,3}(?:-[A-Za-z0-9]{2,4})?$/.test(String(lang)) ? String(lang) : 'en-US';
         const params = {
           model, store: false,
           ...(system ? { system_instruction: system } : {}),
           ...(declarations?.length ? { tools: declarations } : {}),
           generation_config: {
             thinking_level: level,
-            ...(voiceName ? { speech_config: [{ voice: voiceName, language: 'en-US' }] } : {}),
+            ...(voiceName ? { speech_config: [{ voice: voiceName, language: speechLocale }] } : {}),
             audio_config: { input_stream: 'audio/pcm;rate=' + DUPLEX_IN_RATE },
           },
         };
@@ -314,6 +350,14 @@ export function createDuplexLive({ emit, key, model = DUPLEX_LIVE_MODEL, voice, 
         if (g !== gen || stopped) return;
         interactionId = created?.id;
         if (!interactionId) throw new Error('The Live Interactions API returned no interaction id');
+        safeLog('duplex_open', {
+          model,
+          thinkingLevel: level,
+          toolCount: declarations?.length ?? 0,
+          toolBytes: declarations?.length ? JSON.stringify(declarations).length : 0,
+          systemChars: system ? String(system).length : 0,
+          speechLocale,
+        });
       }
       conn = await client.connect(interactionId);
     } catch (err) {
@@ -324,7 +368,7 @@ export function createDuplexLive({ emit, key, model = DUPLEX_LIVE_MODEL, voice, 
     if (g !== gen || stopped) { try { conn.detach?.(); } catch {} return; }
     session = conn;
     setState('listening');
-    startKeepalive();
+    if (isDuplexModel(model)) startKeepalive();
     consume(conn, g);
   }
 
@@ -333,7 +377,7 @@ export function createDuplexLive({ emit, key, model = DUPLEX_LIVE_MODEL, voice, 
       if (!stopped) return;
       stopped = false; interactionId = null; client = null; tries = 0; reconnectWanted = false;
       inProgress = false; audioSeq = 0; audioId = null; audioLive = false; transcripts.clear();
-      pending.clear(); emittedCalls.clear();
+      pending.clear(); emittedCalls.clear(); unseenEvents.clear();
       await open(false);
     },
     stop() {
@@ -341,6 +385,8 @@ export function createDuplexLive({ emit, key, model = DUPLEX_LIVE_MODEL, voice, 
       stopped = true; gen++;
       stopKeepalive();
       transcripts.clear();
+      pending.clear(); emittedCalls.clear();
+      inProgress = false; audioId = null; audioLive = false;
       const s = session; session = null;
       if (s) {
         // Ask the server to finish the interaction (ends billing and keepalive), then close the socket locally.
@@ -360,17 +406,24 @@ export function createDuplexLive({ emit, key, model = DUPLEX_LIVE_MODEL, voice, 
     pushImage(data, mimeType = 'image/jpeg') {
       sendEvent({ event_type: 'input.video.append', mime_type: mimeType, data: toB64(data) });
     },
-    /** No mid-session text turns on Duplex: notes are dropped (livebrain doesn't call it for Duplex). */
-    pushNote() {},
+    /** Mid-session text turn: supported on gemini-live-1 (mode="immediate" barge-in); dropped on Duplex 1. */
+    pushNote(text) {
+      if (isDuplexModel(model) || !session || stopped) return;
+      const clean = String(text ?? '').trim();
+      if (!clean) return;
+      sendEvent({ event_type: 'input', content: [{ type: 'text', text: clean }], mode: 'immediate' });
+    },
     /** Tool results: [{id, name, response}] with the call ids from toolCall; each goes back as a function_result. */
     respond(functionResponses) {
       for (const r of functionResponses ?? []) {
         const resp = r?.response && typeof r.response === 'object' ? r.response : { output: r?.response };
         const error = resp.error != null ? String(resp.error) : null;
         const output = resp.output ?? resp.result ?? '';
+        const result = error ?? (typeof output === 'string' ? output : JSON.stringify(output));
+        safeLog('duplex_tool_result', { id: r?.id, name: r?.name, isError: !!error, chars: result.length });
         sendEvent({
           event_type: 'function_result', call_id: r?.id, name: r?.name, is_error: !!error,
-          result: error ?? (typeof output === 'string' ? output : JSON.stringify(output)),
+          result,
         });
       }
     },

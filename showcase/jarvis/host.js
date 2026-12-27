@@ -9,6 +9,8 @@
   const typing = (on) => invoke('set_typing', { on }).catch(() => {});
   // Drawings (ink.js) talk to the sidecar (started, waits done, buttons, closed cards) and arm the shell's click watch.
   if (Jarvis.ink) { Jarvis.ink.send = send; Jarvis.ink.invoke = (cmd, args) => invoke(cmd, args).catch(() => {}); }
+  // The user's pen layer (screenpen.js) sends its finished picture or its cancel to the sidecar the same way.
+  if (Jarvis.screenPen) Jarvis.screenPen.send = send;
   // The agents' corner (agent-home.js): Stop, Allow, file tiles and Open folder go to the sidecar.
   if (Jarvis.agentHome) Jarvis.agentHome.send = send;
   window.__jarvisClick = (x, y) => Jarvis.ink?.click(x, y);
@@ -30,18 +32,26 @@
   // Linux ("x11" or "wayland", set by the shell): clicks are let through by region instead (below).
   const LINUX = !!window.JARVIS_LINUX;
   const setHot = (h) => { if (!LINUX && h !== hot) { hot = h; invoke('set_hot', { hot: h }).catch(() => { hot = null; }); } };
+  // While the user's pen layer is open the whole overlay takes clicks, wherever the cursor is.
+  const penOn = () => !!Jarvis.screenPen?.active();
+  const refreshHot = () => {
+    if (penOn()) return setHot(true);
+    if (cursor && window.Jarvis?.ptr) setHot(Jarvis.ptr(cursor[0], cursor[1]) && !handsBusy && !Jarvis.game);
+    else setHot(false);
+  };
+  if (Jarvis.screenPen) Jarvis.screenPen.onClose = refreshHot;
   window.__jarvisPtr = (x, y, t) => {
     if (!window.Jarvis?.ptr) return;
     cursor = [x, y];
     Jarvis.ink?.ptr(x, y);
     Jarvis.askBar?.ptr(x, y);
     const h = Jarvis.ptr(x, y, t);
-    setHot(h && !handsBusy && !Jarvis.game);
+    setHot(penOn() || (h && !handsBusy && !Jarvis.game));
   };
   // The shell only sends the cursor when it moves, but what's under a resting cursor can change (an Allow button
   // grows into place there while a reply is spoken): look again a few times a second, or a click on it goes to the
   // app below until the mouse moves. Linux sends its click areas on a timer of its own (below).
-  if (!LINUX) setInterval(() => { if (cursor && window.Jarvis?.ptr) setHot(Jarvis.ptr(cursor[0], cursor[1]) && !handsBusy && !Jarvis.game); }, 120);
+  if (!LINUX) setInterval(() => { if (penOn() || (cursor && window.Jarvis?.ptr)) refreshHot(); }, 120);
   // macOS: a fullscreen game is in front (fullscreen.rs). It holds the cursor, so every click is its own and the
   // Sidekick stops following the cursor (agent.js).
   window.__jarvisGame = (on) => { if (!window.Jarvis) return; Jarvis.game = !!on; if (on) setHot(false); };
@@ -54,18 +64,23 @@
     setInterval(() => {
       if (!window.Jarvis?.hitTest) return;
       const rects = [];
-      const grown = (r) => rects.push(Math.floor(r[0]) - 8, Math.floor(r[1]) - 8, Math.ceil(r[2]) + 16, Math.ceil(r[3]) + 16);
-      for (const r of Jarvis.inkRects?.() ?? []) grown(r);
-      const card = Jarvis.panelRect?.();
-      if (card) grown(card);
-      const bar = Jarvis.askBarRect?.();
-      if (bar) grown(bar);
-      for (const r of Jarvis.homeRects?.() ?? []) grown(r);
-      const capsule = Jarvis.notchTakes?.() ? Jarvis.notchRect?.() : null;
-      if (capsule) grown(capsule);
-      // Sampled a little past the canvas: hit areas can reach beyond what's drawn.
-      const box = Jarvis.hitBox();
-      if (box) rects.push(...Jarvis.hitRects(Jarvis.hitTest, [box[0] - 48, box[1] - 48, box[2] + 96, box[3] + 96]));
+      if (penOn()) {
+        // The pen sheet takes every click on its screen.
+        rects.push(0, 0, Math.round(innerWidth), Math.round(innerHeight));
+      } else {
+        const grown = (r) => rects.push(Math.floor(r[0]) - 8, Math.floor(r[1]) - 8, Math.ceil(r[2]) + 16, Math.ceil(r[3]) + 16);
+        for (const r of Jarvis.inkRects?.() ?? []) grown(r);
+        const card = Jarvis.panelRect?.();
+        if (card) grown(card);
+        const bar = Jarvis.askBarRect?.();
+        if (bar) grown(bar);
+        for (const r of Jarvis.homeRects?.() ?? []) grown(r);
+        const capsule = Jarvis.notchTakes?.() ? Jarvis.notchRect?.() : null;
+        if (capsule) grown(capsule);
+        // Sampled a little past the canvas: hit areas can reach beyond what's drawn.
+        const box = Jarvis.hitBox();
+        if (box) rects.push(...Jarvis.hitRects(Jarvis.hitTest, [box[0] - 48, box[1] - 48, box[2] + 96, box[3] + 96]));
+      }
       const key = rects.join(','), now = performance.now();
       // Sent when it changes, and again every couple of seconds in case the window's shape was reset under it.
       if (key === sent && now - sentAt < 2000) return;
@@ -427,10 +442,12 @@
         endTalk();
         if (notchOn()) N().done({ speech: e.speech });
         if (e.listen) waitThenListen(e.listen);
+        Jarvis.aiPointer?.finish();
         reportSaid(e.speech);
         break;
       case 'error':
         dropAutoListen();
+        Jarvis.aiPointer?.finish();
         responding = false;
         a.working?.(false);
         if (agentish) { agentish = false; Jarvis.agentHome?.hatchOff(); }
@@ -551,11 +568,52 @@
 
   window.__jarvisHost = (m) => {
     Jarvis.wake?.(); // the frame loop naps while the sidekick is hidden
+    if (m.kind === 'stealth_hide') {
+      // Stealth turned on: everything already on screen goes at once, silently. The sidecar hides all UI from then
+      // on; this clears the leftovers (bubbles, cards, panel, notch, speech, asks, pending tools).
+      dropAutoListen();
+      if (saidWatch) { clearInterval(saidWatch); saidWatch = null; }
+      listenTake++;
+      if (ask) finishAsk(null);
+      endTalk();
+      if (hearing) { hearing = false; send({ type: 'listen_cancel' }); }
+      listen?.close(); listen = null;
+      if (heard) { heard.close(); heard = null; }
+      Jarvis.voiceOut?.stop();
+      Jarvis.askBar?.close();
+      for (const j of [current, ...jobs]) if (j && j.result === undefined) { j.result = false; j.h?.done(true); }
+      jobs.length = 0;
+      const a = getAgent();
+      a?.hand?.end?.();
+      if (a?.visible) a.hide({ instant: true });
+      if (agentish) { agentish = false; Jarvis.agentHome?.hatchOff(); }
+      Jarvis.notch?.close();
+      Jarvis.ink?.clear({ all: true });
+      Jarvis.screenPen?.close();
+      Jarvis.aiPointer?.close();
+      panel()?.close();
+      handsBusy = false;
+      refreshHot();
+      responding = false;
+      waveTurn = false;
+      research = false;
+      deferred = null;
+      liveOn = false; liveFresh = false; liveTooling = false;
+      return;
+    }
     if (m.kind === 'speech') { Jarvis.voiceOut?.handle(m); return; } // plays on, even while it changes screens
     if (held) { held.q.push(m); return; }
     if (m.kind === 'notch') { if (Jarvis.notch) { Jarvis.notch.enabled = !!m.on; if (m.style) Jarvis.notch.style = m.style; if (!m.on) Jarvis.notch.close(); } return; }
     if (m.kind === 'clock') { Jarvis.clockOn = !!m.on; return; }
     if (m.kind === 'sound') { if (Jarvis.sfx) Jarvis.sfx.enabled = m.on; return; }
+    // A camera photo or short video for a moment (capture.js answers the sidecar with capture_done).
+    if (m.kind === 'capture') { Jarvis.capture?.(m); return; }
+    // The user's pen layer: the sidecar sends the screen capture (pen_open); only the overlay showing it takes it.
+    if (m.kind === 'pen_open') { Jarvis.screenPen?.open(m); refreshHot(); return; }
+    if (m.kind === 'pen_close') { Jarvis.screenPen?.close(); refreshHot(); return; }
+    // Jarvis's own pointer: it shows where it is looking or acting in another app. Presentation only, and only
+    // the overlay showing that spot draws it.
+    if (m.kind === 'aipointer') { Jarvis.aiPointer?.handle(m); return; }
     if (m.kind === 'size') { for (const t of Jarvis.tiles ?? []) t.creature.setForm?.(m.size); return; }
     if (m.kind === 'look') {
       for (const t of Jarvis.tiles ?? []) t.creature.setLook?.(m.look);
@@ -563,23 +621,25 @@
       if (Jarvis.notch) { Jarvis.notch.name = NAMES[m.look] ?? NAMES.jarvis; Jarvis.notch.look = m.look; }
       return;
     }
+    if (m.kind === 'hands') {
+      // on/off: it is acting in another app. In between: where each step lands (global screen points) and when a
+      // step takes the real cursor; the Sidekick hops there in its cursor form instead of chasing the cursor, and
+      // Jarvis's own pointer follows along (aipointer.js). Handled before the tile check: it works without one.
+      Jarvis.aiPointer?.handle(m);
+      const hand = getAgent()?.hand;
+      if (m.step && Array.isArray(m.step.bounds) && m.step.bounds.length === 4) {
+        const [x, y, w, h] = m.step.bounds, o = Jarvis.origin ?? { x: 0, y: 0 }, px = x + w / 2 - o.x, py = y + h / 2 - o.y;
+        // A spot on another display isn't this overlay's to show.
+        if (px >= 0 && py >= 0 && px <= innerWidth && py <= innerHeight) { hand?.begin(); hand?.at(px, py); }
+      } else if (m.borrow) hand?.begin();
+      else { handsBusy = !!m.on; if (handsBusy) { if (!penOn()) setHot(false); } else { hand?.end(); refreshHot(); } }
+      return;
+    }
     if (!getAgent()) return;
     if (m.kind === 'agents') {
       // A launch flies out of the visible Jarvis (or from the cursor); the hatch, when there is one, wins.
       const a = getAgent();
       Jarvis.agentHome?.event(m.e, { from: a.visible ? [a.pos.x, a.pos.y] : cursor });
-      return;
-    }
-    if (m.kind === 'hands') {
-      // on/off: it is acting in another app. In between: where each step lands (global screen points) and when a
-      // step takes the real cursor; the Sidekick hops there in its cursor form instead of chasing the cursor.
-      const hand = getAgent().hand;
-      if (m.step) {
-        const [x, y, w, h] = m.step.bounds, o = Jarvis.origin ?? { x: 0, y: 0 }, px = x + w / 2 - o.x, py = y + h / 2 - o.y;
-        // A spot on another display isn't this overlay's to show.
-        if (px >= 0 && py >= 0 && px <= innerWidth && py <= innerHeight) { hand?.begin(); hand?.at(px, py); }
-      } else if (m.borrow) hand?.begin();
-      else { handsBusy = !!m.on; if (handsBusy) setHot(false); else hand?.end(); }
       return;
     }
     if (m.kind === 'greet') { getAgent().act('wave'); return; }
@@ -614,15 +674,16 @@
   // reminders card does while it shows (it goes by itself in a few seconds).
   // A voice turn counts too: on macOS the sidekick steps away while the mic is on and until the answer shows.
   // So does a Live call, open or being made: Esc hangs it up, the same hang-up as a tap of the talk chord.
-  const up = () => !!(liveOn || getAgent()?.visible || Jarvis.notch?.active || ask || Jarvis.panel?.isOpen || Jarvis.ink?.playing || Jarvis.ink?.loose || Jarvis.ink?.reminding || hearing || waveTurn || Jarvis.voiceOut?.playing());
+  const up = () => !!(liveOn || getAgent()?.visible || Jarvis.notch?.active || ask || Jarvis.panel?.isOpen || Jarvis.ink?.playing || Jarvis.ink?.loose || Jarvis.ink?.reminding || Jarvis.screenPen?.active() || hearing || waveTurn || Jarvis.voiceOut?.playing());
   function onEsc() {
     dropAutoListen();
+    if (Jarvis.screenPen?.active()) { Jarvis.screenPen.cancel(); refreshHot(); return; }
     const a = getAgent();
     if (!a || !up()) return;
     if (ask) { finishAsk(null); return; }
     if (liveOn) { send({ type: 'live_hangup', via: 'esc' }); return; }
     if (hearing) { hearing = false; send({ type: 'listen_cancel' }); return; }
-    if (responding || Jarvis.voiceOut?.playing()) { send({ type: 'menu', id: 'stop', via: 'esc' }); Jarvis.voiceOut?.stop(); return; }
+    if (responding || Jarvis.voiceOut?.playing()) { Jarvis.aiPointer?.finish(); send({ type: 'menu', id: 'stop', via: 'esc' }); Jarvis.voiceOut?.stop(); return; }
     // A drawing on screen: Esc takes it all away (and the sidecar forgets its parts).
     if (Jarvis.ink?.busy) { Jarvis.ink.clear({ all: true }); send({ type: 'ink_cleared' }); return; }
     if (Jarvis.panel?.isOpen) Jarvis.panel.close();

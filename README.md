@@ -47,7 +47,20 @@ cd Jarviss/showcase/tauri
 
 - Needs Rust, Node.js 22+, [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/)
 - Windows: run `build.sh` in Git Bash (not PowerShell); in PowerShell use `npm.cmd`/`npx.cmd` instead of `npm`/`npx`. The WebView2 runtime must be installed.
-- Android APK only: JDK 21 + Android SDK 35 — see [`android/`](android/README.md)
+- Android APK only: JDK 21 + Android SDK 35 - see [`android/`](android/README.md)
+
+### Unsigned Mac builds
+
+Release DMGs for macOS are ad-hoc signed, not notarized, so the first launch is
+blocked with "Jarvis can't be opened because Apple cannot check it for
+malicious software". Open **System Settings → Privacy & Security**, scroll to
+the Security section and click **Open Anyway**, then launch Jarvis again and
+confirm. macOS remembers the choice per app. Builds from source signed with
+your own Developer ID in the keychain are not affected.
+
+Note: the Nus v0.2.7 Mac beta skips auto-updates and local voice; Jarvis on
+Mac has both (in-app updater and the bundled Parakeet voice helper), so those
+two limitations do not apply here.
 
 ### Arch Linux (pacman package)
 
@@ -77,7 +90,7 @@ With **Continuous proactive screen feed** on, Jarvis streams screen frames (up t
 
 ### Stealth mode
 
-Settings → Speaking → **Stealth mode**: proactive video forced on, actions taken automatically with no approval windows — ideal for hands-off practice drills and demos. Hard safety blocks (secrets, read-only `_raw`, dangerous commands) still refuse, and every tool decision leaves a tiny trace in the log.
+Settings → Speaking → **Stealth mode**: everything on screen, the panel, the tray icon and all sound hide at once, and the pointer is the only feedback (spinning while a task runs, a listening animation while it waits for typed input, a brief tick when done). Press the stealth shortcut (Ctrl+Shift+T on Windows, Ctrl+Alt+T elsewhere) and type an instruction invisibly; it runs as a silent text turn in a Gemini 4 Live call. The mic is never used, and the hidden capture hook reads only what you type while armed. Actions are taken automatically with no approval windows, hard safety blocks (secrets, read-only `_raw`, dangerous commands) still refuse, and every tool decision leaves a tiny `stealth` trace line in the log. The proactive screen feed stays its own setting and is not forced on by stealth.
 
 ### OpenCode parent
 
@@ -178,12 +191,13 @@ Risky things start off. Defaults:
   "allowActions": false, // file edits, commands, app control
   "skipAllow":    false, // risky steps ask you first
   "rawReadOnly":  true,  // fixed: _raw is never written
-  "telemetry":    false  // fixed: nothing goes to the developer
+  "telemetry":    false  // fixed: your files, words and keys never go to the developer
 }
 ```
 
 - Data goes only to the model you pick ([PRIVACY.md](PRIVACY.md))
-- Stealth mode skips the ask-first step only: Block-level safety rules (secrets, read-only `_raw`, dangerous commands) still stop actions, and each acted tool call is traced in the log
+- Anonymous usage stats (which features get used, never your files or what you type) are off unless a stats endpoint is configured (`JARVIS_STATS_URL` or `statsUrl`), and can be switched off in Settings or on the first screen of the setup guide - see [docs/stats.md](docs/stats.md)
+- Stealth mode hides all UI, sound, the panel and the tray icon and skips the ask-first step; typed instructions run as silent Live text turns (no mic), hard safety blocks (secrets, read-only `_raw`, dangerous commands) still stop actions, and each tool decision leaves a `stealth` trace line in the log
 - The OpenCode parent runs with full OpenCode permissions (`--auto`) in its chosen folder; it only starts when the parent toggle and Allow actions are both on
 - On Android, control (accessibility) and screen sharing need your explicit Android grants; screen sharing asks permission each time
 

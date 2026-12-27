@@ -79,6 +79,7 @@ for (const title of [
   "title: m.title || 'timeline'", "title: m.title || 'map'", "title: m.title || 'math'", "title: m.title || 'figure'",
   "title: 'molecule'", "title: 'mind map'", "title: 'list'", "title: m.label || 'clipping'", "title: 'sources'",
   "title: 'photo'", "title: m.title || m.label || 'model'", "title: m.title || 'flow'", "title: m.title || 'quiz'",
+  "title: m.title || 'panel'",
 ]) {
   const at = ink.indexOf(title);
   assert.ok(at >= 0, `ink has ${title}`);

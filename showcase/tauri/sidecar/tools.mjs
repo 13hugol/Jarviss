@@ -8,14 +8,17 @@ import path from 'node:path';
 import { createWebFetchTool, createWebSearchTool, runSideWebSearch, runSideWebSearchViaClaudeCode } from '@kenkaiiii/ggcoder/web';
 import { z } from 'zod';
 import { parseSipsSize, readProblem, rematch, sameBounds, shotFits, shotMap, shotProblem, shotUnits, snapRect, toScreen } from './pointing.mjs';
-import { ASK, BLOCK, checkDrawAction, checkFetch, checkOpen, checkRead, checkWrite, classifyCommand, isRiskyClick, isYes, riskyKind } from './safety.mjs';
-import { CARDS, DrawArgs, LIMITS, checkDraw, createLists, createParts, createPhotos, describeParts, faviconFor, pickTextMatch, quizNote, resolveTargets, wholeLines } from './draw.mjs';
+import { ASK, BLOCK, SAFE, checkDrawAction, checkFetch, checkOpen, checkRead, checkWrite, classifyCommand, isRiskyClick, isYes, riskyKind } from './safety.mjs';
+import { CARDS, CustomUI, DrawArgs, LIMITS, checkCustomUI, checkDraw, createLists, createParts, createPhotos, describeParts, faviconFor, pickTextMatch, quizNote, resolveTargets, wholeLines } from './draw.mjs';
 import { plain } from './intro.mjs';
 import { linuxSession, seesPointer } from './platform.mjs';
 import { DIR, addCommitment, addFlow, forgetFact, getCommitment, getFlow, listFlows, parseDue, parseRepeat, repeatLabel, searchFlows, updateCommitment, updateFlow } from './store.mjs';
 import { snoozeTarget, snoozeUntil } from './snooze.mjs';
 import { addJob, getJob, jobsText, removeJob, updateJob } from './jobs.mjs';
 import { deleteSkill, fetchSkills, installSkill, listSkills, readSkill, readSkillFile, saveSkill, screenSkill, skillFiles } from './skills.mjs';
+import { deleteExtension, listExtensions, readExtension, saveExtension } from './extensions.mjs';
+import { forgetMoment, getMoment, listMoments, momentDetail, momentLine, readMomentImage, saveMoment, searchMoments, updateMoment } from './moments.mjs';
+import { formatRemaining } from './timers.mjs';
 
 /** Tools slow enough to want a spoken beat first ("One sec."). In a Live call they also don't block it: she says the
  *  beat and stays free (livebrain.mjs). */
@@ -277,7 +280,7 @@ export function oneYesNoAtATime(ask) {
   };
 }
 
-export function createTools({ allowActions, ui, ask, openUrl, onCommitments, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null }) {
+export function createTools({ allowActions, ui, ask, openUrl, onCommitments, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, extensions = null, moments = null, timers = null, snippets = null, undo = null, privacy = null, copyTextFn = copyText }) {
   // Relative paths (and run_command) start in workdir: ~/Jarvis for the chat, its own folder for an agent.
   // fileDir: where the file tools' relative paths and run_command start instead, when set (the chat's second brain,
   // secondbrain.mjs), so `grep x _context/…` finds the same notes read_file does. Its read-only folders still hold.
@@ -330,7 +333,12 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
       let ev;
       try { ev = JSON.parse(line.slice(1)); } catch { return; }
       if (ev.ev === 'borrow') ui({ kind: 'hands', borrow: true });
-      else if (ev.ev === 'step' && Array.isArray(ev.bounds) && ev.bounds.length === 4 && ev.bounds.every(Number.isFinite)) ui({ kind: 'hands', step: { bounds: ev.bounds } });
+      else if (ev.ev === 'step' && Array.isArray(ev.bounds) && ev.bounds.length === 4 && ev.bounds.every(Number.isFinite)) {
+        // Only the action word (never the typed text or a label) rides along, so the pointer chip can say what it does.
+        const step = { bounds: ev.bounds };
+        if (typeof ev.do === 'string' && ev.do) step.do = ev.do.slice(0, 24);
+        ui({ kind: 'hands', step });
+      }
     } : undefined;
     let r;
     try { r = await runHands(args, { timeout: 120_000, onLine }); } finally { if (acting) ui({ kind: 'hands', on: false }); }
@@ -355,6 +363,9 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
       return read();
     });
     lastRead = { win: res.window.id, app: res.window.app, controls: res.controls, turn };
+    // Jarvis's pointer goes to the window it reads (the overlay showing that screen draws it).
+    const wb = res.window.bounds;
+    if (Array.isArray(wb) && wb.length === 4 && wb.every(Number.isFinite)) ui({ kind: 'aipointer', focus: { bounds: wb, do: 'read' } });
     const others = (all?.windows ?? []).filter((w) => w.app === res.window.app && w.id !== res.window.id).length;
     const head = `${res.window.app}${res.window.title ? ` — ${res.window.title}` : ''}${others ? ` (front window; ${res.window.app} has ${others} more, which draw with text also searches)` : ''}`;
     if (!res.controls.length) return `${head}\n${res.note}`;
@@ -377,6 +388,8 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     const res = await hands('capture', file, spec, '1568');
     const size = Array.isArray(res.pixels) && res.pixels.length === 2 ? res.pixels : await fitImage(file);
     const bounds = res.window?.bounds ?? res.bounds;
+    // Looking at what it captures: the pointer shows up there too (not for a proactive glance, which has no ask).
+    if (track && Array.isArray(bounds) && bounds.length === 4 && bounds.every(Number.isFinite)) ui({ kind: 'aipointer', focus: { bounds, do: 'look' } });
     // area: what the picture covers when it's more than the window (its child windows too); bounds still tell
     // whether the window moved.
     const area = res.area ?? bounds;
@@ -398,6 +411,18 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     const viaHands = process.platform === 'darwin' || (process.platform === 'win32' && HANDS);
     const t = String(target || 'screen').trim();
     const track = ctx?.proactive !== true;
+    if (privacy?.isEnabled?.()) {
+      let checkTarget = null;
+      if (t === 'screen' || t === 'front') checkTarget = await frontNow().catch(() => null);
+      else if (!t.startsWith('window:')) checkTarget = { app: t, title: '', url: '' };
+      if (checkTarget) {
+        const priv = privacy.isSensitive(checkTarget);
+        if (priv?.blocked) {
+          if (!track) return { content: [{ type: 'text', text: priv.reason }], skippedPrivacy: true };
+          throw new Error(`${priv.reason} Tell ${userName} briefly that privacy guard skipped capturing it.`);
+        }
+      }
+    }
     const shot = viaHands ? await handsShot(file, t, track).catch((e) => { if (process.platform === 'win32' && t === 'screen') return null; throw e; }) : null;
     if (shot) return shot;
     if (process.platform === 'win32') {
@@ -454,6 +479,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
   // Pictures looked at with see_photo: a photo's labels are only drawn on one of these.
   const photos = createPhotos();
   const buttons = new Map(); // part id → the button's action, for when it's clicked
+  const customActions = new Map(); // part id → a custom card's action buttons, by index
   const quizzes = new Map(); // part id → the quiz drawn there, to score what was clicked
   const lists = createLists(); // part id → a drawn checklist, with what the user changed on it
   // Parts of drawings that go by themselves (the tour, the setup showcase): about no window, so switching windows keeps them.
@@ -461,7 +487,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
   // Cards the user pinned (ink.js): the overlay keeps them through clears and window changes, so they're remembered here too.
   const pinned = new Set();
   const keepPinned = (id) => pinned.has(id);
-  const forgetInk = () => { parts.clear(keepPinned); lists.clear(keepPinned); for (const m of [buttons, quizzes]) for (const id of [...m.keys()]) if (!pinned.has(id)) m.delete(id); for (const id of [...loose]) if (!pinned.has(id)) loose.delete(id); };
+  const forgetInk = () => { parts.clear(keepPinned); lists.clear(keepPinned); for (const m of [buttons, customActions, quizzes]) for (const id of [...m.keys()]) if (!pinned.has(id)) m.delete(id); for (const id of [...loose]) if (!pinned.has(id)) loose.delete(id); };
   const windowBound = () => parts.ids.some((p) => !loose.has(p));
   const ink = { waits: new Map(), turn: -1, active: 0, front: '', win: null, page: '', watch: null, checks: [], fresh: new Set() };
   const inkWait = (key, ms, signal) => new Promise((resolve) => {
@@ -472,14 +498,14 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     signal?.addEventListener('abort', stop, { once: true });
     ink.waits.set(key, done);
   });
-  const clearScreenInk = (stop = false) => { parts.clearScreen(); for (const id of buttons.keys()) if (!parts.has(id)) buttons.delete(id); ui({ kind: 'agent', e: { type: 'ink_clear', screen: true, stop } }); };
+  const clearScreenInk = (stop = false) => { parts.clearScreen(); for (const id of buttons.keys()) if (!parts.has(id)) buttons.delete(id); for (const id of customActions.keys()) if (!parts.has(id)) customActions.delete(id); ui({ kind: 'agent', e: { type: 'ink_clear', screen: true, stop } }); };
   const clearAllInk = () => { forgetInk(); ui({ kind: 'agent', e: { type: 'ink_clear' } }); };
   // Cancelled: what this request drew goes (#113); cards kept from before it (draw keep) stay.
   const cancelInk = () => {
     if (!parts.ids.some((p) => !ink.fresh.has(p) && !pinned.has(p))) return clearAllInk();
     const ids = [...ink.fresh].filter((p) => parts.has(p) && !pinned.has(p));
-    for (const p of ids) { parts.remove(p); buttons.delete(p); quizzes.delete(p); lists.drop(p); loose.delete(p); }
-    parts.clearScreen(); for (const p of buttons.keys()) if (!parts.has(p)) buttons.delete(p);
+    for (const p of ids) { parts.remove(p); buttons.delete(p); customActions.delete(p); quizzes.delete(p); lists.drop(p); loose.delete(p); }
+    parts.clearScreen(); for (const p of buttons.keys()) if (!parts.has(p)) buttons.delete(p); for (const p of customActions.keys()) if (!parts.has(p)) customActions.delete(p);
     ui({ kind: 'agent', e: { type: 'ink_clear', screen: true, stop: true, parts: ids } });
   };
   // The window a drawing belongs to: the front window's id and place. Its title isn't part of it (a page updating
@@ -673,6 +699,11 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
         const v = checkDrawAction({ kind: m.action ? 'button' : m.kind, url: m.url, text: m.text, action: m.action }, { allowActions: allowActions() });
         if (v.level === BLOCK) throw new Error(`Blocked for safety: ${v.reason}`);
       }
+      // A custom panel's action buttons follow the same rules as a button mark.
+      if (m.kind === 'custom') for (const a of m.actions ?? []) {
+        const v = checkDrawAction({ kind: 'button', action: a }, { allowActions: allowActions() });
+        if (v.level === BLOCK) throw new Error(`Blocked for safety: ${v.reason}`);
+      }
     }
     // Pictures and favicons are fetched all at once (each is a network round trip).
     await Promise.all(marks.map(async (m) => {
@@ -718,7 +749,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     if (ink.turn !== turn && !edits.length && parts.ids.length) { if (args.keep) clearScreenInk(true); else clearAllInk(); }
     if (ink.turn !== turn) ink.fresh = new Set();
     ink.turn = turn;
-    for (const e of edits) if (e.do === 'erase') { parts.remove(e.part); lists.drop(e.part); } else if (e.do === 'clear') { parts.clear(); lists.clear(); pinned.clear(); }
+    for (const e of edits) if (e.do === 'erase') { parts.remove(e.part); buttons.delete(e.part); customActions.delete(e.part); quizzes.delete(e.part); lists.drop(e.part); loose.delete(e.part); pinned.delete(e.part); } else if (e.do === 'clear') { parts.clear(); buttons.clear(); customActions.clear(); quizzes.clear(); lists.clear(); loose.clear(); pinned.clear(); }
     // One segment per beat: each is sent as soon as its places are found, so the first marks draw while the rest
     // are still being looked up (each lookup is a helper round trip). after: it comes after a click or hover.
     const segs = beats.map((b, i) => ({ from: i, to: i + 1, after: i > 0 && !!beats[i - 1].wait }));
@@ -757,8 +788,9 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
         // Only a few cards stay up at once (the overlay closes the oldest as each new one is drawn), so the oldest are
         // forgotten here too. Eight cards at once covered the screen, and the last one landed on top of the first.
         // A deep explanation shows one big card at a time.
-        else for (const p of parts.trimCards(args.deep ? 1 : LIMITS.cardsShown, (q) => loose.has(q) || pinned.has(q))) { shut.push(p); buttons.delete(p); lists.drop(p); }
+        else for (const p of parts.trimCards(args.deep ? 1 : LIMITS.cardsShown, (q) => loose.has(q) || pinned.has(q))) { shut.push(p); buttons.delete(p); customActions.delete(p); lists.drop(p); }
         for (const b of seg) for (const m of b.marks) if (m.action && m.part) buttons.set(m.part, m.action);
+        for (const b of seg) for (const m of b.marks) if (m.kind === 'custom' && m.actions?.length && m.part) customActions.set(m.part, m.actions);
         for (const b of seg) for (const m of b.marks) if (m.kind === 'quiz' && m.part) quizzes.set(m.part, m);
         for (const b of seg) for (const m of b.marks) if (m.kind === 'list' && m.part) lists.set(m.part, m);
         const out = seg.map((b, j) => ({ ...b, n: sg.from + j + 1, caption: plain(b.say), voiced: voice(b.say) }));
@@ -797,9 +829,14 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
   const inkEvents = {
     started: (id, seg) => ink.waits.get(`${id}:start:${seg}`)?.('started'),
     waitDone: (id, beat, result) => ink.waits.get(`${id}:wait:${beat}`)?.(['clicked', 'hovered', 'skipped'].includes(result) ? result : 'skipped'),
-    closed: (part) => { parts.remove(String(part)); buttons.delete(String(part)); lists.drop(String(part)); loose.delete(String(part)); pinned.delete(String(part)); },
+    closed: (part) => { parts.remove(String(part)); buttons.delete(String(part)); customActions.delete(String(part)); lists.drop(String(part)); loose.delete(String(part)); pinned.delete(String(part)); },
     pinned: (part, on) => { if (!on) pinned.delete(String(part)); else if (parts.has(String(part))) pinned.add(String(part)); },
-    button: (part) => buttons.get(String(part)) ?? null,
+    // A button's action: a plain button stores one; a custom panel's action buttons are a list, chosen by index.
+    button: (part, index = null) => {
+      const p = String(part), list = customActions.get(p);
+      if (Number.isInteger(index) && list?.[index]) return list[index];
+      return buttons.get(p) ?? list?.[0] ?? null;
+    },
     // A quiz was answered on screen (the option clicked for each question): how it went, in words for the model.
     quizDone: (part, picks) => quizNote(quizzes.get(String(part)), picks),
     // A drawn list changed on its card (tick, add, edit): the items after it (null if nothing changed). The part's
@@ -968,7 +1005,7 @@ beats: [{say, marks, wait?}]. say: one short line, under 20 words, spoken and ca
 Places (at, to, tie), best first: {text: the exact words shown on screen} (exact bounds, scrolls to it; target 'screen' searches every app; also words inside paragraphs, text in images or canvases, and a single character, which matches case); add every: true to mark every place that text appears (each letter s, each mention of a word), one mark per place, and within: {x, y, w, h} (screenshot pixels, x, y the centre) to keep to one part of the screen (every s in one sentence); {id} from read_window, for controls without words; {x, y, w, h} pixels in your latest screenshot, for icons, shapes and areas without words: x, y is the thing's centre, and w, h its whole width and height; the box is then fitted to what's really drawn there, so a close guess is enough.
 Which mark: one control they should click: target (with wait 'click' in a walkthrough); one thing to notice: ring (follows its shape; r sets the corner radius); a small spot or icon: point; a region or panel: frame; key words: underline (outdated ones: strike); right or wrong: check, cross; order of steps: num; a name beside something: label (text) or label on any mark; how two things relate: connect (at → to; flow: true runs moving dots along it, for something that travels or keeps happening); an odd-shaped group: trace (points); scroll here: scroll (dir); one thing above all else: spotlight (sparingly); something to hover: hover with wait 'hover'; big words: write (text, size).
 Walkthroughs ("how do I…"): one beat per step, each a target on that step's control with label and wait 'click'; the next step is found after they click, on the screen as it is then.
-Explanations that a picture makes clearer go on cards beside the window (tie connects a card to what it explains; every card can take a title, and card_size: small for an aside, large for something to read closely (a dense table, a detailed graph or diagram), full to fill the screen for something to study; normal by default. They can still resize it or make it full screen themselves): card (heading, text, items, sources), note (text, tone), list (title, items): a checklist; the user can tick items off, add items and edit them on the card, and what they changed reaches you with their next message (to-dos they want kept and reminded of go in remember_commitment instead), mindmap (title: the topic; branches [{text, items: up to 6 short points, tone}], 2 to 8) for a topic and its parts at a glance (the user clicks a branch to open its points), clip (title, text), sources ([{name, url}]), legend (keys [{tone, text}]).
+Explanations that a picture makes clearer go on cards beside the window (tie connects a card to what it explains; every card can take a title, and card_size: small for an aside, large for something to read closely (a dense table, a detailed graph or diagram), full to fill the screen for something to study; normal by default. They can still resize it or make it full screen themselves): card (heading, text, items, sources), note (text, tone), list (title, items): a checklist; the user can tick items off, add items and edit them on the card, and what they changed reaches you with their next message (to-dos they want kept and reminded of go in remember_commitment instead), mindmap (title: the topic; branches [{text, items: up to 6 short points, tone}], 2 to 8) for a topic and its parts at a glance (the user clicks a branch to open its points), clip (title, text), sources ([{name, url}]), legend (keys [{tone, text}]), custom (heading, text, items, sources, actions [{label, do: ask|open|copy, value}]): a custom panel with its own action buttons, for a screen the user asked you to build on the fly (also save it as an extension to reuse).
 photo (query: a thing with a Wikipedia page, or url; text = caption). To name its parts add labels [{text, x, y}], x and y as fractions of the picture from its top left (0 to 1): only after see_photo has shown you that same picture, never from memory.
 Numbers: bars (bars [{label, value, tone}], unit) compares amounts; graph (x_range, y_range, plots [{points, tone, label}], dots [{x, y, label}]) is for curves and change over time; timeline (events [{when, text}]) for dates. table (columns [headings], rows [[one cell per column]], up to ${LIMITS.columns} by ${LIMITS.rows}) compares things side by side: the first column names each row, cells stay short, and a cell of exactly "yes" or "no" is drawn as a tick or a cross.
 flow (nodes [{id, text, shape: box|round|diamond, tone}], links [{from, to, label, flow}] by node id, dir: down|right) for a process, cause and effect or a decision: round for a start or an end, diamond for a question, flow: true runs moving dots along a link (what travels: data, blood, current), animate: true on the flow runs them along every link. Up to ${LIMITS.nodes} nodes, a few words each; it lays itself out.
@@ -1015,6 +1052,36 @@ A drawing stays until the user clears it or the window changes; your next drawin
         // -e and -- keep a pattern like "--pre=cmd" from being read as an option (rg --pre runs programs).
         let r = await run('rg', ['-n', '--max-count', '5', '--max-columns', '200', '-e', pattern, '--', d]);
         if (r.err?.code === 'ENOENT') r = await run('grep', ['-rnI', '-m', '5', '-E', '-e', pattern, '--', d]);
+        if (r.err?.code === 'ENOENT') {
+          let re;
+          try { re = new RegExp(pattern); } catch (e) { throw new Error(`Invalid search pattern: ${e.message}`); }
+          const hits = [], stack = [d];
+          let total = 0;
+          while (stack.length && total < 12_500 && hits.length < 500) {
+            const cur = stack.pop();
+            let st;
+            try { st = await fs.lstat(cur); } catch { continue; }
+            if (st.isSymbolicLink() || checkRead(cur, HOME).level !== SAFE) continue;
+            if (st.isDirectory()) {
+              const ents = await fs.readdir(cur).catch(() => []);
+              for (let i = ents.length - 1; i >= 0; i--) stack.push(path.join(cur, ents[i]));
+              continue;
+            }
+            if (!st.isFile() || st.size > 2 * 1024 * 1024) continue;
+            let buf;
+            try { buf = await fs.readFile(cur); } catch { continue; }
+            if (buf.subarray(0, 8192).includes(0)) continue; // skip binary files like grep -I
+            const fileLines = buf.toString('utf8').split(/\r?\n/);
+            let count = 0;
+            for (let i = 0; i < fileLines.length && count < 5 && total < 12_500 && hits.length < 500; i++) {
+              const line = fileLines[i];
+              if (!re.test(line)) continue;
+              const entry = `${cur}:${i + 1}:${line.length > 200 ? line.slice(0, 200) : line}`;
+              hits.push(entry); total += entry.length + 1; count++;
+            }
+          }
+          return clip(hits.join('\n') || 'No matches.', 12_000);
+        }
         return clip(r.stdout || 'No matches.', 12_000);
       },
     },
@@ -1048,8 +1115,10 @@ A drawing stays until the user clears it or the window changes; your next drawin
         const v = checkWrite(p, HOME, { exists, own, readOnly: readOnly() });
         const f = allowed(v);
         if (v.level === ASK && !(await confirm(v.reason, ctx))) throw new Error(`${userName} said no, so I didn't write ${p}.`);
+        const prevBuffer = exists && undo ? await fs.readFile(f).catch(() => null) : null;
         await fs.mkdir(path.dirname(f), { recursive: true });
         await fs.writeFile(f, content);
+        if (undo) await undo.recordFileWrite({ filePath: f, existed: exists, prevBuffer, readOnly: readOnly() }).catch(() => {});
         return `Wrote ${content.length} characters to ${f}.`;
       },
     },
@@ -1299,6 +1368,138 @@ A drawing stays until the user clears it or the window changes; your next drawin
       parameters: z.object({ name: z.string().min(1).max(60) }),
       execute: async ({ name }) => { const s = await deleteSkill(name); if (!s) throw new Error(`No skill called "${name}".`); skills.changed?.(null); return `Removed the skill ${s.slug}.`; },
     }] : []),
+    ...(extensions ? [{
+      name: 'show_custom_ui',
+      description: `Build and show a custom panel (a custom card: heading, text, items, sources, actions [{label, do: ask|open|copy, value}], tone, card_size) on screen right away, without rebuilding the app: when ${userName} asks for a custom screen, panel, widget or layout of their own, or to show one of their saved extensions (pass extension: its name). Say one short line in your reply; every field is data drawn by the overlay's own card code, no code runs.`,
+      parameters: CustomUI.extend({ extension: z.string().max(60).optional(), target: z.string().optional() }),
+      execute: async ({ extension, target, ...given }, ctx) => {
+        const picked = Object.fromEntries(Object.entries(given).filter(([, v]) => v !== undefined && !(Array.isArray(v) && !v.length)));
+        let ui = picked;
+        if (extension) {
+          const e = readExtension(extension);
+          if (!e) throw new Error(`No extension called "${extension}". ${listExtensions().length ? 'Call list_extensions for the names.' : 'None are saved yet.'}`);
+          ui = { ...e.ui, ...picked };
+        }
+        const problems = checkCustomUI(ui);
+        if (problems.length) throw new Error(problems.join('\n'));
+        return draw({ target, beats: [{ say: '', marks: [{ kind: 'custom', ...ui }] }] }, ctx);
+      },
+    }, {
+      name: 'create_extension',
+      description: `Save a custom panel as a reusable extension (name, description, ui: {heading, text, items, sources, actions [{label, do: ask|open|copy, value}], tone, card_size}) when ${userName} asks to keep, save or build a custom screen/widget so it can be shown again later without a rebuild. Saving under the same name replaces it. It's data only (no code runs); it shows on the panel's Abilities page's Extensions tab and is shown again with show_custom_ui.`,
+      parameters: z.object({ name: z.string().min(1).max(60), description: z.string().min(1).max(200), ui: CustomUI }),
+      execute: async ({ name, description, ui }) => {
+        const e = await saveExtension({ name, description, ui });
+        extensions.changed?.(e);
+        return `${e.created ? 'Saved' : 'Updated'} the extension ${e.slug}. Show it any time with show_custom_ui (extension: "${e.slug}").`;
+      },
+    }, {
+      name: 'list_extensions',
+      description: 'List the saved custom-panel extensions (slug and what each shows), to show one with show_custom_ui or pick one to update or remove.',
+      parameters: z.object({}),
+      execute: async () => {
+        const all = listExtensions();
+        return all.length ? all.map((e) => `${e.slug}: ${e.description}`).join('\n') : 'No extensions saved yet.';
+      },
+    }, {
+      name: 'forget_extension', description: 'Delete a saved extension that is wrong or that the user asks you to remove. name: its slug or name.',
+      parameters: z.object({ name: z.string().min(1).max(60) }),
+      execute: async ({ name }) => {
+        const e = await deleteExtension(name);
+        if (!e) throw new Error(`No extension called "${name}". Call list_extensions for the names.`);
+        extensions.changed?.(null);
+        return `Removed the extension ${e.slug}.`;
+      },
+    }] : []),
+    ...(moments ? [{
+      name: 'save_moment',
+      description: `Save a moment to ${userName}'s memories (like a phone's moments gallery: a title, a description of what's happening or on screen, ${userName}'s note in their own words, tags, and the media you decide fits this moment). You decide per moment what to keep: no media (just the note and tags), one image — a screenshot (screenshot: true; target 'screen' by default, 'front' for the window they're working in, or an app name) or a camera photo (camera: true; used instead of screenshot if both are set) — and/or a short camera video (video: true; videoSeconds 1-30, default 5). When ${userName} says "remember this", "save this moment", "keep this" or wants what's on screen kept with what they were doing, call this right away and pick the media that captures it best. If a camera or screen capture isn't available the tool says why and saves nothing: tell them and retry with what works (for example a screenshot or tags only). Each moment shows in detail on the panel's Memory page and can be searched later.`,
+      parameters: z.object({
+        title: z.string().min(1).max(120),
+        description: z.string().max(1200).optional(),
+        note: z.string().max(2000).optional(),
+        tags: z.array(z.string().max(40)).max(16).optional(),
+        screenshot: z.boolean().optional(),
+        target: z.string().max(60).optional(),
+        camera: z.boolean().optional(),
+        video: z.boolean().optional(),
+        videoSeconds: z.number().min(1).max(30).optional(),
+      }),
+      execute: async ({ title, description, note, tags, screenshot: shot, target = 'screen', camera = false, video: wantVideo = false, videoSeconds = 5 }, ctx) => {
+        let image = null, video = null;
+        if (camera) {
+          // Camera photo: the overlay webview takes it (moments.capture) and says plainly when it can't.
+          const res = moments.capture ? await moments.capture('photo') : null;
+          if (!res?.ok || !res.data) throw new Error(`The camera photo failed${res?.error ? `: ${res.error}` : ' (camera capture is not available)'}, so the moment was not saved. Retry with screenshot: true or without camera.`);
+          image = { data: Buffer.from(res.data, 'base64'), mediaType: res.mediaType, source: 'camera' };
+        } else if (shot) {
+          const res = await (moments.screenshot ?? ((o, c) => screenshot(o, c)))({ target }, ctx);
+          const img = res?.content?.find((c) => c.type === 'image');
+          if (!img?.data) throw new Error('The screenshot came back empty, so the moment was not saved.');
+          image = { data: Buffer.from(img.data, 'base64'), mediaType: img.mediaType, source: 'screen' };
+        }
+        if (wantVideo) {
+          const secs = Math.max(1, Math.min(30, Number(videoSeconds) || 5));
+          const res = moments.capture ? await moments.capture('video', secs) : null;
+          if (!res?.ok || !res.data) throw new Error(`The video recording failed${res?.error ? `: ${res.error}` : ' (camera capture is not available)'}, so the moment was not saved. Retry with a screenshot or tags only.`);
+          video = { data: Buffer.from(res.data, 'base64'), mediaType: res.mediaType, seconds: secs };
+        }
+        const m = await saveMoment({ title, description, note, tags, image, video, source: 'ask' });
+        moments.changed?.(m);
+        const media = [m.image ? (m.image.source === 'camera' ? 'a camera photo' : 'a screenshot') : '', m.video ? 'a video' : ''].filter(Boolean);
+        return `Saved moment ${m.id}: ${m.title}${media.length ? ` (with ${media.join(' and ')})` : ''}${m.tags.length ? `, tagged ${m.tags.join(', ')}` : ''}. It's in the Memory page's Moments tab.`;
+      },
+    }, {
+      name: 'search_moments',
+      description: 'Search the moments memory for saved moments (what they asked to remember, what was on screen, notes and descriptions). query: words to look for; from / to: dates (YYYY-MM-DD) to keep to a day or a range; tag: one tag. Returned best first with each moment\'s id, when it was, title, description, note, tags and whether a screenshot, camera photo or video was saved.',
+      parameters: z.object({ query: z.string().max(400).optional(), from: z.string().max(40).optional(), to: z.string().max(40).optional(), tag: z.string().max(40).optional(), limit: z.number().int().min(1).max(30).optional() }),
+      execute: async ({ query, from, to, tag, limit }) => {
+        const hits = searchMoments(query ?? '', { from, to, tag, limit: limit ?? 10 });
+        if (!hits.length) return query ? `No moments match "${query}".` : 'No moments match that.';
+        return hits.map(momentDetail).join('\n\n');
+      },
+    }, {
+      name: 'list_moments',
+      description: 'List the saved moments, most recent first (optionally filtered by one tag). Use search_moments to find one by words or date.',
+      parameters: z.object({ tag: z.string().max(40).optional(), limit: z.number().int().min(1).max(100).optional() }),
+      execute: async ({ tag, limit }) => {
+        const want = tag ? String(tag).trim().toLowerCase().replace(/^#/, '').replace(/\s+/g, '-') : '';
+        const all = listMoments().filter((m) => !want || m.tags.includes(want)).slice(0, limit ?? 20);
+        if (!all.length) return 'No moments saved yet.';
+        return all.map(momentLine).join('\n');
+      },
+    }, {
+      name: 'view_moment',
+      description: 'Look at a saved moment again: returns its description, note, tags and media details, and its screenshot or camera photo as an image when one was saved (a saved video is described with its type, length and size). Use it to answer what was on screen in a saved moment. Get the id from search_moments or list_moments.',
+      parameters: z.object({ id: z.string().min(1).max(20) }),
+      execute: async ({ id }) => {
+        const m = getMoment(id);
+        if (!m) throw new Error(`No moment with id ${id}. Use search_moments or list_moments to see the ids.`);
+        const img = m.image ? readMomentImage(m.id) : null;
+        const text = momentDetail(m);
+        return img ? { content: [{ type: 'text', text }, { type: 'image', mediaType: img.mediaType, data: img.data }] } : text;
+      },
+    }, {
+      name: 'update_moment',
+      description: 'Update a saved moment\'s title, description, note or tags (for example to add what it turned out to be). Get the id from search_moments or list_moments.',
+      parameters: z.object({ id: z.string().min(1).max(20), title: z.string().min(1).max(120).optional(), description: z.string().max(1200).optional(), note: z.string().max(2000).optional(), tags: z.array(z.string().max(40)).max(16).optional() }),
+      execute: async ({ id, ...patch }) => {
+        if (!getMoment(id)) throw new Error(`No moment with id ${id}. Use search_moments or list_moments to see the ids.`);
+        const m = await updateMoment(id, patch);
+        moments.changed?.(m);
+        return `Updated moment ${m.id}: ${m.title}.`;
+      },
+    }, {
+      name: 'forget_moment',
+      description: 'Delete a saved moment and its screenshot, camera photo and video, when it is wrong or the user asks to forget it. The id is in search_moments or list_moments.',
+      parameters: z.object({ id: z.string().min(1).max(20) }),
+      execute: async ({ id }) => {
+        const m = await forgetMoment(id);
+        if (!m) throw new Error(`No moment with id ${id}. Use list_moments to see the ids.`);
+        moments.changed?.(null);
+        return `Forgot the moment ${m.id}: ${m.title}.`;
+      },
+    }] : []),
     ...(focus ? [{
       name: 'start_focus',
       description: `Start a focus block when ${userName} wants to focus or work without distractions for a while ("focus for 45 minutes", "help me stay on task"). While it runs you look at the window in front every 20 seconds and get a note when they stay on a distraction (from their list: YouTube, Reddit, games and so on), so you can nudge them back. minutes: 5 to 240 (25 if they don't say). task: what they're working on, if they said. Starting one replaces a running block.`,
@@ -1309,6 +1510,139 @@ A drawing stays until the user clears it or the window changes; your next drawin
       description: 'End the running focus block early, when they say they\'re done or want to stop.',
       parameters: z.object({}),
       execute: async () => focus.stop(),
+    }] : []),
+    ...(timers ? [{
+      name: 'timer',
+      description: 'Manage countdown timers: set ("5m", "90s", "2:30", or seconds + optional label), list, pause, resume, extend, or cancel by id/label.',
+      parameters: z.object({
+        action: z.enum(['set', 'list', 'pause', 'resume', 'extend', 'cancel']),
+        duration: z.string().max(40).optional(),
+        seconds: z.number().positive().optional(),
+        label: z.string().max(80).optional(),
+        id: z.string().max(80).optional(),
+      }),
+      execute: async ({ action, duration, seconds, label, id }) => {
+        if (action === 'set') {
+          const t = timers.set({ duration, seconds, label });
+          undo?.recordCustom({ kind: 'timer_set', label: `Cancel timer ${t.label || t.id}`, undoFn: () => { try { timers.cancel(t.id); return `Cancelled timer ${t.id}.`; } catch { return `Timer ${t.id} had already ended.`; } } });
+          return `Timer ${t.id} started: ${t.label || 'Timer'} for ${formatRemaining(t.totalMs)}.`;
+        }
+        if (action === 'list') {
+          const all = timers.list();
+          if (!all.length) return 'No active timers.';
+          return all.map((t) => `${t.id}: ${t.label || 'Timer'} — ${formatRemaining(t.remainingMs)} (${t.status})`).join('\n');
+        }
+        if (action === 'pause') {
+          const t = timers.pause(id || label);
+          return `Paused ${t.id} (${t.label || 'Timer'}) with ${formatRemaining(t.remainingMs)} left.`;
+        }
+        if (action === 'resume') {
+          const t = timers.resume(id || label);
+          return `Resumed ${t.id} (${t.label || 'Timer'}) — ${formatRemaining(t.remainingMs)} left.`;
+        }
+        if (action === 'extend') {
+          const t = timers.extend(id || label, { duration, seconds });
+          return `Extended ${t.id} (${t.label || 'Timer'}) to ${formatRemaining(t.remainingMs)} left.`;
+        }
+        const t = timers.cancel(id || label);
+        undo?.recordCustom({ kind: 'timer_cancel', label: `Restore timer ${t.label || t.id}`, undoFn: () => { timers.restore(t); return `Restored timer ${t.id} (${t.label || 'Timer'}) with ${formatRemaining(t.remainingMs)} left.`; } });
+        return `Cancelled timer ${t.id}${t.label ? ` (${t.label})` : ''}.`;
+      },
+    }] : []),
+    ...(snippets ? [{
+      name: 'snippet',
+      description: 'Manage reusable text snippets vault (never secrets/keys): save, search, list, copy (to clipboard), or forget by id or title.',
+      parameters: z.object({
+        action: z.enum(['save', 'search', 'list', 'copy', 'forget']),
+        id: z.string().max(80).optional(),
+        title: z.string().max(80).optional(),
+        text: z.string().max(8000).optional(),
+        tags: z.array(z.string().max(32)).max(12).optional(),
+        query: z.string().max(200).optional(),
+        limit: z.number().int().min(1).max(30).optional(),
+      }),
+      execute: async ({ action, id, title, text, tags, query, limit }) => {
+        if (action === 'save') {
+          const { entry, prev } = snippets.save({ id, title, text, tags });
+          undo?.recordCustom({
+            kind: prev ? 'snippet_update' : 'snippet_save',
+            label: prev ? `Restore snippet "${prev.title}"` : `Remove snippet "${entry.title}"`,
+            undoFn: () => {
+              if (prev) { snippets.restore(prev); return `Restored previous snippet "${prev.title}".`; }
+              snippets.forget(entry.id);
+              return `Removed snippet "${entry.title}".`;
+            },
+          });
+          return `Saved snippet ${entry.id}: ${entry.title}${entry.tags.length ? ` [${entry.tags.join(', ')}]` : ''}.`;
+        }
+        if (action === 'list') {
+          const all = snippets.list({ limit: limit ?? 25 });
+          if (!all.length) return 'No snippets saved yet.';
+          return all.map((s) => `${s.id}: ${s.title}${s.tags.length ? ` [${s.tags.join(', ')}]` : ''} — ${s.preview}`).join('\n');
+        }
+        if (action === 'search') {
+          const hits = snippets.search(query || title || '', { limit: limit ?? 10 });
+          if (!hits.length) return `No snippets match "${query || title || ''}".`;
+          return hits.map((s) => `${s.id}: ${s.title}${s.tags.length ? ` [${s.tags.join(', ')}]` : ''}\n${s.text}`).join('\n\n');
+        }
+        if (action === 'copy') {
+          const s = snippets.get(id || title || query);
+          if (!s) throw new Error(`No snippet matching "${id || title || query || ''}".`);
+          const ok = await copyTextFn(s.text, askShell);
+          if (!ok) throw new Error(`Could not copy snippet "${s.title}" to the clipboard.`);
+          return `Copied snippet ${s.id} (${s.title}, ${s.text.length} chars) to clipboard.`;
+        }
+        const removed = snippets.forget(id || title);
+        if (!removed) throw new Error(`No snippet matching "${id || title || ''}".`);
+        undo?.recordCustom({
+          kind: 'snippet_forget',
+          label: `Restore snippet "${removed.title}"`,
+          undoFn: () => { snippets.restore(removed); return `Restored snippet "${removed.title}".`; },
+        });
+        return `Forgot snippet ${removed.id}: ${removed.title}.`;
+      },
+    }] : []),
+    ...(undo ? [{
+      name: 'undo',
+      description: 'Inspect or undo recent reversible actions (file writes, snippet saves/deletes, timer changes). action: list or last; pass id to undo one entry.',
+      parameters: z.object({
+        action: z.enum(['list', 'last']),
+        id: z.string().max(40).optional(),
+        limit: z.number().int().min(1).max(40).optional(),
+      }),
+      execute: async ({ action, id, limit }) => {
+        if (action === 'list') {
+          const all = undo.list(limit ?? 10);
+          if (!all.length) return 'Nothing reversible in the undo stack yet.';
+          return all.map((e) => `${e.id}: ${e.label}`).join('\n');
+        }
+        return await undo.undo(id || null);
+      },
+    }] : []),
+    ...(privacy ? [{
+      name: 'privacy_guard',
+      description: 'View or manage ambient privacy exclusions for screenshots and proactive video: status, add, remove, or toggle.',
+      parameters: z.object({
+        action: z.enum(['status', 'add', 'remove', 'toggle']),
+        entry: z.string().max(80).optional(),
+        enabled: z.boolean().optional(),
+      }),
+      execute: async ({ action, entry, enabled }) => {
+        if (action === 'status') {
+          const st = privacy.status();
+          return `Privacy guard is ${st.enabled ? 'ON' : 'OFF'} (${st.defaults} built-in sensitive rules${st.custom.length ? `; custom: ${st.custom.join(', ')}` : '; no custom rules'}).`;
+        }
+        if (action === 'add') {
+          const st = privacy.add(entry);
+          return `Added "${st.added}" to privacy guard exclusions.`;
+        }
+        if (action === 'remove') {
+          const st = privacy.remove(entry);
+          return st.removed ? `Removed "${st.removed}" from privacy guard exclusions.` : `No custom privacy rule matching "${entry || ''}".`;
+        }
+        const st = privacy.toggle(enabled ?? true);
+        return `Privacy guard is now ${st.enabled ? 'ON' : 'OFF'}.`;
+      },
     }] : []),
   ];
 

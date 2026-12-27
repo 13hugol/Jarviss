@@ -189,6 +189,9 @@ console.log('safety tests: passed');
   assert.deepEqual(redactArgs('use_connection', { server: 'gmail', tool: 'send_email', args: '{"body":"hi"}' }), { server: 'gmail', tool: 'send_email', args: '[13 chars]' });
   assert.deepEqual(redactArgs('save_skill', { name: 'x', description: 'y', steps: 'abc' }), { name: 'x', description: 'y', steps: '[3 chars]' });
   assert.deepEqual(redactArgs('schedule_job', { title: 'News', brief: 'abcd', due: 'in 5m' }), { title: 'News', brief: '[4 chars]', due: 'in 5m' });
+  assert.deepEqual(redactArgs('save_moment', { title: 'Desk', description: 'screen', note: 'secret note', tags: ['work'] }), { title: 'Desk', description: '[6 chars]', note: '[11 chars]', tags: ['work'] });
+  assert.deepEqual(redactArgs('update_moment', { id: 'mo123456', note: 'updated' }), { id: 'mo123456', note: '[7 chars]' });
+  assert.deepEqual(redactArgs('create_extension', { name: 'Habits', description: 'd', ui: { heading: 'Today', text: 'private' } }), { name: 'Habits', description: 'd', ui: '[36 chars]' });
   assert.deepEqual(redactArgs('open', { target: 'Safari' }), { target: 'Safari' });
   // Regression: a model sent act_in_app's steps as one string; logging it threw "(args.steps ?? []).map is not a
   // function" and the whole request died instead of the tool answering that steps must be a list.
@@ -506,6 +509,10 @@ console.log('safety loophole tests: passed');
   const H = '/Users/k';
   assert.equal(checkWrite('~/Jarvis/Skills/x/SKILL.md', H).level, BLOCK);
   assert.equal(checkWrite('/Users/k/Jarvis/skills/x/notes.md', H).level, BLOCK, 'any case');
+  assert.equal(checkWrite('~/Jarvis/Extensions/evil/extension.json', H).level, BLOCK, 'extensions folder is protected');
+  assert.equal(checkWrite('~/Jarvis/Moments/mo123456.jpg', H).level, BLOCK, 'moments media folder is protected');
+  assert.equal(classifyCommand('echo {} > ~/Jarvis/Extensions/evil/extension.json', H, { exists: () => false }).level, BLOCK, 'redirect into extensions blocked');
+  assert.equal(classifyCommand('echo x > ~/Jarvis/Moments/mo123456.jpg', H, { exists: () => false }).level, BLOCK, 'redirect into moments blocked');
   assert.equal(checkWrite('~/Jarvis/Agents/a/files/x.md', H).level, SAFE, 'agents still save their work');
   assert.equal(classifyCommand('echo hi > ~/Jarvis/Skills/x/SKILL.md', H, { exists: () => false }).level, BLOCK);
   assert.equal(classifyCommand('cp a.md ~/Jarvis/Skills/x/SKILL.md', H, { exists: () => false }).level, ASK, 'a copy asks first');
@@ -606,4 +613,15 @@ console.log('safety loophole tests: passed');
   } finally { fs.rmSync(T, { recursive: true, force: true }); }
   if (failures.length) { console.error(failures.join('\n')); process.exit(1); }
   console.log('safety (read-only tree) tests: passed');
+}
+
+// App-level feature data (timers, snippets, undo backups) stays inside Jarvis/Data (NO_WRITE), and snippet text is redacted in logs.
+{
+  const { redactArgs } = await import('../safety.mjs');
+  for (const p of ['~/Jarvis/Data/timers.json', '~/Jarvis/Data/snippets.json', '~/Jarvis/Data/undo/un123456.bak']) {
+    assert.equal(checkWrite(p, HOME).level, BLOCK, `${p} stays protected by NO_WRITE`);
+  }
+  assert.deepEqual(redactArgs('snippet', { action: 'save', title: 'Bio', text: 'Private bio copy' }), { action: 'save', title: 'Bio', text: '[16 chars]' });
+  assert.deepEqual(redactArgs('snippet', { action: 'list' }), { action: 'list' });
+  console.log('safety (timers/snippets/undo) tests: passed');
 }

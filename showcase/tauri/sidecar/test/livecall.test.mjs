@@ -330,6 +330,64 @@ const setup = ({ tools = [], key = 'k', answer = null, newTurn, now } = {}) => {
   assert.equal(call.busy(), false);
 }
 
+{ // A note sent while the call is still connecting waits for the call and goes in once it is up (no lost stealth turn).
+  let release;
+  const t = fakeTransport();
+  const call = createLiveCall({
+    makeBrain: (emit) => new Promise((r) => { release = () => r(createLiveBrain({ emit, connect: t.connect, key: 'k', tools: [], system: () => 'x' })); }),
+    ui: () => {}, send: () => {}, ask: async () => null, toClassic: () => {},
+  });
+  const opening = call.toggle();
+  await until(() => call.opening);
+  assert.equal(call.open, true);
+  assert.equal(call.news('(queued)'), true, 'accepted while connecting');
+  release();
+  await opening;
+  await until(() => t.calls.length === 1);
+  assert.equal(call.opening, false);
+  assert.equal(call.open, true);
+  assert.deepEqual(t.calls[0].sent.at(-1), { realtime: { text: '(queued)' } });
+  call.hangUp('tap');
+}
+
+{ // A note queued on a call that is hung up before it opens is reported dropped (the stealth cursor stops spinning).
+  let release;
+  const t = fakeTransport();
+  const dropped = [];
+  const call = createLiveCall({
+    makeBrain: (emit) => new Promise((r) => { release = () => r(createLiveBrain({ emit, connect: t.connect, key: 'k', tools: [], system: () => 'x' })); }),
+    ui: () => {}, send: () => {}, ask: async () => null, toClassic: () => {},
+    onNewsDropped: (text) => dropped.push(text),
+  });
+  const opening = call.toggle();
+  await until(() => call.opening);
+  assert.equal(call.news('(drop)'), true);
+  call.hangUp('tap');
+  release();
+  await opening;
+  assert.deepEqual(dropped, ['(drop)']);
+  assert.equal(t.calls.length, 0, 'the opening call never connects');
+  assert.equal(call.open, false);
+}
+
+{ // If brain.start() throws, the call hangs up cleanly and any queued note is reported dropped.
+  const dropped = [];
+  const call = createLiveCall({
+    makeBrain: () => Promise.resolve({
+      start: async () => { throw new Error('socket boom'); },
+      stop: () => {}, silence: () => {}, quiet: () => true, news: () => true,
+      pushAudio: () => {}, endAudioStream: () => {}, pushImage: () => {},
+    }),
+    ui: () => {}, send: () => {}, ask: async () => null, toClassic: () => {},
+    onNewsDropped: (text) => dropped.push(text),
+  });
+  const opening = call.toggle();
+  call.news('(lost-on-start)');
+  await opening;
+  assert.deepEqual(dropped, ['(lost-on-start)']);
+  assert.equal(call.open, false);
+}
+
 { // A crop (look) goes into the open call, or opens one and goes in once it is listening, never lost while it connects.
   const img = Buffer.from([7, 8]);
   const frames = (s) => s.sent.filter((m) => m.realtime?.video);
@@ -458,7 +516,7 @@ const setup = ({ tools = [], key = 'k', answer = null, newTurn, now } = {}) => {
     "the overlay's Esc hangs up through the same path, and with no call left (a respawned sidecar) it still tells the overlay the call is closed so Esc is let go");
   // Live mode starts the helper even with Classic talking off (macOS: the only helper with a Live mic).
   assert.match(src, /const liveTalk = \(\) => MAC && voiceModeOf\(config\) === 'live';/);
-  assert.match(src, /type: 'voice_config', enabled: VOICE_OK && \(liveTalk\(\) \|\| \(config\.voice && voiceReady\(\)\)\),/);
+  assert.match(src, /type: 'voice_config', enabled: VOICE_OK && \(!!config\.stealthMode \|\| liveTalk\(\) \|\| \(config\.voice && voiceReady\(\)\)\),/);
   // One source for the helper's live mode: voice_config. A restarted helper is sent the whole config again.
   assert.match(src, /m\.type === 'voice_ready'\) \{[^\n]*voiceConfig\(\);/);
   assert.doesNotMatch(src, /type: 'live_mode'/);

@@ -8,6 +8,7 @@
 //   {kind:'live', turn:true}    she's answering: the listening bubble makes way for her reply
 // The helper hears {type:'live_capture', on} (through send) to start and stop the call's mic.
 import { createAudioGate } from './audiogate.mjs';
+import { createLiveMeter } from './livemeter.mjs';
 import { toolLog } from './safety.mjs';
 import { isMuteDirective, isSilenceDirective, isUnholdDirective } from './nospeech.mjs';
 
@@ -75,11 +76,20 @@ const frameLevel = (data) => {
  * enough (MIN_LEARN_CHARS), and never when the app quits. onUserTurn(text): each finished user turn as it is heard
  * (for the flows memory and other live hooks), before the call ends.
  */
-export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () => null, hangUpHint = '', newTurn = () => {}, log = () => {}, inkStarted = () => {}, onEnd = () => {}, onUserTurn = () => {}, isTranslate = () => false, holdMs = DRAW_HOLD_MS, cutIn = CUT_IN, noiseGate = undefined, now = Date.now }) {
+export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () => null, hangUpHint = '', newTurn = () => {}, log = () => {}, inkStarted = () => {}, onEnd = () => {}, onUserTurn = () => {}, onNewsDropped = () => {}, isTranslate = () => false, holdMs = DRAW_HOLD_MS, cutIn = CUT_IN, noiseGate = undefined, now = Date.now }) {
   let brain = null, call = 0, capturing = false, opening = false, silenceTurn = false;
   let voiceHeld = false; // "mute"/"hold": silent across turns until addressed by name again ("Jarvis")
   let ready = false, pending = []; // ready: the call is up; pending: crops waiting for it
+  let pendingNews = []; // notes taken while the call was connecting (flushed once it is up)
   let quietMicMs = 0, quietMicShown = false, micMeterAt = -Infinity, lastPcmAt = 0;
+  let meterAt = -Infinity;
+  const meter = createLiveMeter({ now });
+  const pushMeter = (force = false) => {
+    const at = now();
+    if (!force && at - meterAt < 2000) return;
+    meterAt = at;
+    ui({ kind: 'live', meter: meter.snapshot() });
+  };
   const audioGate = createAudioGate(noiseGate == null ? {} : { level: noiseGate }); // echo/noise gate: her speaker bleed and room noise never reach Gemini
   let turn = null; // her reply on screen: { shown, speech }
   let request; // the request their turn started (newTurn's), for the log
@@ -110,6 +120,12 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
   const holdTimer = (id) => { const h = held.get(id); clearTimeout(h.timer); h.timer = setTimeout(() => release(id, false), holdMs); };
 
   const capture = (on) => { if (capturing !== on) { capturing = on; send({ type: 'live_capture', on }); } };
+  const dropNews = () => {
+    if (!pendingNews.length) return;
+    for (const t of pendingNews.splice(0)) {
+      try { onNewsDropped(t); } catch (err) { console.error('[live] dropped news', err?.message); }
+    }
+  };
   const listenHint = () => `Live · Listening… ${typeof hangUpHint === 'function' ? hangUpHint() : hangUpHint}`.trim();
   const restoreListenHint = () => {
     if (!quietMicShown) return;
@@ -131,6 +147,7 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
     flushDraws();
     voiceHeld = false; silenceTurn = false;
     ready = false; pending = [];
+    dropNews();
     capture(false);
     ui({ kind: 'speech', stop: true });
     endTurn();
@@ -166,11 +183,22 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
         restoreListenHint();
         silenceTurn = voiceHeld;
         stats.turns++;
+        meter.noteTurn();
         request = newTurn();
+        return;
+      case 'reconnecting':
+        meter.noteReconnect();
+        ui({ kind: 'live', state: 'connecting', hint: 'Live · Reconnecting…' });
+        pushMeter(true);
+        return;
+      case 'usage':
+        meter.noteUsage(e.usage);
+        pushMeter(true);
         return;
       case 'thought':
         if (silenceTurn) return;
         // Gemini Live reasoning summaries: insight for the panel/log, never spoken.
+        meter.noteThought();
         log('thought', { chars: (e.text ?? '').length });
         ui({ kind: 'live', thought: e.text });
         return;
@@ -188,6 +216,8 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
         if (silenceTurn) return;
         stats.voice++;
         if (e.id === cutId) return;
+        meter.noteAudioOut(e.pcm, e.rate || 24000);
+        pushMeter();
         for (const [id, h] of [...held]) if (h.answered) release(id, true);
         speechId = e.id;
         playEnd = Math.max(playEnd, now()) + (Buffer.byteLength(e.pcm ?? '', 'base64') / 2 / (e.rate || 24000)) * 1000;
@@ -257,6 +287,8 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
         {
           const started = toolStarted.get(e.id);
           toolStarted.delete(e.id);
+          meter.noteTool(!!e.ok);
+          pushMeter(true);
           log(e.ok ? 'tool_done' : 'tool_error', { turn: request, id: e.id, name: e.name, ...(started == null ? {} : { ms: Math.max(0, now() - started) }) });
         }
         messages.push({ role: 'tool', content: [{ content: String(e.output ?? ''), isError: !e.ok }] });
@@ -271,7 +303,7 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
   }
 
   // A call still being made: dropped before it opens (whatever it makes is stopped), and its crops with it.
-  const dropOpening = () => { opening = false; call++; pending = []; ui({ kind: 'live', state: 'closed' }); };
+  const dropOpening = () => { opening = false; call++; pending = []; dropNews(); ui({ kind: 'live', state: 'closed' }); };
 
   // What each call heard, for the log (no words, only counts and levels): mic seconds and level, Gemini's turns,
   // how many characters it transcribed from him, and how many chunks of her voice came back.
@@ -288,8 +320,9 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
     quietMicMs = 0; quietMicShown = false; micMeterAt = -Infinity;
     b.stop();
     wakeAfter = Math.max(now(), playEnd) + WAKE_SETTLE_MS;
+    pushMeter(true);
     closed();
-    log('live_end', { why, ...callStats() });
+    log('live_end', { why, ...callStats(), meter: meter.snapshot() });
     keepAll();
     // A turn cut off by the hang-up never finished: what they'd said so far is still worth keeping.
     const tail = String(words.user.text ?? '').trim();
@@ -312,6 +345,7 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
 
   return {
     get open() { return !!brain || opening; },
+    get opening() { return opening; },
     get heldState() { return voiceHeld; },
     setHeld: (on) => applyHeld(on),
     /** Noise-gate strength (0-100): read or change it live, mid-call, without reconnecting. */
@@ -338,10 +372,25 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
       opening = false;
       brain = b;
       stats = newStats();
+      meter.reset(b?.model || '');
+      meterAt = -Infinity;
       quietMicMs = 0; quietMicShown = false; micMeterAt = -Infinity; lastPcmAt = 0;
       messages = []; words = { user: { text: '', kept: 0 }, jarvis: { text: '', kept: 0 } };
       log('live_start', {});
-      await b.start();
+      try { await b.start(); } catch (err) {
+        if (me !== call) return;
+        await fail('network', err?.message);
+        return;
+      }
+      if (me !== call) return;
+      // Notes queued while the call was connecting go in now that it is up. If the call failed meanwhile (or the
+      // model can't take text turns), tell the caller each one was dropped.
+      if (pendingNews.length) {
+        for (const t of pendingNews.splice(0)) {
+          const ok = brain ? brain.news(t) !== false : false;
+          if (!ok) { try { onNewsDropped(t); } catch (err) { console.error('[live] dropped news', err?.message); } }
+        }
+      }
     },
     hangUp,
     /** A problem outside the call itself (the helper's mic): hang up and show the card. */
@@ -356,6 +405,8 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
       const at = now();
       const gated = audioGate.push(data, { speaking: !!speechId, at });
       brain.pushAudio(gated);
+      meter.noteAudioIn(gated);
+      pushMeter();
       const { rms, ms } = frameLevel(gated);
       stats.ms += ms; stats.sq += rms * rms * ms; stats.peak = Math.max(stats.peak, rms);
       if (now() - micMeterAt >= MIC_METER_EVERY_MS) {
@@ -383,7 +434,9 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
       audioGate.stopPlayback();
       ui({ kind: 'speech', stop: true });
     },
-    pushImage(data, mimeType) { brain?.pushImage(data, mimeType); },
+    pushImage(data, mimeType) { if (brain) { meter.noteFrame(); pushMeter(true); brain.pushImage(data, mimeType); } },
+    noteFrameSkipped() { meter.noteFrameSkipped(); pushMeter(); },
+    meter: () => meter.snapshot(),
     /** A crop for the call: straight in when it is up, held until it is listening while it connects, and it opens a call when there is none. */
     async look(data, mimeType) {
       pending.push([data, mimeType]);
@@ -407,8 +460,13 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
     },
     /** Busy: a call is open and something is going on in it (she's talking or thinking, or a tool runs). */
     busy: () => !!brain && !brain.quiet(),
-    /** A background agent's news for the open call; false when there's no call to take it. */
-    news(text) { if (!brain) return false; brain.news(text); return true; },
+    /** A background agent's news for the open call; false when there's no call to take it. While a call is connecting
+     *  the note is held and delivered once it is up; a model that can't take text turns says false. */
+    news(text) {
+      if (brain) return brain.news(text) !== false;
+      if (opening) { pendingNews.push(String(text)); return true; }
+      return false;
+    },
   };
 }
 

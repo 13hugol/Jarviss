@@ -16,7 +16,7 @@
   let state = null, tab = 'home', deferred = false;
   // What's open in the panel itself: a key field (provider id, 'fish' or 'gemini'), the row action waiting for its
   // Confirm, each long list's page (pg) and how many rows fit on one (per, measured), Memory's tab and its search.
-  const ui = { key: null, kind: {}, arm: null, add: { label: '', url: '', key: '', images: false }, addSent: null, pg: {}, per: {}, base: {}, rec: null, mtab: 'facts', tabs: {}, q: '', liveVoiceQ: '', bindShown: new Set() };
+  const ui = { key: null, kind: {}, arm: null, add: { label: '', url: '', key: '', images: false }, addSent: null, pg: {}, per: {}, base: {}, rec: null, mtab: 'facts', tabs: {}, q: '', liveVoiceQ: '', bindShown: new Set(), moment: null };
   let armTimer = 0;
   const disarm = () => { clearTimeout(armTimer); if (ui.arm) { ui.arm = null; return true; } return false; };
 
@@ -431,24 +431,38 @@
   }
 
   // ---------------------------------------------------------------- Memory
-  // Two tabs, What I remember and Commitments, each a page at a time; Get to know me at the end of the tab row.
+  // Three tabs, What I remember, Moments (saved screenshots, notes and descriptions) and Commitments, each a page at
+  // a time; Get to know me at the end of the tab row.
   function memory() {
-    const on = ui.mtab === 'commits' ? 'commits' : 'facts';
+    const on = ui.mtab === 'commits' ? 'commits' : ui.mtab === 'moments' ? 'moments' : 'facts';
+    // One moment opened from the list: the sidecar sent its photo/screenshot and video along with its notes.
+    if (on === 'moments' && ui.moment) return [momentDetail(ui.moment)];
     return [
       el('div', { className: 'mhead' },
-        tabRow('Memory', 'mem-panel', [['facts', 'What I remember'], ['commits', 'Commitments']], on, (id) => { ui.mtab = id; }),
+        tabRow('Memory', 'mem-panel', [['facts', 'What I remember'], ['moments', 'Moments'], ['commits', 'Commitments']], on, (id) => { ui.mtab = id; }),
         link('Get to know me', () => act('intro', true), { k: 'intro', disabled: state.intro })),
-      ...(on === 'commits' ? commitList() : factList()),
+      ...(on === 'commits' ? commitList() : on === 'moments' ? momentList() : factList()),
     ];
   }
   // ---------------------------------------------------------------- Abilities
   // What I can do beyond talking, a tab each: skills I know, apps I'm connected to, and what I do on my own.
-  const ABILITY_TABS = [['skills', 'Skills'], ['connections', 'Connections'], ['routines', 'Routines']];
+  const ABILITY_TABS = [['skills', 'Skills'], ['extensions', 'Extensions'], ['connections', 'Connections'], ['routines', 'Routines']];
   function abilitiesPage() {
     const t = pageTab('abilities', ABILITY_TABS);
     const head = el('div', { className: 'mhead' }, tabRow('Abilities', 'ab-panel', ABILITY_TABS, t, (id) => { ui.tabs.abilities = id; }));
-    const { body, foot: end } = t === 'connections' ? connectionsTab() : t === 'routines' ? routinesTab() : skillList();
+    const { body, foot: end } = t === 'extensions' ? extensionList() : t === 'connections' ? connectionsTab() : t === 'routines' ? routinesTab() : skillList();
     return [head, tabPanel('ab-panel', t, ...body), end];
+  }
+  // Custom panels/extensions built on the fly (declarative ui specs, no code). View opens the saved spec; Remove deletes it.
+  function extensionList() {
+    const k = state.extensions ?? [];
+    const { box, nav } = paged('extensions', k, (x) => el('li', { className: 'item mem' },
+      el('span', { className: 'text', dir: 'auto', title: x.description }, x.name, el('small', { textContent: x.description })),
+      el('span', { className: 'row-btns' },
+        link('View', () => act(`extension:view:${x.slug}`, true), { k: `extension:view:${x.slug}`, aria: `View the extension ${x.name}` }),
+        armed('Remove', 'Confirm', `extension:forget:${x.slug}`, `extension:forget:${x.slug}`, `Remove the extension ${x.name}`))),
+    { label: 'Extensions', empty: 'None yet. Ask me to build a custom screen or widget and save it.' });
+    return { body: [el('div', { className: 'group paged' }, box)], foot: foot(k.length ? el('p', { className: 'usage', textContent: `${k.length} extension${k.length === 1 ? '' : 's'}` }) : null, nav) };
   }
   // How-tos I learned (by asking me to remember how, or on my own after a long task that worked). View opens the file;
   // Remove, like the other Abilities tabs (Forget is for what I remember about them).
@@ -494,6 +508,58 @@
         iconArmed('x', 'Drop', `drop:${x.id}`, `drop:${x.id}`, `Drop: ${x.text}`))), { label: 'Commitments' });
     const n = state.commitments.length;
     return [el('div', { className: 'group paged', role: 'tabpanel', id: 'mem-panel', 'aria-labelledby': 'tab-commits' }, box), foot(n ? el('p', { className: 'usage', textContent: `${n} open` }) : null, nav)];
+  }
+  // Saved moments: things they asked me to remember, each with its media (a screenshot, a camera photo and/or a
+  // short video when the assistant chose to keep one), a description, their note and tags. Newest first; View opens
+  // the detailed view in the panel (the sidecar sends the media for it); Forget (asked first) deletes the moment
+  // and its media.
+  const safeImgUrl = (u) => (typeof u === 'string' && /^data:image\/(?:png|jpe?g|webp|gif|svg\+xml)[;,]/i.test(u) ? u : null);
+  const safeVidUrl = (u) => (typeof u === 'string' && /^data:video\/(?:webm|mp4|quicktime|ogg)[;,]/i.test(u) ? u : null);
+  const fmtAt = (ms, opts) => (Number.isFinite(ms) ? new Date(ms).toLocaleString([], opts) : '');
+  function momentList() {
+    const k = state.moments ?? [];
+    const when = (ms) => fmtAt(ms, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    const media = (x) => [x.hasImage ? (x.imageSource === 'camera' ? 'camera photo' : 'screenshot') : '', x.hasVideo ? 'video' : ''].filter(Boolean).join(' + ');
+    const { box, nav } = paged('moments', k, (x) => el('li', { className: 'item mem' },
+      el('span', { className: 'text', dir: 'auto', title: [x.description, x.note].filter(Boolean).join('\n') || x.title },
+        x.title,
+        el('small', { textContent: [when(x.at), media(x), x.description, x.note].filter(Boolean).join(' · ') }),
+        Array.isArray(x.tags) && x.tags.length ? el('small', { textContent: x.tags.map((t) => `#${t}`).join(' ') }) : null),
+      el('span', { className: 'row-btns' },
+        link('View', () => act(`moment:view:${x.id}`), { k: `moment:view:${x.id}`, aria: `View the moment ${x.title}` }),
+        armed('Forget', 'Confirm', `moment:forget:${x.id}`, `moment:forget:${x.id}`, `Forget the moment ${x.title}`))),
+    { label: 'Moments', empty: 'No moments yet. Say "remember this moment" while something is on screen, or ask me to save a note.' });
+    return [el('div', { className: 'group paged', role: 'tabpanel', id: 'mem-panel', 'aria-labelledby': 'tab-moments' }, box),
+      foot(k.length ? el('p', { className: 'usage', textContent: `${k.length} moment${k.length === 1 ? '' : 's'}` }) : null, nav)];
+  }
+  // The detailed view of one moment: its photo/screenshot and video (when saved), title, when it was, description,
+  // the user's note and tags. Back returns to the list (Escape too); Forget asks first and deletes it.
+  function momentDetail(m) {
+    const when = fmtAt(m.at, { dateStyle: 'medium', timeStyle: 'short' });
+    const back = () => { ui.moment = null; render(`moment:view:${m.id}`); };
+    const shot = safeImgUrl(m.image?.dataUrl) ? el('figure', { className: 'moment-shot' },
+      el('img', { src: m.image.dataUrl, alt: `${m.image.source === 'camera' ? 'Camera photo' : 'Screenshot'} of ${m.title}`, decoding: 'async' }),
+      el('figcaption', { textContent: m.image.source === 'camera' ? 'Camera photo' : 'Screenshot' })) : null;
+    const clip = safeVidUrl(m.video?.dataUrl) ? el('figure', { className: 'moment-shot' },
+      el('video', { src: m.video.dataUrl, controls: true, playsinline: true, preload: 'metadata' }),
+      el('figcaption', { textContent: m.video.seconds ? `Video · ${Math.round(m.video.seconds)}s` : 'Video' })) : null;
+    return el('div', { className: 'group moment-detail', role: 'tabpanel', id: 'mem-panel', 'aria-labelledby': 'tab-moments' },
+      el('div', { className: 'moment-top' },
+        link('Back to moments', back, { k: 'moment-back', aria: 'Back to moments' }),
+        armed('Forget', 'Confirm', `moment-detail-forget:${m.id}`, `moment:forget:${m.id}`, `Forget the moment ${m.title}`)),
+      el('h2', { className: 'moment-title', dir: 'auto', textContent: m.title }),
+      when ? el('p', { className: 'moment-when', textContent: when }) : null,
+      shot || clip ? el('div', { className: 'moment-media' }, shot, clip) : null,
+      m.description ? el('div', { className: 'moment-block' }, el('span', { className: 'moment-label', textContent: 'What it was' }), el('p', { className: 'moment-desc', dir: 'auto', textContent: m.description })) : null,
+      m.note ? el('div', { className: 'moment-block moment-note' }, el('span', { className: 'moment-label', textContent: 'Note' }), el('p', { dir: 'auto', textContent: m.note })) : null,
+      Array.isArray(m.tags) && m.tags.length ? el('p', { className: 'moment-tags', textContent: m.tags.map((t) => `#${t}`).join(' ') }) : null);
+  }
+  // Opens one moment's detailed view in the panel (the sidecar answers View with the moment and its media).
+  function openMoment(moment) {
+    ui.mtab = 'moments';
+    if (tab !== 'memory') show('memory'); else ui.moment = null;
+    ui.moment = moment; ui.q = '';
+    render('moment-back');
   }
   // A page arrow: the search field (if it has focus) is kept by redrawing only the list.
   const refresh = (focusKey) => (tab === 'memory' && ui.mtab === 'facts' && document.activeElement?.id === 'find-facts' ? refreshFacts() : render(focusKey));
@@ -1027,7 +1093,7 @@
           link('Change', () => act('wakename'), { k: 'wakename', aria: 'Change the wake word name' })) : null))];
   }
   // The keys that work from anywhere. On Wayland no app may hold its own, so it lists the commands to bind instead.
-  const SHORTCUT_LABELS = { summon: 'Show or hide me', snap: 'Ask about an area', list: 'Your list', stealth: 'Stealth mode on/off' };
+  const SHORTCUT_LABELS = { summon: 'Show or hide me', snap: 'Ask about an area', pen: 'Draw on the screen', list: 'Your list', stealth: 'Stealth mode on/off' };
   function shortcutsPage() {
     const b = state.bind, sc = state.shortcuts, w = state.writeKeys;
     if (b) {
@@ -1113,6 +1179,12 @@
         toggle('Sound effects', null, state.sound, () => act('sound'), 'sound'),
         toggle('Overlay clock', 'Show the time beside Jarvis in the overlay (bubble tag and capsule).', state.overlayClock !== false, () => act('overlayclock'), 'overlayclock'),
         toggle('Save conversation logs', 'Every conversation in full — your words, replies, tool calls and timings — in ~/Jarvis/Data/logs (daily .jsonl and .md files).', state.conversationLog !== false, () => act('convlog'), 'convlog'),
+        // Anonymous usage stats (stats.mjs, docs/stats.md): which features get used, never content. The one-click
+        // "Where did you hear about Jarvis?" row shows while it is still unanswered and stats can actually be sent.
+        toggle('Send anonymous usage stats', !state.stats ? 'Which features get used, never your files or what you type.' : !state.stats.enabled ? 'Off. Nothing is sent.' : !state.stats.active ? 'On, but nothing is sent from this build.' : 'Which features get used, never your files or what you type.', state.stats?.enabled !== false, () => act('statsmode'), 'statsmode'),
+        state.stats?.askSource && state.stats.enabled !== false ? el('div', { className: 'setting stack' },
+          el('span', {}, 'Where did you hear about Jarvis?', el('small', { textContent: 'Asked once. One click is all it takes.' })),
+          el('div', { className: 'links' }, (state.stats.sources || []).map(([id, label]) => link(label, () => act(`stats_source:${id}`), { k: `stats_source:${id}`, aria: `Where I heard about Jarvis: ${label}` })))) : null,
         state.notch != null ? group('Where I appear', 'Beside your cursor, or from the top of the screen.', null,
           picks('Where I appear', [['off', 'Beside the cursor'], ['drop', 'Capsule'], ...(state.notchReal ? [['spread', 'Notch']] : [])], state.notch, (x) => act(`notch_${x}`), 'notch',
             { off: 'Everything beside your cursor, as usual.', spread: 'Everything in the notch, widening sideways.', drop: state.notchReal ? 'Everything in a capsule that drops from the notch.' : 'Everything in a capsule at the top of the screen.' })) : null,
@@ -1350,7 +1422,7 @@
     const changed = name !== tab;
     if (!changed && !focus) return;
     tab = name;
-    disarm(); ui.key = null; ui.rec = null;
+    disarm(); ui.key = null; ui.rec = null; ui.moment = null;
     for (const t of TABS) {
       if (t === name) navi(t).setAttribute('aria-current', 'page'); else navi(t).removeAttribute('aria-current');
       $(`pane-${t}`).hidden = t !== name;
@@ -1388,7 +1460,14 @@
   // Radio groups: arrows move the choice, like the setup guide's.
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && !e.defaultPrevented && tipFor) { e.preventDefault(); hideTip(); return; }
-    if (e.key === 'Escape' && !e.defaultPrevented) { const was = ui.arm; if (ui.key) closeKey(); else if (disarm()) render(was ?? undefined); else hide(); return; }
+    if (e.key === 'Escape' && !e.defaultPrevented) {
+      const was = ui.arm;
+      if (ui.key) closeKey();
+      else if (disarm()) render(was ?? undefined);
+      else if (ui.moment) { const mid = ui.moment.id; ui.moment = null; render(`moment:view:${mid}`); }
+      else hide();
+      return;
+    }
     const tl = e.target.closest?.('[role="tablist"]');
     if (tl && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) {
       e.preventDefault();
@@ -1419,6 +1498,7 @@
     else if (e.animationName === 'crt-off' && body.classList.contains('shutting')) { body.classList.remove('shutting'); body.classList.add('shut'); }
   });
   window.__panelOpen = (fromBottom = false) => {
+    ui.moment = null;
     body.classList.remove('shut', 'shutting', 'opening');
     // Jarvis switches on with the panel, and waves if it's been a while.
     if (avatar) { avatar.kit.vanish(null, true); setTimeout(() => { avatar.appear(); if (Date.now() - seen.opened > 10 * 60e3) setTimeout(() => avatar.act('wave'), 500); seen.opened = Date.now(); }, REDUCED.matches ? 0 : 120); }
@@ -1429,7 +1509,7 @@
     render(null, true);
   };
   window.__panelShut = () => {
-    disarm(); ui.key = null; unarmQuit();
+    disarm(); ui.key = null; ui.moment = null; unarmQuit();
     body.classList.remove('opening');
     if (REDUCED.matches) { body.classList.add('shut'); return; }
     body.classList.add('shutting');
@@ -1447,9 +1527,17 @@
     if (m.kind === 'state') {
       const first = !state; state = m.state;
       if (ui.arm && !document.querySelector(`[data-k="${CSS.escape(ui.arm)}"]`)) ui.arm = null;
-      render(null, first);
+      // The moment open in detail is gone (forgotten here or elsewhere): go back to the list.
+      let momentGone = false;
+      if (ui.moment && Array.isArray(m.state.moments) && !m.state.moments.some((x) => x.id === ui.moment.id)) {
+        if (ui.arm?.startsWith('moment-detail-forget:')) ui.arm = null;
+        ui.moment = null;
+        momentGone = true;
+      }
+      render(momentGone && tab === 'memory' && ui.mtab === 'moments' ? 'tab-moments' : null, first);
       if (m.state.tab) show(m.state.tab, true); // opened for a reason (asked with nothing signed in: the Model page)
     }
+    else if (m.kind === 'moment' && m.moment) openMoment(m.moment);
     else if (m.kind === 'note') note(m.text, m.bad, m.copy);
     else if (m.kind === 'brain') onBrain(m);
     else if (m.kind === 'copied' && m.which === 'problem') note(m.ok ? 'Copied the error details. Paste them into your report.' : "Couldn't copy the error details. Try Save diagnostics.", !m.ok);
@@ -1489,6 +1577,12 @@
         ...(q.has('local') ? [{ id: 'gpu-box', label: 'GPU box', custom: true, baseUrl: 'http://192.168.1.40:8000/v1', on: true, note: 'None marked as seeing images. Re-add to change.' }] : []),
       ],
       loggingIn: null,
+      // ?stats=off / ?stats=inactive: the settings switch and the one-click source row (stats.mjs).
+      stats: {
+        enabled: q.get('stats') !== 'off', active: q.get('stats') !== 'off' && q.get('stats') !== 'inactive', envDisabled: false, endpoint: true,
+        askSource: q.get('stats') !== 'off' && q.get('stats') !== 'inactive' && q.get('stats') !== 'asked',
+        sources: [['instagram', 'Instagram'], ['friend', 'A friend'], ['reddit', 'Reddit'], ['x', 'X'], ['youtube', 'YouTube'], ['search', 'Search'], ['github', 'GitHub'], ['other', 'Other'], ['skipped', 'Skip']],
+      },
       recent: [
         { at: at - 20e3, kind: 'did', text: 'Saved to memory' },
         { at: at - 25e3, kind: 'did', text: 'Searched the web' },
@@ -1499,11 +1593,16 @@
       ],
       usage: { requests: 14, tokens: 31240 },
       facts: [{ id: 'f1', text: 'Prefers short answers in the morning' }, { id: 'f2', text: 'Working on the Jarvis 1.0 launch, due end of month' }, { id: 'f3', text: 'Has a cat called Miso' }],
+      moments: [
+        { id: 'mo1a2b3c', at: at - 3600e3, title: 'That café by the station', description: 'The menu board and the corner table by the window.', note: 'The oat flat white was the one to get', tags: ['coffee', 'places'], hasImage: true, imageSource: 'screen', hasVideo: false, videoSeconds: null },
+        { id: 'mo4d5e6f', at: at - 26 * 3600e3, title: 'Parking spot level 3', description: 'Row C, near the lift.', note: 'Level 3, bay C-17', tags: ['car'], hasImage: false, imageSource: null, hasVideo: false, videoSeconds: null },
+      ],
       commitments: [{ id: 'c1', text: 'Send the launch email', when: 'Fri 7 Nov, 10:00', overdue: false }, { id: 'c2', text: 'Book the dentist', when: 'Mon 3 Nov, 09:00', overdue: true }],
       jobs: [{ id: 'j1a2b3c', title: 'Tech news', paused: false, next: 'Thu 6 Nov, 08:00', repeat: 'weekdays', last: 'Last: Summed up 6 stories on AI chips and a Mac update', bad: false },
         { id: 'j4d5e6f', title: 'Tidy Downloads', paused: true, next: 'Paused', repeat: 'Fri', last: "Didn't run: Allow File Edits & Commands is off", bad: true }],
       skills: [{ slug: 'export-figma-frames', name: 'Export Figma frames', description: 'When they want frames out of Figma as PNGs at 2x.' },
         { slug: 'weekly-invoice', name: 'Weekly invoice', description: 'When making the Friday invoice in Numbers from the hours sheet.' }], learnSkills: true,
+      extensions: [{ slug: 'focus-timer', name: 'Focus timer', description: 'A compact countdown card with quick break buttons.' }],
       connections: [{ name: 'linear', remote: true, where: 'https://mcp.linear.app/mcp', enabled: true, state: 'connected', toolCount: 23, error: null },
         { name: 'notion', remote: true, where: 'https://mcp.notion.com/mcp', enabled: true, state: 'needs-login', toolCount: 0, error: 'Requires login.' },
         { name: 'everything', remote: false, where: 'npx -y @modelcontextprotocol/server-everything', enabled: true, state: 'error', toolCount: 0, error: 'spawn npx ENOENT' },
@@ -1534,13 +1633,13 @@
       fallbacks: { on: true, slots: ['gemini:gemini-3.8-flash', ''], limited: [{ label: 'Claude', until: at + 40 * 60e3 }], using: 'gemini:gemini-3.8-flash' },
       // Effort per slot: '' is automatic (low); computer use is set to High, and backup 1 (Gemini, which only thinks at High) too.
       efforts: { default: '', computer: 'high', code: '', agents: '', draw: '', web: '', backup1: 'high', backup2: '' },
-      voice: { on: true, keys: '⌃⌥', ready: true, mac: true, lang: 'auto', langOnline: null, studioSpeak: 'short', mute: true, autoListen: q.has('listen'), listenEvery: false, listenSecs: 8, listenChoices: [3, 5, 8, 10, 15], mics: [{ id: 'BuiltIn', name: 'MacBook Pro Microphone' }, { id: 'airpods', name: 'AirPods Pro' }], mic: '', micAuto: 'MacBook Pro Microphone', wake: !q.has('nowake'), wakeWord: false, wakeName: 'Jarvis', download: null }, askKeys: '⌥⌘', brief: { on: true, todoist: false, canTodoist: true }, focus: { until: null, task: '', list: ['YouTube', 'Reddit', 'X', 'Steam', 'Netflix'], custom: false }, sync: { dir: '', at: null, error: null, paused: false }, secondBrain: { saved: null, using: null, missing: false, found: [], home: '/Users/you' }, shortcuts: { talk: { value: 'control+option', pairs: [['control+option', 'Control+Option'], ['option+command', 'Option+Command'], ['control+command', 'Control+Command'], ['control+shift', 'Control+Shift'], ['option+shift', 'Option+Shift']] }, keys: [{ id: 'summon', words: 'Control+Option+S' }, { id: 'snap', words: 'Control+Option+A' }, { id: 'list', words: 'Control+Option+L' }] }, writeKeys: { value: 'option+command', pairs: [['option+command', 'Option+Command'], ['control+command', 'Control+Command'], ['control+shift', 'Control+Shift'], ['option+shift', 'Option+Shift']] },
+      voice: { on: true, keys: '⌃⌥', ready: true, mac: true, lang: 'auto', langOnline: null, studioSpeak: 'short', mute: true, autoListen: q.has('listen'), listenEvery: false, listenSecs: 8, listenChoices: [3, 5, 8, 10, 15], mics: [{ id: 'BuiltIn', name: 'MacBook Pro Microphone' }, { id: 'airpods', name: 'AirPods Pro' }], mic: '', micAuto: 'MacBook Pro Microphone', wake: !q.has('nowake'), wakeWord: false, wakeName: 'Jarvis', download: null }, askKeys: '⌥⌘', brief: { on: true, todoist: false, canTodoist: true }, focus: { until: null, task: '', list: ['YouTube', 'Reddit', 'X', 'Steam', 'Netflix'], custom: false }, sync: { dir: '', at: null, error: null, paused: false }, secondBrain: { saved: null, using: null, missing: false, found: [], home: '/Users/you' }, shortcuts: { talk: { value: 'control+option', pairs: [['control+option', 'Control+Option'], ['option+command', 'Option+Command'], ['control+command', 'Control+Command'], ['control+shift', 'Control+Shift'], ['option+shift', 'Option+Shift']] }, keys: [{ id: 'summon', words: 'Control+Option+S' }, { id: 'snap', words: 'Control+Option+A' }, { id: 'pen', words: 'Control+Option+P' }, { id: 'list', words: 'Control+Option+L' }] }, writeKeys: { value: 'option+command', pairs: [['option+command', 'Option+Command'], ['control+command', 'Control+Command'], ['control+shift', 'Control+Shift'], ['option+shift', 'Option+Shift']] },
       sound: true, notch: q.has('notch') || q.has('capsule') ? 'drop' : null, notchReal: q.has('notch'), actions: false, skipAllow: false, login: { on: true },
       update: { available: new URLSearchParams(location.search).has('update') && new URLSearchParams(location.search).get('update') !== 'failed' ? '0.9.1' : null, installing: false, checking: false, result: null },
       intro: false,
     };
     if (q.has('busy')) Object.assign(s, { busy: true, status: { state: 'busy', text: 'Reading notes.md' } });
-    if (q.has('empty')) Object.assign(s, { recent: [], facts: [], commitments: [], jobs: [], skills: [], connections: [], usage: null });
+    if (q.has('empty')) Object.assign(s, { recent: [], facts: [], moments: [], commitments: [], jobs: [], skills: [], extensions: [], connections: [], usage: null });
     if (q.has('many')) {
       const things = ['Prefers short answers', 'Drinks oat flat whites', 'Works late on Thursdays', 'Has a cat called Miso', 'Training for a 10k in March', 'Learning Japanese', 'Uses Figma for design', 'Ships on Fridays', 'Allergic to peanuts', 'Sister is called Ana'];
       s.facts = Array.from({ length: 100 }, (_, i) => ({ id: `f${i}`, text: `${things[i % things.length]}${i >= things.length ? ` (${Math.floor(i / things.length) + 1})` : ''}` }));
@@ -1578,6 +1677,8 @@
       if (id.startsWith('tts:')) { s.tts = id.slice(4); s.studio = s.tts === 'voicestudio' ? STUDIO[q.get('studio')] ?? STUDIO.on : null; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id.startsWith('studiovoice:') && s.studio) { s.studio.voice = id.slice(12) === 'default' ? null : id.slice(12); setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id === 'secondbrainclear') { s.secondBrain = { saved: null, using: null, missing: false, found: [] }; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
+      if (id === 'statsmode' && s.stats) { s.stats.enabled = !s.stats.enabled; if (!s.stats.enabled) s.stats.askSource = false; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
+      if (id.startsWith('stats_source:') && s.stats) { s.stats.askSource = false; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       // The Second brain page's checks and saves, answered with sample results (everything there, or to be made).
       const sbm = args.msg;
       if (sbm?.type === 'secondbrain' && sbm.op === 'check') {
@@ -1597,9 +1698,20 @@
       if (s.voice && id.startsWith('speechlang:')) { s.voice.lang = id.slice(11); s.voice.langOnline = ['ar-SA', 'he-IL'].includes(s.voice.lang) ? true : null; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (s.voice && id.startsWith('listensecs:')) { s.voice.listenSecs = Number(id.slice(11)); setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       // Removing a row (a skill, connection, job, fact or commitment) comes back as new state, as from the sidecar.
-      const gone = [[/^skill:forget:(.+)$/, 'skills', (x, v) => x.slug === v], [/^mcp:remove:(.+)$/, 'connections', (x, v) => x.name === v], [/^job:remove:(.+)$/, 'jobs', (x, v) => x.id === v],
-        [/^forget:(.+)$/, 'facts', (x, v) => x.id === v], [/^(?:done|drop):(.+)$/, 'commitments', (x, v) => x.id === v]].find(([re]) => re.test(id));
-      if (gone) { const v = id.match(gone[0])[1]; s[gone[1]] = s[gone[1]].filter((x) => !gone[2](x, v)); setTimeout(() => window.__panel({ kind: 'state', state: s }), Number(q.get('lag') ?? 120)); }
+      const gone = [[/^skill:forget:(.+)$/, 'skills', (x, v) => x.slug === v], [/^extension:forget:(.+)$/, 'extensions', (x, v) => x.slug === v], [/^mcp:remove:(.+)$/, 'connections', (x, v) => x.name === v], [/^job:remove:(.+)$/, 'jobs', (x, v) => x.id === v],
+        [/^forget:(.+)$/, 'facts', (x, v) => x.id === v], [/^moment:forget:(.+)$/, 'moments', (x, v) => x.id === v], [/^(?:done|drop):(.+)$/, 'commitments', (x, v) => x.id === v]].find(([re]) => re.test(id));
+      if (gone && Array.isArray(s[gone[1]])) { const v = id.match(gone[0])[1]; s[gone[1]] = s[gone[1]].filter((x) => !gone[2](x, v)); setTimeout(() => window.__panel({ kind: 'state', state: s }), Number(q.get('lag') ?? 120)); }
+      // Viewing a moment: the sidecar answers with the moment and its media (here a drawn sample screenshot).
+      const mv = /^moment:view:(mo[0-9a-f]+)$/.exec(id);
+      if (mv) {
+        const x = s.moments.find((y) => y.id === mv[1]);
+        if (x) {
+          const shot = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 270"><rect width="480" height="270" fill="#0b2422"/><rect x="24" y="24" width="180" height="16" fill="#3fd6c0"/><rect x="24" y="56" width="300" height="8" fill="#2c5a55"/><rect x="24" y="76" width="240" height="8" fill="#2c5a55"/><rect x="24" y="110" width="200" height="130" fill="#123f3a" stroke="#3fd6c0" stroke-width="2"/><text x="124" y="180" fill="#b4d8d1" font-family="monospace" font-size="15" text-anchor="middle">sample screenshot</text></svg>`;
+          setTimeout(() => window.__panel({ kind: 'moment', moment: { ...x,
+            image: x.hasImage ? { mediaType: 'image/svg+xml', source: x.imageSource ?? 'screen', dataUrl: `data:image/svg+xml,${encodeURIComponent(shot)}` } : null,
+            video: null } }), 40);
+        }
+      }
       if (id.startsWith('look:')) { s.look = id.slice(5); s.name = s.looks.find(([v]) => v === s.look)?.[1] ?? s.name; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       return null;
     };

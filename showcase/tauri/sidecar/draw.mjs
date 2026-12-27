@@ -3,16 +3,16 @@
 // small SMILES reader for molecules, a small LaTeX reader for maths, the layering of flow diagrams and the countries a
 // map can show. No model-written code ever runs: the overlay only draws these structures.
 import { z } from 'zod';
-import { checkUrl } from './safety.mjs';
+import { BLOCK, checkLink, checkUrl } from './safety.mjs';
 import { COUNTRIES } from './countries.mjs';
 
 export const LIMITS = { beats: 12, marks: 40, points: 200, parts3d: 40, atoms: 120, photoBytes: 800_000, iconBytes: 64_000,
-  nodes: 16, links: 24, columns: 6, rows: 12, bars: 12, labels: 8, pins: 12, shade: 40, routes: 8, steps: 10, tex: 300, vertices: 16, questions: 6, cardsShown: 4 };
+  nodes: 16, links: 24, columns: 6, rows: 12, bars: 12, labels: 8, pins: 12, shade: 40, routes: 8, steps: 10, tex: 300, vertices: 16, questions: 6, cardsShown: 4, actions: 4 };
 export const TONES = ['accent', 'teal', 'amber', 'coral', 'lilac', 'sky', 'lime', 'red', 'white'];
 // Marks on the real screen (they need a place on it), actions in apps, and cards drawn on calm space.
 export const SCREEN = ['point', 'target', 'hover', 'ring', 'frame', 'underline', 'strike', 'check', 'cross', 'connect', 'trace', 'num', 'label', 'write', 'scroll', 'spotlight', 'highlight', 'line', 'curve', 'arrow', 'circle', 'rect'];
 export const ACTIONS = ['emote', 'sfx', 'type', 'copy', 'open', 'handoff', 'button'];
-export const CARDS = ['card', 'note', 'list', 'mindmap', 'clip', 'sources', 'photo', 'graph', 'legend', 'timeline', 'molecule', 'model', 'flow', 'table', 'bars', 'map', 'math', 'geometry', 'quiz', 'ticket', 'medal'];
+export const CARDS = ['card', 'note', 'list', 'mindmap', 'clip', 'sources', 'photo', 'graph', 'legend', 'timeline', 'molecule', 'model', 'flow', 'table', 'bars', 'map', 'math', 'geometry', 'quiz', 'ticket', 'medal', 'custom'];
 export const KINDS = [...SCREEN, ...ACTIONS, ...CARDS];
 // Drawn from a list of points (screenshot pixels) instead of one place.
 const PATHS = new Set(['trace', 'line', 'curve', 'arrow']);
@@ -73,8 +73,34 @@ const Mark = z.object({
   circles: z.array(z.object({ at: z.string().min(1).max(8), r: num, label: z.string().max(20).optional(), tone: z.enum(TONES).optional() })).max(4).optional(),
   questions: z.array(z.object({ text: z.string().min(1).max(160), options: z.array(z.string().min(1).max(80)).min(2).max(4), answer: z.string().min(1).max(80), explain: z.string().max(200).optional() })).max(LIMITS.questions).optional(),
   action: z.object({ do: z.enum(['ask', 'open', 'copy']), value: z.string().min(1).max(600) }).optional(),
+  // Custom panels: a row of action buttons, each checked like a button mark (ask sends its words as a request).
+  actions: z.array(z.object({ label: z.string().min(1).max(40), do: z.enum(['ask', 'open', 'copy']), value: z.string().min(1).max(600) })).max(LIMITS.actions).optional(),
   task: z.string().max(120).optional(),
 });
+// A declarative custom UI spec (a custom card, or a saved extension): flat fields only, so every provider accepts it.
+export const CustomUI = z.object({
+  title: z.string().min(1).max(60).optional(), heading: z.string().min(1).max(80).optional(), text: z.string().min(1).max(600).optional(),
+  items: z.array(z.string().min(1).max(120)).max(12).optional(),
+  sources: z.array(z.object({ name: z.string().min(1).max(40), url: z.string().max(2000) })).max(8).optional(),
+  actions: z.array(z.object({ label: z.string().min(1).max(40), do: z.enum(['ask', 'open', 'copy']), value: z.string().min(1).max(600) })).max(LIMITS.actions).optional(),
+  tone: z.enum(TONES).optional(), card_size: z.enum(['small', 'normal', 'large', 'full']).optional(),
+});
+/** Everything wrong with a custom UI spec, as lines for the model; [] when it's fine. */
+export function checkCustomUI(m) {
+  const out = [];
+  if (!String(m?.heading ?? '').trim() && !String(m?.text ?? '').trim() && !m?.items?.some((x) => String(x ?? '').trim())) out.push('needs heading, text or items.');
+  (m?.actions ?? []).forEach((a, k) => {
+    const who = `action ${k + 1}${a.label ? ` ("${a.label}")` : ''}`;
+    if (!String(a.label ?? '').trim()) out.push(`${who}: needs label (the button's words, under 40 characters).`);
+    const val = String(a.value ?? '').trim();
+    if (!val) out.push(`${who}: needs value.`);
+    else if (a.do === 'open') {
+      if (!/^(https?:|mailto:)/i.test(val)) out.push(`${who}: open needs a web or mail link (https://… or mailto:…).`);
+      else { const v = checkLink(val); if (v.level === BLOCK) out.push(`${who}: ${v.reason}`); }
+    }
+  });
+  return out;
+}
 // Some models (Gemini Flash-Lite, #81) put a lone mark's fields on its beat or on the call itself instead of in marks,
 // a button's text as label, a card's heading as title: moved where they go before the schema sees them.
 const BEAT_KEYS = new Set(['say', 'marks', 'wait']), CALL_KEYS = new Set(['target', 'beats', 'edit', 'deep', 'keep']);
@@ -170,6 +196,7 @@ function idProblems(list, what) {
   return out;
 }
 const CHECKS = {
+  custom: checkCustomUI,
   model(m) {
     if (!m.parts?.length) return ['needs parts.'];
     const out = [];

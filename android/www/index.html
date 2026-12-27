@@ -3,75 +3,80 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0b1020">
-<title>Jarvis — phone</title>
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#051214">
+<title>Jarvis</title>
 <link rel="icon" href="icon.svg">
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="onboarding.css">
+<link rel="stylesheet" href="panel.css">
+<link rel="stylesheet" href="mobile.css">
 </head>
 <body>
-<main>
-  <div id="orb" aria-hidden="true"></div>
-  <h1>J.A.R.V.I.S.</h1>
-  <p id="status">Not connected. Add your Gemini key, then tap Connect.</p>
+<div class="frame opening" id="frame">
+  <header class="head">
+    <button class="px btn ghost mini menu-btn" type="button" id="drawer-open" aria-label="Open menu" aria-expanded="false" aria-controls="drawer">≡</button>
+    <canvas class="avatar" id="avatar" aria-hidden="true"></canvas>
+    <div class="head-text">
+      <div class="who">
+        <span class="led" id="led" aria-hidden="true"></span>
+        <h1 id="title">JARVIS</h1>
+        <span class="ver" id="ver">v0.2.14</span>
+        <button class="px btn primary mini head-call" type="button" id="head-call">Call</button>
+      </div>
+      <p class="by" id="by" role="status" aria-live="polite">Ready · Gemini 4 Live</p>
+      <p class="saying" id="saying" aria-hidden="true"></p>
+    </div>
+  </header>
 
-  <section class="card">
-    <label>Gemini API key <input id="key" type="password" autocomplete="off" placeholder="AIza… (from Google AI Studio)"></label>
-    <label class="row"><input id="remember" type="checkbox"> Remember on this phone</label>
-    <div class="grid">
-      <label>Model
-        <select id="model">
-          <option value="gemini-4-live" selected>Gemini 4 Live</option>
-          <option value="gemini-3.8-live">Gemini 3.8 Live</option>
-          <option value="gemini-4-live-translate">Live Translate</option>
-        </select>
-      </label>
-      <label>Voice
-        <select id="voice">
-          <option>Kore</option><option>Charon</option><option>Fenrir</option><option>Puck</option>
-          <option>Aoede</option><option>Leda</option><option>Orus</option><option>Zephyr</option>
-        </select>
-      </label>
-      <label>Reasoning
-        <select id="thinking">
-          <option value="minimal" selected>Minimal (fast)</option>
-          <option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option>
-        </select>
-      </label>
-      <label>Translate to
-        <input id="lang" type="text" value="es" maxlength="12" aria-label="Target language code, e.g. es, fr, ar">
-      </label>
-    </div>
-    <label class="row"><input id="camera" type="checkbox"> Camera vision (1 fps)</label>
-    <label class="row" id="screenrow"><input id="screen" type="checkbox"> Phone screen vision (shows Jarvis your screen)</label>
-    <label class="row"><input id="proactive" type="checkbox"> Proactive video (speak unprompted on visual changes)</label>
-    <label class="row"><input id="voiceid" type="text" placeholder="or a replicated voice id (voice_… / voicekey_…)" aria-label="Replicated voice id"></label>
-    <div class="actions">
-      <button id="connect">Connect</button>
-      <button id="hangup" disabled>Hang up</button>
-    </div>
-    <div class="actions" id="nativebtns">
-      <button id="accbtn" type="button">Enable control</button>
-      <button id="notifbtn" type="button">Notification access</button>
-    </div>
-    <p class="hint" id="accstate">Control (accessibility) lets Jarvis tap, type and read the screen when you ask. Turn it on in Android Settings → Accessibility → Jarvis control. Screen sharing asks permission each time you start it.</p>
-    <label>Notes for Jarvis (its phone second brain)
-      <textarea id="notes" rows="3" placeholder="e.g. My project is a quiz trainer. I am a student. Prefer short answers."></textarea>
-    </label>
-    <div class="actions"><button id="notessave" type="button">Save notes</button></div>
-    <p class="hint" id="notesstate"></p>
-    <p class="hint">Your key stays on this phone (browser storage only if you tick Remember). Voice, camera and screen go to Google’s Gemini Live API. Uses data — vision frames cost tokens.</p>
-  </section>
+  <div class="split">
+    <nav class="side" id="side-nav" aria-label="Pages">
+      <ul class="nav" id="side-list"></ul>
+    </nav>
+    <main class="body" id="main-body">
+      <section class="pane enter" id="pane-home" aria-label="Home"></section>
+      <section class="pane" id="pane-memory" aria-label="Memory" hidden></section>
+      <section class="pane" id="pane-abilities" aria-label="Abilities" hidden></section>
+      <section class="pane" id="pane-model" aria-label="Model" hidden></section>
+      <section class="pane" id="pane-appearance" aria-label="Appearance" hidden></section>
+      <section class="pane" id="pane-speaking" aria-label="Speaking" hidden></section>
+      <section class="pane" id="pane-listening" aria-label="Listening" hidden></section>
+      <section class="pane" id="pane-general" aria-label="General" hidden></section>
+      <section class="pane" id="pane-secondbrain" aria-label="Second brain" hidden></section>
+      <section class="pane" id="pane-whatsnew" aria-label="What's new" hidden></section>
+    </main>
+  </div>
 
-  <section class="card">
-    <div id="log" aria-live="polite"></div>
-    <form id="textform">
-      <input id="text" type="text" placeholder="Type instead of talking…" autocomplete="off">
-      <button type="submit">Send</button>
-    </form>
-  </section>
-  <video id="cam" playsinline muted hidden></video>
-</main>
+  <nav class="dock" aria-label="Quick navigation">
+    <button class="px dock-btn" type="button" data-page="home" aria-current="page">Home</button>
+    <button class="px dock-btn" type="button" data-page="memory">Memory</button>
+    <button class="px dock-btn" type="button" data-page="abilities">Tools</button>
+    <button class="px dock-btn" type="button" data-page="model">Model</button>
+    <button class="px dock-btn" type="button" id="dock-menu">Menu</button>
+  </nav>
+
+  <p class="toast" id="toast" role="status" aria-live="polite" hidden></p>
+  <video id="cam" playsinline muted hidden aria-label="Camera preview"></video>
+</div>
+
+<dialog class="Drawer" id="drawer" aria-label="Jarvis navigation menu">
+  <div class="Drawer-scroller">
+    <nav class="Drawer-sheet" aria-label="All pages">
+      <div class="drawer-head">
+        <span class="led on" aria-hidden="true"></span>
+        <strong id="drawer-title">JARVIS</strong>
+        <button class="px btn ghost mini" type="button" id="drawer-close" aria-label="Close menu" autofocus>✕</button>
+      </div>
+      <ul class="nav" id="drawer-list"></ul>
+      <p class="drawer-foot">Standalone phone backend · Shared PC engine</p>
+    </nav>
+  </div>
+</dialog>
+
+<script src="jarvis/core.js"></script>
+<script src="jarvis/jarvis.js"></script>
+<script src="jarvis/people.js"></script>
+<script src="jarvis/10-dither.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

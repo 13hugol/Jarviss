@@ -1330,6 +1330,34 @@
       $('h-0').textContent = `Hi, I'm ${(LOOKS.find(([v]) => v === (state?.look ?? 'jarvis')) ?? LOOKS[0])[1]}.`;
       look.radios('looks', LOOKS, state?.look ?? 'jarvis', (v) => { state.look = v; sidekick.setLook?.(v); send({ type: 'ob_look', look: v }); quip(LOOK_QUIPS[v]); look.render(); });
       look.radios('sizes', SIZES, state?.size ?? 'default', (v) => { state.size = v; sidekick.setForm?.(v); send({ type: 'ob_size', size: v }); quip(SIZE_QUIPS[v]); look.render(); });
+      statsUi.render();
+    },
+  };
+  // Anonymous usage stats (stats.mjs, docs/stats.md): the notice and switch on the welcome step, plus the
+  // one-click "Where did you hear about Jarvis?" row while it is unanswered and an answer could be sent.
+  const statsUi = {
+    render() {
+      const s = state?.stats ?? {};
+      const on = s.enabled !== false;
+      $('ob-stats-toggle').setAttribute('aria-checked', String(on));
+      $('ob-stats-copy').textContent = !on ? 'Off. Nothing is sent.'
+        : s.active === false ? 'Which features get used, never your files or what you type. Nothing is sent from this build.'
+        : 'Which features get used, never your files or what you type. Turn off in Settings.';
+      const ask = $('ob-source-ask'), chords = $('ob-source-chords');
+      const show = !!(s.askSource && on);
+      ask.hidden = !show;
+      if (show && !chords.childElementCount) {
+        chords.replaceChildren(...(s.sources || []).map(([id, label]) => {
+          const b = el('button', { className: 'px chord', type: 'button' }, el('span', { className: 'px cap', textContent: label }));
+          b.onclick = () => {
+            send({ type: 'menu', id: `stats_source:${id}` });
+            if (state?.stats) state.stats.askSource = false;
+            ask.hidden = true;
+            quip(id === 'skipped' ? 'No worries.' : 'Thanks. That is all it is used for.');
+          };
+          return b;
+        }));
+      }
     },
   };
 
@@ -1466,6 +1494,14 @@
   };
   // Move the window from the top strip; double-click does nothing (no zoom for a fixed-size guide).
   $('drag').addEventListener('mousedown', (e) => { if (e.button === 0 && e.detail === 1) invoke('drag_window').catch(() => {}); });
+  $('ob-stats-toggle').addEventListener('click', () => {
+    const s = state?.stats; if (!s) return;
+    const next = !(s.enabled !== false);
+    s.enabled = next;
+    send({ type: 'menu', id: 'statsmode' });
+    statsUi.render();
+    quip(next ? 'Stats on. Thanks!' : 'Stats off. Nothing will be sent.');
+  });
   send({ type: 'ob_hello' });
   invoke('focus_guide').catch(() => {});
 
@@ -1495,6 +1531,13 @@
         ['xiaomi', 'MiMo Plan'], ['xiaomi-credits', 'MiMo Credits'], ['deepseek', 'DeepSeek'], ['sakana', 'Sakana'], ['openrouter', 'OpenRouter'], ['huggingface', 'Hugging Face']]
         .map(([id, name]) => ({ id, name, connected: id === 'openrouter' && q.get('keys') === '1', link: id === 'xiaomi' ? null : id === 'gemini' ? 'https://aistudio.google.com/apikey' : `https://example.com/${id}` })),
     };
+    // Anonymous usage stats: &stats=off (switched off), &stats=inactive (nothing sent from this build), &stats=asked (already answered).
+    const statMode = q.get('stats') || '';
+    st.stats = {
+      enabled: statMode !== 'off', active: statMode !== 'off' && statMode !== 'inactive', envDisabled: statMode === 'inactive', endpoint: true,
+      askSource: statMode !== 'off' && statMode !== 'inactive' && statMode !== 'asked',
+      sources: [['instagram', 'Instagram'], ['friend', 'A friend'], ['reddit', 'Reddit'], ['x', 'X'], ['youtube', 'YouTube'], ['search', 'Search'], ['github', 'GitHub'], ['other', 'Other'], ['skipped', 'Skip']],
+    };
     let filesAsked = st.filesAsked;
     const logins = new Map(); // sign-in id → its timers, so Cancel stops the simulated one
     const reply = (m, ms = 0) => setTimeout(() => window.__onboard?.(m), ms);
@@ -1509,6 +1552,8 @@
       if (cmd !== 'sidecar_send') return;
       const m = args.msg;
       if (m.type === 'ob_hello') reply(st, 50);
+      else if (m.type === 'menu' && m.id === 'statsmode') { st.stats.enabled = !st.stats.enabled; reply({ ...st }, 80); }
+      else if (m.type === 'menu' && String(m.id).startsWith('stats_source:')) { st.stats.askSource = false; reply({ ...st }, 80); }
       else if (m.type === 'ob_files') { if (m.request) filesAsked = true; reply({ kind: 'files', status: Object.fromEntries(['Desktop', 'Documents', 'Downloads'].map((f) => [f, filesAsked ? 'granted' : 'unknown'])) }, m.request ? 1200 : 0); }
       else if (m.type === 'ob_login') {
         // Claude: the one-time download, then the browser. &login=hang: the browser never comes back (cancel or time out).

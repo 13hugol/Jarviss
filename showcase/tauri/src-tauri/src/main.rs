@@ -97,7 +97,27 @@ fn to_sidecar(app: &AppHandle, msg: &Value) {
     }
 }
 
+fn pick_single_overlay<'a>(labels: impl IntoIterator<Item = &'a str>, sidekick: Option<&'a str>) -> Option<&'a str> {
+    let mut first = None;
+    for label in labels {
+        if !is_overlay(label) {
+            continue;
+        }
+        if sidekick == Some(label) {
+            return Some(label);
+        }
+        if first.is_none() {
+            first = Some(label);
+        }
+    }
+    first
+}
+
 fn to_overlays(app: &AppHandle, msg: &Value) {
+    let _ = send_to_overlays(app, msg);
+}
+
+fn send_to_overlays(app: &AppHandle, msg: &Value) -> usize {
     if let Some([x, y, w, h]) = point_target(msg) {
         // A drawing: go to the screen the marked thing is on, even if the cursor is elsewhere.
         move_sidekick_to(app, x + w / 2.0, y + h / 2.0);
@@ -108,23 +128,29 @@ fn to_overlays(app: &AppHandle, msg: &Value) {
         to_voice(app, &json!({ "cmd": "handoff" }));
     }
     let js = format!("window.__jarvisHost&&__jarvisHost({msg})");
-    // Speech plays in one window only: every overlay has a player, so broadcasting it made Jarvis speak
-    // once per monitor. The sidekick's overlay is the speaker; with none tracked, fall back to all.
-    let speech_only = msg.get("kind").and_then(Value::as_str) == Some("speech");
+    // Speech plays in one window only and camera capture runs in one window only: broadcasting either makes
+    // Jarvis speak once per monitor or open the camera multiple times (sending duplicate capture_done replies).
+    let single_only = matches!(msg.get("kind").and_then(Value::as_str), Some("speech" | "capture"));
     let sidekick_label = SIDEKICK_OVERLAY.lock().unwrap().clone();
-    for (label, w) in app.webview_windows() {
+    let windows = app.webview_windows();
+    let target = if single_only {
+        pick_single_overlay(windows.keys().map(String::as_str), sidekick_label.as_deref()).map(str::to_owned)
+    } else {
+        None
+    };
+    let mut sent = 0;
+    for (label, w) in windows {
         if !is_overlay(&label) {
             continue;
         }
-        if speech_only {
-            if let Some(sl) = &sidekick_label {
-                if label != *sl {
-                    continue;
-                }
-            }
+        if single_only && target.as_deref() != Some(label.as_str()) {
+            continue;
         }
-        let _ = w.eval(&js);
+        if w.eval(&js).is_ok() {
+            sent += 1;
+        }
     }
+    sent
 }
 
 fn to_panel(app: &AppHandle, msg: &Value) {
@@ -729,14 +755,17 @@ pub(crate) fn hide_panel(app: &AppHandle, why: &'static str) {
     thread::spawn(move || {
         // A little past the animation, so its last frame has drawn before the window goes.
         thread::sleep(Duration::from_millis(PANEL_SHUT_MS + 40));
-        if PANEL_GEN.load(Ordering::SeqCst) != gen {
-            return;
-        }
-        PANEL_CLOSING.store(false, Ordering::SeqCst);
-        if let Some(w) = app.get_webview_window(PANEL_LABEL) {
-            let _ = w.hide();
-        }
-        to_sidecar(&app, &json!({ "type": "panel_closed", "why": why }));
+        let app2 = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if PANEL_GEN.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            PANEL_CLOSING.store(false, Ordering::SeqCst);
+            if let Some(w) = app2.get_webview_window(PANEL_LABEL) {
+                let _ = w.hide();
+            }
+            to_sidecar(&app2, &json!({ "type": "panel_closed", "why": why }));
+        });
     });
 }
 
@@ -992,7 +1021,9 @@ fn starts_interaction(msg: &Value) -> bool {
     let kind = msg.get("kind").and_then(Value::as_str);
     let ty = |k: &str| msg.get(k).and_then(Value::as_str);
     match kind {
-        Some("summon" | "say" | "ask" | "list") => true,
+        // "list" is the reminders card, which belongs to the overlay it is already on: showing it must not move
+        // the window to another screen or hide the sidekick (it used to follow the cursor).
+        Some("summon" | "say" | "ask" | "pen_open") => true,
         Some("voice") => ty("type") == Some("state") && ty("state") == Some("listening"),
         Some("agent") => msg.pointer("/e/type").and_then(Value::as_str) == Some("start"),
         _ => false,
@@ -1131,6 +1162,7 @@ fn build_overlays(app: &AppHandle) -> tauri::Result<()> {
     let gen = GENERATION.fetch_add(1, Ordering::Relaxed);
     let monitors = app.available_monitors()?;
     *BUILT_FOR.lock().unwrap() = screens(&monitors);
+    *SIDEKICK_OVERLAY.lock().unwrap() = None;
     let ids = app.state::<Roster>().0.lock().unwrap().clone();
     let n = monitors.len().max(1);
     for (i, mon) in monitors.iter().enumerate() {
@@ -1148,7 +1180,7 @@ fn build_overlays(app: &AppHandle) -> tauri::Result<()> {
         #[cfg(target_os = "linux")]
         let init = format!("{init}window.JARVIS_LINUX={:?};", linux::session().name());
         #[cfg(not(target_os = "macos"))]
-        let size = tauri::LogicalSize::new(size.width, size.height - 1.0);
+        let size = tauri::LogicalSize::new(size.width, (size.height - 1.0).max(1.0));
         let label = format!("overlay-{gen}-{i}");
         if mine.iter().any(|id| id == "\"sidekick\"") {
             *SIDEKICK_OVERLAY.lock().unwrap() = Some(label.clone());
@@ -1831,6 +1863,7 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
             }
         }
         Some("panel_show") => show_panel(app, None, false),
+        Some("panel_hide") => hide_panel(app, "stealth"),
         Some("diagnostics") => {
             let app = app.clone();
             thread::spawn(move || to_sidecar(&app, &diagnostics(&app)));
@@ -1845,7 +1878,7 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
         }
         Some("onboarding") => open_onboarding(app, msg.get("mode").and_then(Value::as_str)),
         Some("keybinds") => {
-            for (slot, which) in [(0usize, "summon"), (1, "snap"), (2, "list"), (3, "stealth")] {
+            for (slot, which) in [(0usize, "summon"), (1, "snap"), (2, "list"), (3, "stealth"), (4, "pen")] {
                 if let Some(accel) = msg.get(which).and_then(Value::as_str) {
                     if let Err(e) = set_hotkey(slot, accel) {
                         eprintln!("{which} shortcut {accel}: {e}");
@@ -1875,6 +1908,21 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
         // Listen right away, hands-free (after an area snap: snap, then just talk).
         // wait: seconds the mic waits for words (auto-listen's setting, #44).
         Some("listen") => to_voice(app, &json!({ "cmd": "listen", "wait": msg.get("wait").cloned().unwrap_or(Value::Null) })),
+        // A camera photo or short video for a moment: one overlay webview takes it (it has the camera and media stack)
+        // and answers through sidecar_send as capture_done with the same id.
+        Some("capture") => {
+            let id = msg.get("id").cloned().unwrap_or(Value::Null);
+            let seconds = msg.get("seconds").and_then(Value::as_f64).filter(|v| v.is_finite()).map(|v| v.clamp(1.0, 30.0)).unwrap_or(5.0);
+            let sent = send_to_overlays(app, &json!({
+                "kind": "capture",
+                "id": id,
+                "mode": msg.get("mode").and_then(Value::as_str).unwrap_or("photo"),
+                "seconds": seconds,
+            }));
+            if sent == 0 {
+                to_sidecar(app, &json!({ "type": "capture_done", "id": id, "ok": false, "error": "No overlay window is available for capture." }));
+            }
+        }
         // Linux: the sidecar's screenshot and copy go through the shell (GTK, X11 and the desktop portal).
         #[cfg(target_os = "linux")]
         Some("screenshot") => {
@@ -1910,6 +1958,7 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
             if let Some(dir) = msg.get("model").and_then(Value::as_str) {
                 *app.state::<VoiceModel>().0.lock().unwrap() = Some(dir.to_owned());
             }
+            let stealth = msg.get("stealth").and_then(Value::as_bool) == Some(true);
             if msg.get("enabled").and_then(Value::as_bool) == Some(true) {
                 app.state::<Voice>().1.store(0, Ordering::Relaxed);
                 start_voice(app);
@@ -1928,7 +1977,6 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
                 let live = msg.get("live").and_then(Value::as_bool) == Some(true);
                 to_voice(app, &json!({ "cmd": "live_mode", "on": live }));
                 // Stealth: the helper arms invisible capture on the chord, and the tray icon hides.
-                let stealth = msg.get("stealth").and_then(Value::as_bool) == Some(true);
                 to_voice(app, &json!({ "cmd": "stealth_mode", "on": stealth }));
                 set_tray_hidden(app, stealth);
                 if let Some(sp) = msg.get("speaker") {
@@ -1936,7 +1984,7 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
                 }
             } else {
                 stop_voice(app);
-                set_tray_hidden(app, false);
+                set_tray_hidden(app, stealth);
             }
         }
         Some("overlays") => {
@@ -2017,13 +2065,20 @@ fn main() {
             build_tray(app.handle())?;
 
             init_hotkeys(app.handle());
-            if let Err(e) = set_hotkey(0, "Control+Alt+KeyS") {
+            // On Windows, Ctrl+Alt is AltGr on many keyboards, so the defaults use Ctrl+Shift (the sidecar's
+            // DEFAULT_KEYS are the same; the sidecar's keybinds message replaces these once it starts).
+            let (summon, snap, stealth) = if cfg!(windows) {
+                ("Control+Shift+KeyS", "Control+Shift+KeyA", "Control+Shift+KeyT")
+            } else {
+                ("Control+Alt+KeyS", "Control+Alt+KeyA", "Control+Alt+KeyT")
+            };
+            if let Err(e) = set_hotkey(0, summon) {
                 eprintln!("could not register the show/hide shortcut: {e}");
             }
-            if let Err(e) = set_hotkey(1, "Control+Alt+KeyA") {
+            if let Err(e) = set_hotkey(1, snap) {
                 eprintln!("could not register the area shortcut: {e}");
             }
-            if let Err(e) = set_hotkey(3, "Control+Alt+KeyT") {
+            if let Err(e) = set_hotkey(3, stealth) {
                 eprintln!("could not register the stealth shortcut: {e}");
             }
             #[cfg(target_os = "macos")]
@@ -2050,6 +2105,14 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_overlay_targets_sidekick_or_falls_back_to_one() {
+        assert_eq!(pick_single_overlay(["panel", "overlay-0-0", "overlay-0-1"], Some("overlay-0-1")), Some("overlay-0-1"));
+        assert_eq!(pick_single_overlay(["panel", "overlay-0-0", "overlay-0-1"], Some("overlay-gone")), Some("overlay-0-0"));
+        assert_eq!(pick_single_overlay(["overlay-0-0", "overlay-0-1"], None), Some("overlay-0-0"));
+        assert_eq!(pick_single_overlay(["panel", "onboarding"], Some("overlay-0-0")), None);
+    }
 
     #[test]
     fn a_second_launch_says_what_it_wants_with_one_flag() {

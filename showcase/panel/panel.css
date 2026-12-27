@@ -379,5 +379,27 @@ html, body { height: 100%; background: transparent; }
 /* Arabic and Hebrew in a list (dir=auto on the text): the Arabic font first, for its own word spacing. */
 .item .text:dir(rtl) { font-family: "Jarvis Arabic RTL", var(--mono); }
 
+.setting.stack { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+.setting.stack .links { gap: 4px 14px; }
 /* Parent job activity tail: a small, quiet log view inside the job card. */
-.jobtail { white-space: pre-wrap; font-family: var(--mono, monospace); font-size: 11px; color: var(--dim); max-height: 120px; overflow: auto; background: #0d1326; border-radius: 8px; padding: 8px; }
+.jobtail { white-space: pre-wrap; font-family: var(--mono, monospace); font-size: 11px; color: var(--ink-3); max-height: 120px; overflow: auto; background: #0d1326; border-radius: 8px; padding: 8px; }
+
+/* ---------- One moment in detail (Memory → Moments → View): its photo/screenshot and video, then its notes ---------- */
+.moment-detail { gap: 6px; align-content: start; }
+.moment-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.moment-top .link { flex: none; }
+.moment-title { margin: 4px 0 0; font: 700 15px/1.3 var(--mono); color: var(--ink); overflow-wrap: anywhere; }
+.moment-when { margin: 0; font-size: var(--t-small); line-height: 1.3; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.moment-media { display: grid; gap: var(--step); margin-top: 6px; }
+.moment-shot { margin: 0; display: grid; gap: 4px; }
+.moment-shot img, .moment-shot video {
+  display: block; width: 100%; max-height: 230px; object-fit: contain;
+  background: #06110f; border: 1px solid var(--line-hi);
+}
+.moment-shot video { background: #000; }
+.moment-shot figcaption { font-size: var(--t-small); line-height: 1.3; color: var(--ink-3); }
+.moment-block { display: grid; gap: 2px; margin-top: 6px; }
+.moment-label { font: 700 10px/1.2 var(--mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-3); }
+.moment-block p { margin: 0; font-size: var(--t-body); line-height: 1.45; color: var(--ink-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+.moment-note p { padding: 8px 10px; background: #0a2a28; border-left: 2px solid var(--accent); color: var(--ink); }
+.moment-tags { margin: 4px 0 0; font-size: var(--t-small); line-height: 1.4; color: var(--accent); overflow-wrap: anywhere; }

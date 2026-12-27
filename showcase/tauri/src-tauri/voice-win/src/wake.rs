@@ -3,8 +3,12 @@
 // count too ("Jervis", "Jarvis's", "Jar vis"). The name can be the user's own ("Hey Friday"); the greeting stays, so
 // the name alone in a sentence never wakes it.
 
-const GREETINGS: [&str; 5] = ["hey", "hi", "hay", "heya", "hiya"];
+const GREETINGS: [&str; 9] = ["hey", "hi", "hay", "heya", "hiya", "ey", "eh", "ok", "okay"];
 const DEFAULT_NAMES: [&str; 1] = ["jarvis"];
+// Common acoustic misrecognitions of "Jarvis" (keeps Travis/Harvey/Service/Jars strictly rejected).
+const DEFAULT_ALIASES: [&str; 11] = [
+    "jarvis", "jervis", "jarvys", "jarvus", "jarves", "jarvish", "jarviz", "jarviss", "jarvies", "charvis", "garvis",
+];
 
 pub struct WakeWord {
     names: Vec<String>,
@@ -53,9 +57,12 @@ impl WakeWord {
         true
     }
 
-    /// Whether a heard word (within the allowed edits) is shaped like the name: the same first letter, and at most
-    /// one letter short. The default, Jarvis, follows the same rule as a name of the user's own.
+    /// Whether a heard word (within the allowed edits) is shaped like the name: exact default alias, or the same
+    /// first letter and at most one letter short.
     fn plausible(&self, heard: &str) -> bool {
+        if self.custom.is_none() && DEFAULT_ALIASES.contains(&heard) {
+            return true;
+        }
         self.names.first().is_some_and(|n| heard.chars().next() == n.chars().next() && heard.chars().count() + 1 >= n.chars().count())
     }
 
@@ -111,6 +118,9 @@ impl WakeWord {
     }
 
     fn distance(&self, word: &str) -> usize {
+        if self.custom.is_none() && DEFAULT_ALIASES.contains(&word) {
+            return 0;
+        }
         self.names.iter().map(|n| edits(word, n)).min().unwrap_or(usize::MAX)
     }
 }
@@ -199,6 +209,11 @@ mod tests {
             ("Hey Service", None),
             ("Hey Harvey", None),
             ("Hey jars is ready", None),
+            ("Ok Jarvis, open Mail", Some("open Mail")),
+            ("Okay Jarvis what time is it?", Some("what time is it?")),
+            ("Hey Jarvish, open Notes", Some("open Notes")),
+            ("Hey Charvis, hello", Some("hello")),
+            ("Hey Garvis", Some("")),
             ("Jarvis is great", None),
             ("I told him hey Jarvis", None),
             ("Um hey Jarvis, open Mail", Some("open Mail")),
