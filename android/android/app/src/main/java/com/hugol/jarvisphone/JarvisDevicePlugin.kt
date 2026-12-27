@@ -909,27 +909,31 @@ class JarvisDevicePlugin : Plugin() {
 
     @PluginMethod
     fun setSystemAlarm(call: PluginCall) {
-        val type = call.getString("type")?.lowercase() ?: "alarm"
-        val label = call.getString("label") ?: "Jarvis"
+        val type = call.getString("type")?.trim()?.lowercase() ?: "alarm"
+        val label = call.getString("label")?.trim().takeUnless { it.isNullOrEmpty() } ?: "Jarvis"
+        val skipUi = call.getBoolean("skipUi", true) != false
         try {
+            val message: String
             val intent = if (type == "timer") {
-                val secs = (call.getInt("seconds") ?: 60).coerceIn(1, 86400)
+                val secs = (call.getInt("seconds") ?: ((call.getInt("minutes") ?: call.getInt("minute") ?: 1) * 60)).coerceIn(1, 86400)
+                message = "Timer set for ${secs}s ($label)."
                 Intent(AlarmClock.ACTION_SET_TIMER)
                     .putExtra(AlarmClock.EXTRA_LENGTH, secs)
                     .putExtra(AlarmClock.EXTRA_MESSAGE, label)
-                    .putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+                    .putExtra(AlarmClock.EXTRA_SKIP_UI, skipUi)
             } else {
                 val h = (call.getInt("hour") ?: 8).coerceIn(0, 23)
-                val m = (call.getInt("minute") ?: 0).coerceIn(0, 59)
+                val m = (call.getInt("minute") ?: call.getInt("minutes") ?: 0).coerceIn(0, 59)
+                message = "Alarm set for %02d:%02d (%s).".format(h, m, label)
                 Intent(AlarmClock.ACTION_SET_ALARM)
                     .putExtra(AlarmClock.EXTRA_HOUR, h)
                     .putExtra(AlarmClock.EXTRA_MINUTES, m)
                     .putExtra(AlarmClock.EXTRA_MESSAGE, label)
-                    .putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+                    .putExtra(AlarmClock.EXTRA_SKIP_UI, skipUi)
             }
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(intent)
-            call.resolve(JSObject().put("ok", true))
+            call.resolve(JSObject().put("ok", true).put("message", message).put("skipUi", skipUi))
         } catch (e: Exception) {
             call.reject("Clock error: ${e.message ?: e.javaClass.simpleName}")
         }

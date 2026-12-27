@@ -58,7 +58,7 @@ export const TOOL_DEFS = [
   def('phone_network', 'Inspect Wi-Fi, mobile/VPN transport, airplane mode, and Bluetooth state.', {}),
   def('phone_open_url', 'Open a validated https, http, geo, mailto, or tel link.', { url: str }, ['url']),
   def('phone_open_settings', 'Open an Android Settings panel (wifi, bluetooth, display, sound, battery, apps, storage, developer, wireless_debug, accessibility, notifications, overlay, write_settings, usage_access, location, security).', { panel: str }, ['panel']),
-  def('phone_alarm', 'Set a real Android Clock alarm or timer.', { type: { type: 'string', enum: ['alarm', 'timer'] }, hour: num, minute: num, seconds: num, label: str }, ['type']),
+  def('phone_alarm', 'Set a real Android Clock alarm or timer (skipUi defaults true so it sets immediately).', { type: { type: 'string', enum: ['alarm', 'timer'] }, hour: num, minute: num, minutes: num, seconds: num, label: str, skipUi: bool }, ['type']),
   def('phone_sms_draft', 'Open SMS composer pre-filled with recipient and message (never sends automatically).', { to: str, body: str }, ['body']),
   def('phone_dial', 'Open the phone dialer with a number filled in (never dials automatically).', { number: str }, ['number']),
   def('phone_calendar_add', 'Open Android Calendar to add an event.', { title: str, description: str, location: str }, ['title']),
@@ -426,8 +426,14 @@ export function createToolExecutor({ Device, native, backend, pushFrame, getVers
       }
       case 'phone_alarm': {
         needNative('AlarmClock');
-        await Device.setSystemAlarm(args);
-        return `Opened Clock for ${args.type} "${args.label || 'Jarvis'}".`;
+        const payload = {
+          ...args,
+          type: args.type === 'timer' ? 'timer' : 'alarm',
+          minute: args.minute ?? args.minutes ?? 0,
+          skipUi: args.skipUi !== false,
+        };
+        const r = await Device.setSystemAlarm(payload);
+        return r?.message || `Set Android Clock ${payload.type} "${args.label || 'Jarvis'}".`;
       }
       case 'phone_sms_draft': {
         needNative('SMS draft');

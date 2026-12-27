@@ -1744,7 +1744,23 @@ async function execPcPhoneCommand(cmd) {
   const action = String(cmd?.action || '');
   const a = cmd?.args && typeof cmd.args === 'object' ? cmd.args : {};
   switch (action) {
+    case 'alarm': return await toolExec.execute('phone_alarm', {
+      type: a.type === 'timer' ? 'timer' : 'alarm',
+      hour: a.hour,
+      minute: a.minute ?? a.minutes ?? 0,
+      seconds: a.seconds,
+      label: a.label || 'Jarvis',
+      skipUi: a.skipUi !== false,
+    });
+    case 'timer': return await toolExec.execute('timer', a);
+    case 'reminder': {
+      const act = String(a.action || 'add').toLowerCase();
+      if (act === 'list') return await toolExec.execute('list_commitments', { status: a.status || 'open' });
+      if (act === 'done' || act === 'dropped') return await toolExec.execute('update_commitment', { id: String(a.id || ''), status: act });
+      return await toolExec.execute('remember_commitment', { text: String(a.text || ''), due: a.due, repeat: a.repeat });
+    }
     case 'open_app': return await toolExec.execute('phone_open_app', { name: a.name, package: a.package });
+    case 'list_apps': return await toolExec.execute('phone_list_apps', {});
     case 'vibrate': {
       const ms = Math.max(40, Math.min(2000, Number(a.ms) || 220));
       try { navigator.vibrate?.(ms); } catch {}
@@ -1762,14 +1778,37 @@ async function execPcPhoneCommand(cmd) {
     case 'torch': return await toolExec.execute('phone_torch', { on: a.on !== false });
     case 'battery': return await toolExec.execute('phone_battery', {});
     case 'volume': return await toolExec.execute('phone_volume', a);
+    case 'brightness': return await toolExec.execute('phone_brightness', a);
+    case 'network': return await toolExec.execute('phone_network', {});
     case 'routine': return await toolExec.execute('phone_routine', { name: String(a.name || 'focus') });
     case 'open_url': return await toolExec.execute('phone_open_url', { url: String(a.url || '') });
+    case 'open_settings': return await toolExec.execute('phone_open_settings', { panel: String(a.panel || '') });
+    case 'sms_draft': return await toolExec.execute('phone_sms_draft', { to: a.to || '', body: a.body || '' });
+    case 'dial': return await toolExec.execute('phone_dial', { number: String(a.number || '') });
+    case 'calendar_add': return await toolExec.execute('phone_calendar_add', a);
+    case 'share': return await toolExec.execute('phone_share', { text: String(a.text || '') });
+    case 'web_search': return await toolExec.execute('phone_web_search', { query: String(a.query || '') });
     case 'notifications': return await toolExec.execute('phone_notifications', {});
     case 'clipboard_get': return await toolExec.execute('phone_clipboard', { action: 'get' });
     case 'clipboard_set': return await toolExec.execute('phone_clipboard', { action: 'set', text: String(a.text || '') });
-    case 'read_screen': return await toolExec.execute('phone_read_screen', { structured: !!a.structured });
+    case 'read_screen': return await toolExec.execute('phone_read_screen', { structured: a.structured !== false });
+    case 'tap_text': return await toolExec.execute('phone_tap_text', a);
+    case 'tap_index': return await toolExec.execute('phone_tap_index', a);
+    case 'long_press': return await toolExec.execute('phone_long_press', a);
+    case 'type': return await toolExec.execute('phone_type', a);
+    case 'scroll': return await toolExec.execute('phone_scroll', a);
+    case 'swipe': return await toolExec.execute('phone_swipe', a);
+    case 'key': return await toolExec.execute('phone_key', a);
+    case 'wait_for': return await toolExec.execute('phone_wait_for', a);
+    case 'workflow': return await toolExec.execute('phone_workflow', a);
+    case 'overlay': return await toolExec.execute('phone_overlay', a);
     case 'current_app': return await toolExec.execute('phone_current_app', {});
     case 'device_info': return await toolExec.execute('phone_device_info', {});
+    case 'usage_stats': return await toolExec.execute('phone_usage_stats', a);
+    case 'sensors': return await toolExec.execute('phone_sensors', {});
+    case 'setting_get': return await toolExec.execute('phone_setting_get', a);
+    case 'setting_set': return await toolExec.execute('phone_setting_set', a);
+    case 'dumpsys': return await toolExec.execute('phone_dumpsys', a);
     default: throw new Error(`Refused unsupported PC command: ${action}`);
   }
 }
@@ -1779,15 +1818,17 @@ async function startPhoneCommandLink() {
   while (phonePollRunning) {
     const base = String(data.config.pcBridgeUrl || '').trim().replace(/\/+$/, '');
     const tok = String(pcBridgeToken || '').trim();
-    if (!base || !tok || (document.hidden && !engine.isActive)) {
+    if (!base || !tok) {
       await new Promise((r) => setTimeout(r, 3000));
       continue;
     }
+    const bg = document.hidden && !engine.isActive;
     try {
-      const res = await fetch(`${base}/phone/poll?waitMs=12000&phone=Android`, {
+      const waitMs = bg ? 0 : 12000;
+      const res = await fetch(`${base}/phone/poll?waitMs=${waitMs}&phone=Android`, {
         headers: { Authorization: `Bearer ${tok}` },
       });
-      if (!res.ok) { await new Promise((r) => setTimeout(r, 5000)); continue; }
+      if (!res.ok) { await new Promise((r) => setTimeout(r, bg ? 15000 : 5000)); continue; }
       const json = await res.json().catch(() => ({}));
       const cmds = Array.isArray(json?.commands) ? json.commands : [];
       for (const cmd of cmds) {
@@ -1800,8 +1841,9 @@ async function startPhoneCommandLink() {
           body: JSON.stringify({ id: cmd.id, ok, output: output.slice(0, 8000) }),
         }).catch(() => {});
       }
+      if (bg && !cmds.length) await new Promise((r) => setTimeout(r, 15000));
     } catch {
-      await new Promise((r) => setTimeout(r, 4000));
+      await new Promise((r) => setTimeout(r, bg ? 15000 : 4000));
     }
   }
 }
