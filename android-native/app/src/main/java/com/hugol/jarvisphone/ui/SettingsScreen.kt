@@ -10,6 +10,7 @@ import android.widget.ArrayAdapter
 import android.widget.LinearLayout
 import android.widget.Spinner
 import android.widget.Toast
+import com.hugol.jarvisphone.CaptureService
 import com.hugol.jarvisphone.JarvisCoreBridge
 import com.hugol.jarvisphone.JarvisWakeService
 import com.hugol.jarvisphone.SecretStore
@@ -184,7 +185,7 @@ object SettingsScreen {
             addView(JarvisTheme.toggleRow(ctx, "Camera vision", "Stream rear camera frames (deduped) during Live calls.", cfg.optBoolean("camera")) { _ ->
                 onToggleCam()
             })
-            addView(JarvisTheme.toggleRow(ctx, "Screen vision", "Share screen frames via MediaProjection (Privacy Guard checked).", cfg.optBoolean("screen")) { _ ->
+            addView(JarvisTheme.toggleRow(ctx, "Screen vision", "Share screen frames via MediaProjection (Privacy Guard checked).", CaptureService.isRunning) { _ ->
                 onToggleScreen()
             })
             addView(JarvisTheme.toggleRow(ctx, "Proactive video", "Speak briefly on meaningful visual changes (best on Gemini 4 Live).", cfg.optBoolean("proactive_video")) { on ->

@@ -171,7 +171,6 @@ pub fn build_interactions_create(cfg: &Config, system_prompt: &str) -> Value {
         "system_instruction": system_prompt,
         "tools": interactions_declarations(duplex),
         "generation_config": gen_cfg,
-        "api_version": "v1beta",
     })
 }
 
@@ -714,6 +713,7 @@ mod tests {
 
         cfg.live_model = "gemini-live-duplex-1".into();
         let ix = build_interactions_create(&cfg, "sys");
+        assert!(ix.get("api_version").is_none());
         assert_eq!(ix.pointer("/generation_config/thinking_level").and_then(Value::as_str), Some("medium"));
         assert_eq!(interactions_ws_url(None), "wss://generativelanguage.googleapis.com/v1beta/interactions/live");
         assert_eq!(interactions_ws_url(Some("auth_tokens/abc")), "wss://generativelanguage.googleapis.com/v1beta/interactions/live?auth_token=auth_tokens/abc");

@@ -337,8 +337,7 @@ class MainActivity : AppCompatActivity(), JarvisCoreBridge.Listener {
     }
 
     private fun toggleScreen() {
-        val cur = JarvisCoreBridge.snapshot().optJSONObject("config")?.optBoolean("screen") == true
-        if (cur || CaptureService.isRunning) {
+        if (CaptureService.isRunning) {
             stopService(Intent(this, CaptureService::class.java).setAction(CaptureService.ACTION_STOP))
             JarvisCoreBridge.updateConfig(JSONObject().put("screen", false))
             JarvisCoreBridge.syncVisionLoops(this)

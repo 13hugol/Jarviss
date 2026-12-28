@@ -8,6 +8,7 @@ import android.widget.Button
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.hugol.jarvisphone.CaptureService
 import com.hugol.jarvisphone.JarvisCoreBridge
 import com.hugol.jarvisphone.JarvisOverlayService
 import org.json.JSONArray
@@ -51,7 +52,7 @@ object HomeScreen {
         val accent = JarvisTheme.accentForLook(cfg.optString("look", "jarvis"))
         val eco = cfg.optBoolean("battery_saver", true)
         val camOn = cfg.optBoolean("camera")
-        val scrOn = cfg.optBoolean("screen")
+        val scrOn = CaptureService.isRunning
         val muted = JarvisCoreBridge.audioEngine?.micMuted == true
         val torchOn = JarvisCoreBridge.deviceHands?.isTorchOn() == true
         val ovOn = JarvisOverlayService.isRunning
