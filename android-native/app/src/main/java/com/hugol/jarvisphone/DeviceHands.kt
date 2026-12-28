@@ -215,7 +215,31 @@ class DeviceHands(private val ctx: Context) {
             "ask" -> JarvisCoreBridge.bridgeAsk(base, tok, a.optString("text"), a.optBoolean("interrupt", false))
             "messages" -> JarvisCoreBridge.bridgeMessages(base, tok, a.optInt("since", 0))
             "stop" -> JarvisCoreBridge.bridgeStop(base, tok)
-            "sync_flows", "sync" -> JarvisCoreBridge.bridgeSync(base, tok)
+            "sync_flows", "sync", "sync_all" -> JarvisCoreBridge.bridgeSync(base, tok)
+            "list_tools" -> JarvisCoreBridge.bridgeListTools(base, tok)
+            "call_tool" -> JarvisCoreBridge.bridgeCallTool(base, tok, a.optString("toolName"), a.optJSONObject("toolArgs") ?: JSONObject())
+            "agent" -> JarvisCoreBridge.bridgeAgent(
+                base, tok,
+                JSONObject()
+                    .put("action", a.optString("subAction", "list"))
+                    .put("id", a.optString("id"))
+                    .put("type", a.optString("type", "researcher"))
+                    .put("title", a.optString("title"))
+                    .put("brief", a.optString("brief").ifEmpty { a.optString("text") })
+                    .put("text", a.optString("text"))
+                    .put("returns", a.optString("returns", "answer")),
+            )
+            "routine" -> JarvisCoreBridge.bridgeRoutine(
+                base, tok,
+                JSONObject()
+                    .put("action", a.optString("subAction", "list"))
+                    .put("id", a.optString("id"))
+                    .put("title", a.optString("title"))
+                    .put("brief", a.optString("brief").ifEmpty { a.optString("text") })
+                    .put("type", a.optString("type", "researcher"))
+                    .put("due", a.optString("due"))
+                    .put("repeat", a.optString("repeat")),
+            )
             else -> error("Unknown pc_bridge action")
         }
         val out = res.optString("output")

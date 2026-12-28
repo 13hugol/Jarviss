@@ -617,12 +617,14 @@ export async function addFlow(input = {}) {
     f.text = text;
     f.key = key;
     if (steps.length) f.steps = steps;
+    if (Array.isArray(o.workflowSteps) && o.workflowSteps.length) f.workflowSteps = o.workflowSteps.slice(0, 25);
     if (tags.length) f.tags = [...new Set([...(f.tags ?? []), ...tags])].slice(0, 16);
     if (allowed.has(o.status)) f.status = o.status;
     f.updatedAt = now;
     f.count = (f.count ?? 1) + 1;
   } else {
-    f = { id: newFlowId(), key, kind, title: flowTitle(text, o.title), text, status: allowed.has(o.status) ? o.status : 'open', steps, tags, source: o.source ? String(o.source).slice(0, 100) : null, createdAt: now, updatedAt: now, count: 1, history: [] };
+    const workflowSteps = Array.isArray(o.workflowSteps) && o.workflowSteps.length ? o.workflowSteps.slice(0, 25) : undefined;
+    f = { id: newFlowId(), key, kind, title: flowTitle(text, o.title), text, status: allowed.has(o.status) ? o.status : 'open', steps, ...(workflowSteps ? { workflowSteps } : {}), tags, source: o.source ? String(o.source).slice(0, 100) : null, createdAt: now, updatedAt: now, count: 1, history: [] };
     F.flows.push(f);
   }
   if (F.flows.length > FLOW_CAP) {
@@ -684,6 +686,7 @@ export async function updateFlow(id, patch = {}) {
   }
   if (patch.tags !== undefined) f.tags = [...new Set((Array.isArray(patch.tags) ? patch.tags : [patch.tags]).map((s) => String(s).trim().toLowerCase()).filter(Boolean))].slice(0, 16);
   if (patch.steps !== undefined) f.steps = (Array.isArray(patch.steps) ? patch.steps : [patch.steps]).map((s) => String(s).replace(/\s+/g, ' ').trim()).filter(Boolean).slice(0, 80);
+  if (patch.workflowSteps !== undefined && Array.isArray(patch.workflowSteps)) f.workflowSteps = patch.workflowSteps.slice(0, 25);
   if (patch.addStep !== undefined) { const s = String(patch.addStep).replace(/\s+/g, ' ').trim(); if (s) f.steps = [...(f.steps ?? []), s].slice(0, 80); }
   if (patch.note !== undefined && String(patch.note).trim()) {
     f.history = [...(f.history ?? []), { at: now, note: String(patch.note).replace(/\s+/g, ' ').trim().slice(0, 600) }].slice(-30);

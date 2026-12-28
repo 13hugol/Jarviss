@@ -144,6 +144,19 @@ pub struct ConvoLine {
     pub text: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RoutineItem {
+    pub id: String,
+    pub title: String,
+    pub brief: String,
+    pub agent_type: String,
+    pub repeat: String,
+    pub next: String,
+    pub last: String,
+    pub paused: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppData {
@@ -156,6 +169,8 @@ pub struct AppData {
     pub timers: Vec<TimerItem>,
     pub moments: Vec<MomentItem>,
     pub notes: Vec<NoteItem>,
+    pub routines: Vec<RoutineItem>,
+    pub pc_agents: Vec<serde_json::Value>,
     pub timeline: Vec<TimelineEntry>,
     pub undo: Vec<UndoEntry>,
     pub conversations: Vec<ConvoLine>,
@@ -173,6 +188,8 @@ impl Default for AppData {
             timers: Vec::new(),
             moments: Vec::new(),
             notes: Vec::new(),
+            routines: Vec::new(),
+            pc_agents: Vec::new(),
             timeline: Vec::new(),
             undo: Vec::new(),
             conversations: Vec::new(),

@@ -15,6 +15,7 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 pub const IN_RATE: u32 = 16_000;
 pub const OUT_RATE: u32 = 24_000;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_PLAN_TURNS: u32 = 10;
 
 pub enum LiveCmd {
     Audio(Vec<u8>),
@@ -238,6 +239,7 @@ async fn run_bidi(
     let mut pending_texts: Vec<String> = Vec::new();
     let mut cancelled_ids: HashSet<String> = HashSet::new();
     let sched_ok = supports_proactive_video(&model) && cfg.live_thinking == "minimal";
+    let mut plan_turns: u32 = 0;
 
     loop {
         tokio::select! {
@@ -273,6 +275,7 @@ async fn run_bidi(
                         let _ = sink.send(Message::Text(msg.to_string().into())).await;
                     }
                     Some(LiveCmd::Text(text)) => {
+                        plan_turns = 0;
                         if !setup_ready { pending_texts.push(text); continue; }
                         let msg = json!({
                             "clientContent": {
@@ -284,12 +287,23 @@ async fn run_bidi(
                     }
                     Some(LiveCmd::ToolResult { id, name, is_error: _, output }) => {
                         if cancelled_ids.remove(&id) { continue; }
+                        let want_continue = output.starts_with("[PLAN_CONTINUE]");
                         let mut fr = json!({ "id": id, "name": name, "response": { "output": output } });
                         if sched_ok {
                             fr["scheduling"] = json!(if crate::tools::is_urgent_tool(&name) { "INTERRUPT" } else { "WHEN_IDLE" });
                         }
                         let msg = json!({ "toolResponse": { "functionResponses": [fr] } });
                         let _ = sink.send(Message::Text(msg.to_string().into())).await;
+                        if want_continue && plan_turns < MAX_PLAN_TURNS {
+                            plan_turns += 1;
+                            let nudge = json!({
+                                "clientContent": {
+                                    "turns": [{ "role": "user", "parts": [{ "text": format!("Continue executing the active plan step (turn {plan_turns}/{MAX_PLAN_TURNS}). Call the needed tool now; call flows(action=plan_next) when this step finishes.") }] }],
+                                    "turnComplete": true
+                                }
+                            });
+                            let _ = sink.send(Message::Text(nudge.to_string().into())).await;
+                        }
                     }
                 }
             }
@@ -499,6 +513,7 @@ async fn run_interactions(
     let mut transcripts: HashMap<String, (String, String)> = HashMap::new();
     let mut pending_steps: HashMap<i64, PendingStep> = HashMap::new();
     let mut emitted_calls: HashSet<String> = HashSet::new();
+    let mut plan_turns: u32 = 0;
 
     loop {
         tokio::select! {
@@ -529,14 +544,21 @@ async fn run_interactions(
                         let _ = sink.send(Message::Text(ev.to_string().into())).await;
                     }
                     Some(LiveCmd::Text(text)) => {
+                        plan_turns = 0;
                         if !duplex {
                             let ev = json!({ "event_type": "input", "content": [{ "type": "text", "text": text }], "mode": "immediate" });
                             let _ = sink.send(Message::Text(ev.to_string().into())).await;
                         }
                     }
                     Some(LiveCmd::ToolResult { id, name, is_error, output }) => {
+                        let want_continue = output.starts_with("[PLAN_CONTINUE]");
                         let ev = json!({ "event_type": "function_result", "call_id": id, "name": name, "is_error": is_error, "result": output });
                         let _ = sink.send(Message::Text(ev.to_string().into())).await;
+                        if want_continue && !duplex && plan_turns < MAX_PLAN_TURNS {
+                            plan_turns += 1;
+                            let nudge = json!({ "event_type": "input", "content": [{ "type": "text", "text": format!("Continue the active plan step (turn {plan_turns}/{MAX_PLAN_TURNS}). Call the needed tool now, then flows(action=plan_next).") }], "mode": "immediate" });
+                            let _ = sink.send(Message::Text(nudge.to_string().into())).await;
+                        }
                     }
                 }
             }

@@ -17,6 +17,11 @@ test('bridge enforces auth, validates payload, and handles /status, /sync, /ask'
     onAsk: async (text) => { asked.push(text); return { queued: true, reply: 'Done!', seq: 2 }; },
     onPhonePoll: async () => ({ commands: [{ id: 'pc1', action: 'vibrate', args: { ms: 200 } }] }),
     onPhoneResult: async ({ id, ok, output }) => ({ id, ok, output }),
+    getTools: () => [{ name: 'open', description: 'Open an app or URL' }],
+    onSyncPush: async (payload) => ({ merged: (payload.flows?.length || 0) + (payload.facts?.length || 0) }),
+    onCallTool: async (name, args) => (name === 'phone_action' ? { ok: false, error: 'loop blocked' } : { ok: true, name, output: `ran:${args.target}` }),
+    onAgent: async (b) => ({ ok: true, output: `agent:${b.action}:${b.type || ''}` }),
+    onRoutine: async (b) => ({ ok: true, output: `routine:${b.action}:${b.id || ''}` }),
   });
   const addr = await bridge.start();
   const base = `http://${addr}`;
@@ -96,6 +101,44 @@ test('bridge enforces auth, validates payload, and handles /status, /sync, /ask'
     });
     assert.equal(r.status, 200);
     assert.equal((await r.json()).output, 'Vibrated');
+    // Shared memory push, PC tool list/call (loop blocked), agent & routine endpoints
+    r = await fetch(`${base}/sync/push`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ flows: [{ text: 'from phone' }], facts: [{ text: 'prefers dark mode' }] }),
+    });
+    assert.equal(r.status, 200);
+    assert.equal((await r.json()).merged, 2);
+    r = await fetch(`${base}/tools`, { headers: { Authorization: `Bearer ${token}` } });
+    assert.equal(r.status, 200);
+    assert.equal((await r.json()).tools[0].name, 'open');
+    r = await fetch(`${base}/tool`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'open', args: { target: 'notepad' } }),
+    });
+    assert.equal(r.status, 200);
+    assert.equal((await r.json()).output, 'ran:notepad');
+    r = await fetch(`${base}/tool`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'phone_action', args: {} }),
+    });
+    assert.equal(r.status, 400);
+    r = await fetch(`${base}/agent`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'start', type: 'researcher', brief: 'check news' }),
+    });
+    assert.equal(r.status, 200);
+    assert.equal((await r.json()).output, 'agent:start:researcher');
+    r = await fetch(`${base}/routine`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'run', id: 'j1' }),
+    });
+    assert.equal(r.status, 200);
+    assert.equal((await r.json()).output, 'routine:run:j1');
   } finally {
     await bridge.stop();
   }

@@ -98,6 +98,11 @@ object JarvisCoreBridge {
     private external fun nativeBridgeMessages(baseUrl: String, token: String, since: Int): String
     private external fun nativeBridgeStop(baseUrl: String, token: String): String
     private external fun nativeBridgeSync(baseUrl: String, token: String): String
+    private external fun nativeBridgeListTools(baseUrl: String, token: String): String
+    private external fun nativeBridgeCallTool(baseUrl: String, token: String, name: String, argsJson: String): String
+    private external fun nativeBridgeAgent(baseUrl: String, token: String, bodyJson: String): String
+    private external fun nativeBridgeRoutine(baseUrl: String, token: String, bodyJson: String): String
+    private external fun nativeWebSearch(query: String, url: String, limit: Int): String
 
     fun ensureInit(ctx: Context) {
         val ac = ctx.applicationContext
@@ -275,6 +280,26 @@ object JarvisCoreBridge {
 
     fun bridgeSync(baseUrl: String, token: String): JSONObject =
         if (loaded && initialized) runCatching { JSONObject(nativeBridgeSync(baseUrl, token)) }.getOrDefault(JSONObject().put("ok", false).put("output", "Bridge error"))
+        else JSONObject().put("ok", false).put("output", "Core not ready")
+
+    fun bridgeListTools(baseUrl: String, token: String): JSONObject =
+        if (loaded && initialized) runCatching { JSONObject(nativeBridgeListTools(baseUrl, token)) }.getOrDefault(JSONObject().put("ok", false).put("output", "Bridge error"))
+        else JSONObject().put("ok", false).put("output", "Core not ready")
+
+    fun bridgeCallTool(baseUrl: String, token: String, name: String, args: JSONObject): JSONObject =
+        if (loaded && initialized) runCatching { JSONObject(nativeBridgeCallTool(baseUrl, token, name, args.toString())) }.getOrDefault(JSONObject().put("ok", false).put("output", "Bridge error"))
+        else JSONObject().put("ok", false).put("output", "Core not ready")
+
+    fun bridgeAgent(baseUrl: String, token: String, body: JSONObject): JSONObject =
+        if (loaded && initialized) runCatching { JSONObject(nativeBridgeAgent(baseUrl, token, body.toString())) }.getOrDefault(JSONObject().put("ok", false).put("output", "Bridge error"))
+        else JSONObject().put("ok", false).put("output", "Core not ready")
+
+    fun bridgeRoutine(baseUrl: String, token: String, body: JSONObject): JSONObject =
+        if (loaded && initialized) runCatching { JSONObject(nativeBridgeRoutine(baseUrl, token, body.toString())) }.getOrDefault(JSONObject().put("ok", false).put("output", "Bridge error"))
+        else JSONObject().put("ok", false).put("output", "Core not ready")
+
+    fun webSearch(query: String, url: String = "", limit: Int = 5): JSONObject =
+        if (loaded && initialized) runCatching { JSONObject(nativeWebSearch(query, url, limit)) }.getOrDefault(JSONObject().put("ok", false).put("output", "Search error"))
         else JSONObject().put("ok", false).put("output", "Core not ready")
 
     @Suppress("unused")

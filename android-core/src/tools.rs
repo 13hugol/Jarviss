@@ -21,12 +21,13 @@ pub fn tool_specs() -> Vec<(&'static str, &'static str, Value, bool)> {
         ("phone_system", "Hardware/telemetry: battery, volume, brightness, torch, network, overlay, clipboard_get, clipboard_set, notifications, device_info, usage_stats, sensors, dumpsys, routine.", json!({"type":"object","properties":{"action":{"type":"string","enum":["battery","volume","brightness","torch","network","overlay","clipboard_get","clipboard_set","notifications","device_info","usage_stats","sensors","dumpsys","routine"]},"subAction":s(),"mode":s(),"stream":s(),"value":n(),"command":s(),"on":b(),"text":s(),"name":s(),"service":s(),"hours":n()},"required":["action"]}), true),
         ("phone_intent", "Intents: open_url, open_settings, sms_draft, dial, calendar_add, share, web_search.", json!({"type":"object","properties":{"action":{"type":"string","enum":["open_url","open_settings","sms_draft","dial","calendar_add","share","web_search"]},"url":s(),"panel":s(),"to":s(),"body":s(),"number":s(),"title":s(),"description":s(),"location":s(),"text":s(),"query":s()},"required":["action"]}), true),
         ("phone_setting", "Read or update allowlisted system/secure/global setting.", json!({"type":"object","properties":{"action":{"type":"string","enum":["get","set"]},"namespace":{"type":"string","enum":["system","secure","global"]},"key":s(),"value":s()},"required":["action","namespace","key"]}), false),
-        ("pc_bridge", "Control paired PC Jarvis: status, ask, messages, stop, sync_flows.", json!({"type":"object","properties":{"action":{"type":"string","enum":["status","ask","messages","stop","sync_flows"]},"text":s(),"interrupt":b(),"since":n()},"required":["action"]}), true),
+        ("pc_bridge", "Full paired PC Jarvis access: status, ask, messages, stop, sync_all (two-way memory & routines), list_tools, call_tool (run ANY PC tool), agent (start/tell/answer/list/report/stop background PC agent), routine (list/add/run/pause/resume/remove shared routine).", json!({"type":"object","properties":{"action":{"type":"string","enum":["status","ask","messages","stop","sync_flows","sync_all","list_tools","call_tool","agent","routine"]},"subAction":s(),"toolName":s(),"toolArgs":{"type":"object"},"text":s(),"brief":s(),"title":s(),"id":s(),"type":s(),"returns":s(),"due":s(),"repeat":s(),"interrupt":b(),"since":n()},"required":["action"]}), true),
+        ("web_search", "Native keyless web search (DuckDuckGo + Wikipedia fallback) returning live titles/snippets/URLs without opening a browser; pass url instead to fetch a public webpage as clean text.", json!({"type":"object","properties":{"query":s(),"url":s(),"limit":n()}}), true),
         ("timer", "Countdown timers: set, list, pause, resume, extend, cancel.", json!({"type":"object","properties":{"action":{"type":"string","enum":["set","list","pause","resume","extend","cancel"]},"id":s(),"duration":s(),"label":s()},"required":["action"]}), true),
         ("snippet", "Snippets vault: save, list, search, get, copy, delete.", json!({"type":"object","properties":{"action":{"type":"string","enum":["save","list","search","get","copy","delete"]},"id":s(),"title":s(),"text":s(),"query":s(),"tags":s()},"required":["action"]}), true),
         ("undo", "Undo last saved note, snippet, flow deletion, or clipboard change.", json!({"type":"object","properties":{}}), true),
         ("privacy_guard", "Privacy Guard: status, enable, disable, add, remove.", json!({"type":"object","properties":{"action":{"type":"string","enum":["status","enable","disable","add","remove"]},"entry":s()},"required":["action"]}), true),
-        ("flows", "Flows memory: add, search, list, update.", json!({"type":"object","properties":{"action":{"type":"string","enum":["add","search","list","update"]},"id":s(),"title":s(),"text":s(),"query":s(),"status":s(),"steps":s(),"note":s(),"addStep":s()},"required":["action"]}), true),
+        ("flows", "Flows memory & multi-turn plans: add, search, list, update, remove, plan (create numbered multi-turn plan), plan_next (mark current step done and continue automatically).", json!({"type":"object","properties":{"action":{"type":"string","enum":["add","search","list","update","remove","plan","plan_next"]},"id":s(),"title":s(),"text":s(),"query":s(),"status":s(),"steps":s(),"note":s(),"addStep":s()},"required":["action"]}), true),
         ("memory", "Facts & reminders: remember_fact, forget_fact, add_reminder, list_reminders, update_reminder, snooze.", json!({"type":"object","properties":{"action":{"type":"string","enum":["remember_fact","forget_fact","add_reminder","list_reminders","update_reminder","snooze"]},"id":s(),"text":s(),"query":s(),"due":s(),"repeat":s(),"status":s(),"minutes":n()},"required":["action"]}), true),
         ("moments", "Saved moments: save, search, list, forget.", json!({"type":"object","properties":{"action":{"type":"string","enum":["save","search","list","forget"]},"id":s(),"title":s(),"note":s(),"tags":s(),"query":s()},"required":["action"]}), true),
         ("notes", "Second brain notes: read, write, search, list.", json!({"type":"object","properties":{"action":{"type":"string","enum":["read","write","search","list"]},"query":s(),"title":s(),"body":s(),"tags":s()},"required":["action"]}), true),
@@ -76,7 +77,8 @@ pub fn is_parallel_read(name: &str, args: &Value) -> bool {
         "memory" => args.get("action").and_then(Value::as_str) == Some("list_reminders"),
         "timer" => args.get("action").and_then(Value::as_str) == Some("list"),
         "self" => matches!(args.get("action").and_then(Value::as_str), Some("status" | "about")),
-        "pc_bridge" => matches!(args.get("action").and_then(Value::as_str), Some("status" | "messages")),
+        "pc_bridge" => matches!(args.get("action").and_then(Value::as_str), Some("status" | "messages" | "list_tools")),
+        "web_search" => true,
         _ => false,
     }
 }
@@ -172,6 +174,45 @@ pub fn execute_local(store: &mut Store, name: &str, args: &Value, version: &str)
                         Ok(format!("Added \"{entry}\" to Privacy Guard."))
                     }
                 }
+                "plan" => {
+                    let title = { let t = str_arg("title"); if t.is_empty() { "Execution plan".into() } else { t } };
+                    let steps: Vec<String> = str_arg("steps").split('|').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
+                    if steps.is_empty() { return Some(Err("plan needs pipe-separated steps.".into())); }
+                    let first = steps[0].clone();
+                    let f = FlowItem {
+                        id: uid("pl"), title: title.clone(), text: format!("Multi-turn plan ({} steps)", steps.len()),
+                        status: "active".into(), steps, workflow_steps: None, mode: "plan".into(), created_at: now_ms(), updated_at: now_ms(),
+                    };
+                    let id = f.id.clone();
+                    store.data.flows.insert(0, f);
+                    let _ = store.save();
+                    Ok(format!("[PLAN_CONTINUE] Created plan [{id}] \"{title}\". Execute step 1 now: {first}"))
+                }
+                "plan_next" => {
+                    let id = str_arg("id");
+                    let note = str_arg("note");
+                    let pos = store.data.flows.iter().position(|f| if id.is_empty() { f.mode == "plan" && f.status == "active" } else { f.id == id });
+                    let Some(idx) = pos else { return Some(Err("No active plan found.".into())); };
+                    let f = &mut store.data.flows[idx];
+                    let done_step = f.steps.iter_mut().find(|s| !s.starts_with("✓ "));
+                    let finished = if let Some(s) = done_step {
+                        *s = format!("✓ {s}{}", if note.is_empty() { String::new() } else { format!(" ({note})") });
+                        f.steps.iter().find(|x| !x.starts_with("✓ ")).cloned()
+                    } else { None };
+                    f.updated_at = now_ms();
+                    let pid = f.id.clone();
+                    let ptitle = f.title.clone();
+                    if let Some(next_step) = finished {
+                        let done_cnt = f.steps.iter().filter(|x| x.starts_with("✓ ")).count();
+                        let total = f.steps.len();
+                        let _ = store.save();
+                        Ok(format!("[PLAN_CONTINUE] Plan [{pid}] \"{ptitle}\" ({done_cnt}/{total}). Next step: {next_step}"))
+                    } else {
+                        f.status = "done".into();
+                        let _ = store.save();
+                        Ok(format!("Plan [{pid}] \"{ptitle}\" completed — all steps done."))
+                    }
+                }
                 "remove" => {
                     let entry = str_arg("entry").to_lowercase();
                     let before = store.data.config.privacy_extra.len();
@@ -220,6 +261,45 @@ pub fn execute_local(store: &mut Store, name: &str, args: &Value, version: &str)
                         Ok(format!("Updated flow [{id}] ({s_out})."))
                     } else {
                         Err("Flow not found.".into())
+                    }
+                }
+                "plan" => {
+                    let title = { let t = str_arg("title"); if t.is_empty() { "Execution plan".into() } else { t } };
+                    let steps: Vec<String> = str_arg("steps").split('|').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
+                    if steps.is_empty() { return Some(Err("plan needs pipe-separated steps.".into())); }
+                    let first = steps[0].clone();
+                    let f = FlowItem {
+                        id: uid("pl"), title: title.clone(), text: format!("Multi-turn plan ({} steps)", steps.len()),
+                        status: "active".into(), steps, workflow_steps: None, mode: "plan".into(), created_at: now_ms(), updated_at: now_ms(),
+                    };
+                    let id = f.id.clone();
+                    store.data.flows.insert(0, f);
+                    let _ = store.save();
+                    Ok(format!("[PLAN_CONTINUE] Created plan [{id}] \"{title}\". Execute step 1 now: {first}"))
+                }
+                "plan_next" => {
+                    let id = str_arg("id");
+                    let note = str_arg("note");
+                    let pos = store.data.flows.iter().position(|f| if id.is_empty() { f.mode == "plan" && f.status == "active" } else { f.id == id });
+                    let Some(idx) = pos else { return Some(Err("No active plan found.".into())); };
+                    let f = &mut store.data.flows[idx];
+                    let done_step = f.steps.iter_mut().find(|s| !s.starts_with("✓ "));
+                    let finished = if let Some(s) = done_step {
+                        *s = format!("✓ {s}{}", if note.is_empty() { String::new() } else { format!(" ({note})") });
+                        f.steps.iter().find(|x| !x.starts_with("✓ ")).cloned()
+                    } else { None };
+                    f.updated_at = now_ms();
+                    let pid = f.id.clone();
+                    let ptitle = f.title.clone();
+                    if let Some(next_step) = finished {
+                        let done_cnt = f.steps.iter().filter(|x| x.starts_with("✓ ")).count();
+                        let total = f.steps.len();
+                        let _ = store.save();
+                        Ok(format!("[PLAN_CONTINUE] Plan [{pid}] \"{ptitle}\" ({done_cnt}/{total}). Next step: {next_step}"))
+                    } else {
+                        f.status = "done".into();
+                        let _ = store.save();
+                        Ok(format!("Plan [{pid}] \"{ptitle}\" completed — all steps done."))
                     }
                 }
                 "remove" => {
@@ -558,11 +638,17 @@ mod tests {
 
     #[test]
     fn lean_tool_count_and_local_execution() {
-        assert_eq!(tool_specs().len(), 21);
+        assert_eq!(tool_specs().len(), 22);
         let dir = std::env::temp_dir().join(format!("jarvis-tools-{}", uid("tl")));
         let mut st = Store::open(&dir);
         let out = execute_local(&mut st, "timer", &json!({"action":"set","duration":"5m","label":"Tea"}), "0.3.0").unwrap().unwrap();
         assert!(out.contains("Tea"));
+        let p1 = execute_local(&mut st, "flows", &json!({"action":"plan","title":"Setup","steps":"Check battery | Sync PC"}), "0.3.0").unwrap().unwrap();
+        assert!(p1.starts_with("[PLAN_CONTINUE]"));
+        let p2 = execute_local(&mut st, "flows", &json!({"action":"plan_next","note":"ok"}), "0.3.0").unwrap().unwrap();
+        assert!(p2.starts_with("[PLAN_CONTINUE]") && p2.contains("Sync PC"));
+        let p3 = execute_local(&mut st, "flows", &json!({"action":"plan_next"}), "0.3.0").unwrap().unwrap();
+        assert!(p3.contains("completed"));
         assert!(execute_local(&mut st, "phone_open_app", &json!({"name":"Settings"}), "0.3.0").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }

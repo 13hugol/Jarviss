@@ -6,6 +6,7 @@ pub mod prompt;
 pub mod store;
 pub mod tools;
 pub mod wake;
+pub mod web;
 
 use bridge::BridgeClient;
 use jni::objects::{GlobalRef, JByteBuffer, JClass, JString, JValue};
@@ -397,6 +398,34 @@ pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeStartLi
             emit_to_kotlin(core_ref, "turnDone", &json!({"busy":busy,"meter":snap}));
         }
         LiveEvent::ToolCall { id, name, args } => {
+            if name == "web_search" {
+                let q = args.get("query").and_then(Value::as_str).unwrap_or("").to_string();
+                let u = args.get("url").and_then(Value::as_str).unwrap_or("").to_string();
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(5) as usize;
+                core_ref.rt.spawn(async move {
+                    let t0 = std::time::Instant::now();
+                    let res = if !u.trim().is_empty() {
+                        web::web_fetch(&u).await
+                    } else {
+                        web::web_search(&q, limit).await
+                    };
+                    let ms = t0.elapsed().as_millis() as i64;
+                    let (ok, output) = match res {
+                        Ok(o) => { core_ref.meter.lock().unwrap().tools_ok += 1; (true, o) }
+                        Err(e) => { core_ref.meter.lock().unwrap().tools_err += 1; (false, format!("Error: {e}")) }
+                    };
+                    {
+                        let mut st = core_ref.store.lock().unwrap();
+                        st.log_timeline("phone", "web_search", &output, ok, ms);
+                        let _ = st.save();
+                    }
+                    emit_to_kotlin(core_ref, "tool", &json!({"id":id,"name":"web_search","ok":ok,"output":output.chars().take(180).collect::<String>()}));
+                    if let Some(tx) = core_ref.live_tx.lock().unwrap().as_ref() {
+                        let _ = tx.send(LiveCmd::ToolResult { id, name: "web_search".into(), is_error: !ok, output });
+                    }
+                });
+                return;
+            }
             let local = {
                 let mut st = core_ref.store.lock().unwrap();
                 tools::execute_local(&mut st, &name, &args, VERSION)
@@ -672,38 +701,276 @@ pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeBridgeS
     let base = jstr(&mut env, &base_url);
     let tok = jstr(&mut env, &token);
     let client = state.bridge.clone();
+
+    // 1. Push Phone memory -> PC (non-secret entries, bounded to stay well under 64 KB body limit)
+    let push_payload = {
+        let st = state.store.lock().unwrap();
+        let flows: Vec<Value> = st.data.flows.iter()
+            .filter(|f| f.mode != "pc-sync" && !store::looks_secret(&f.text))
+            .take(25)
+            .map(|f| json!({
+                "title": f.title, "text": f.text.chars().take(400).collect::<String>(),
+                "status": f.status, "steps": f.steps,
+                "workflowSteps": f.workflow_steps,
+            }))
+            .collect();
+        let facts: Vec<Value> = st.data.facts.iter()
+            .filter(|f| !store::looks_secret(&f.text))
+            .take(30)
+            .map(|f| json!({ "text": f.text }))
+            .collect();
+        let commitments: Vec<Value> = st.data.commitments.iter()
+            .filter(|c| c.status == "open" && !store::looks_secret(&c.text))
+            .take(20)
+            .map(|c| json!({ "text": c.text, "due": c.due, "repeat": c.repeat }))
+            .collect();
+        let snippets: Vec<Value> = st.data.snippets.iter()
+            .filter(|s| !store::looks_secret(&s.title) && !store::looks_secret(&s.text))
+            .take(20)
+            .map(|s| json!({ "title": s.title, "text": s.text.chars().take(800).collect::<String>(), "tags": s.tags }))
+            .collect();
+        let moments: Vec<Value> = st.data.moments.iter()
+            .filter(|m| !store::looks_secret(&m.title) && !store::looks_secret(&m.note))
+            .take(15)
+            .map(|m| json!({ "title": m.title, "note": m.note.chars().take(300).collect::<String>(), "tags": m.tags }))
+            .collect();
+        json!({ "flows": flows, "facts": facts, "commitments": commitments, "snippets": snippets, "moments": moments })
+    };
+    let pushed = state.rt.block_on(client.post_json(&base, &tok, "/sync/push", &push_payload))
+        .ok().and_then(|v| v.get("merged").and_then(Value::as_u64)).unwrap_or(0);
+
+    // 2. Pull PC memory, shared routines & agents -> Phone
     let out = match state.rt.block_on(client.get_json(&base, &tok, "/sync")) {
         Ok(res) => {
-            let mut added = 0usize;
-            if let Some(flows) = res.get("flows").and_then(Value::as_array) {
+            let mut added_flows = 0usize;
+            let mut added_facts = 0usize;
+            let mut added_rems = 0usize;
+            let mut added_snips = 0usize;
+            let mut added_moms = 0usize;
+            let mut routines_cnt = 0usize;
+            {
                 let mut st = state.store.lock().unwrap();
-                for f in flows.iter().take(40) {
-                    let text = f.get("text").and_then(Value::as_str).unwrap_or("").trim();
-                    if text.is_empty() || store::looks_secret(text) || st.data.flows.iter().any(|x| x.text == text) {
-                        continue;
+                if let Some(flows) = res.get("flows").and_then(Value::as_array) {
+                    for f in flows.iter().take(60) {
+                        let text = f.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                        if text.is_empty() || store::looks_secret(text) || st.data.flows.iter().any(|x| x.text == text) {
+                            continue;
+                        }
+                        let title = f.get("title").and_then(Value::as_str).unwrap_or("").trim();
+                        let steps: Vec<String> = f.get("steps").and_then(Value::as_array)
+                            .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
+                            .unwrap_or_default();
+                        let wf = f.get("workflowSteps").cloned().filter(|v| v.is_array());
+                        st.data.flows.insert(0, store::FlowItem {
+                            id: store::uid("fl"),
+                            title: if title.is_empty() { text.chars().take(48).collect() } else { title.to_string() },
+                            text: text.to_string(),
+                            status: f.get("status").and_then(Value::as_str).unwrap_or("open").to_string(),
+                            steps,
+                            workflow_steps: wf,
+                            mode: "pc-sync".into(),
+                            created_at: store::now_ms(),
+                            updated_at: store::now_ms(),
+                        });
+                        added_flows += 1;
                     }
-                    let title = f.get("title").and_then(Value::as_str).unwrap_or("").trim();
-                    st.data.flows.insert(0, store::FlowItem {
-                        id: store::uid("fl"),
-                        title: if title.is_empty() { text.chars().take(48).collect() } else { title.to_string() },
-                        text: text.to_string(),
-                        status: f.get("status").and_then(Value::as_str).unwrap_or("open").to_string(),
-                        steps: Vec::new(),
-                        workflow_steps: None,
-                        mode: "pc-sync".into(),
-                        created_at: store::now_ms(),
-                        updated_at: store::now_ms(),
-                    });
-                    added += 1;
                 }
-                if added > 0 {
-                    let _ = st.save();
+                if let Some(facts) = res.get("facts").and_then(Value::as_array) {
+                    for f in facts.iter().take(60) {
+                        let text = f.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                        if text.is_empty() || store::looks_secret(text) || st.data.facts.iter().any(|x| x.text.eq_ignore_ascii_case(text)) {
+                            continue;
+                        }
+                        st.data.facts.insert(0, store::FactItem { id: store::uid("fc"), text: text.to_string(), created_at: store::now_ms() });
+                        added_facts += 1;
+                    }
                 }
+                if let Some(rems) = res.get("commitments").and_then(Value::as_array) {
+                    for r in rems.iter().take(40) {
+                        let text = r.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                        if text.is_empty() || store::looks_secret(text) || st.data.commitments.iter().any(|x| x.text.eq_ignore_ascii_case(text)) {
+                            continue;
+                        }
+                        st.data.commitments.insert(0, store::CommitmentItem {
+                            id: store::uid("rm"), text: text.to_string(),
+                            due: r.get("due").and_then(Value::as_str).unwrap_or("").to_string(),
+                            status: r.get("status").and_then(Value::as_str).unwrap_or("open").to_string(),
+                            repeat: r.get("repeat").and_then(Value::as_str).unwrap_or("").to_string(),
+                            created_at: store::now_ms(), updated_at: store::now_ms(),
+                        });
+                        added_rems += 1;
+                    }
+                }
+                if let Some(snips) = res.get("snippets").and_then(Value::as_array) {
+                    for s in snips.iter().take(40) {
+                        let title = s.get("title").and_then(Value::as_str).unwrap_or("").trim();
+                        let text = s.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                        if title.is_empty() || text.is_empty() || store::looks_secret(title) || store::looks_secret(text) || st.data.snippets.iter().any(|x| x.title.eq_ignore_ascii_case(title)) {
+                            continue;
+                        }
+                        st.data.snippets.insert(0, store::SnippetItem { id: store::uid("sn"), title: title.to_string(), text: text.to_string(), tags: Vec::new(), updated_at: store::now_ms() });
+                        added_snips += 1;
+                    }
+                }
+                if let Some(moms) = res.get("moments").and_then(Value::as_array) {
+                    for m in moms.iter().take(40) {
+                        let title = m.get("title").and_then(Value::as_str).unwrap_or("").trim();
+                        if title.is_empty() || st.data.moments.iter().any(|x| x.title.eq_ignore_ascii_case(title)) {
+                            continue;
+                        }
+                        st.data.moments.insert(0, store::MomentItem {
+                            id: store::uid("mm"), title: title.to_string(),
+                            note: m.get("note").and_then(Value::as_str).unwrap_or("").to_string(),
+                            tags: Vec::new(), created_at: store::now_ms(),
+                        });
+                        added_moms += 1;
+                    }
+                }
+                if let Some(routines) = res.get("routines").and_then(Value::as_array) {
+                    st.data.routines = routines.iter().take(30).map(|r| store::RoutineItem {
+                        id: r.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
+                        title: r.get("title").and_then(Value::as_str).unwrap_or("").to_string(),
+                        brief: r.get("brief").and_then(Value::as_str).unwrap_or("").to_string(),
+                        agent_type: r.get("type").and_then(Value::as_str).unwrap_or("researcher").to_string(),
+                        repeat: r.get("repeat").and_then(Value::as_str).unwrap_or("").to_string(),
+                        next: r.get("next").and_then(Value::as_str).unwrap_or("").to_string(),
+                        last: r.get("last").and_then(Value::as_str).unwrap_or("").to_string(),
+                        paused: r.get("paused").and_then(Value::as_bool).unwrap_or(false),
+                    }).collect();
+                    routines_cnt = st.data.routines.len();
+                }
+                if let Some(agents) = res.get("agents").and_then(Value::as_array) {
+                    st.data.pc_agents = agents.iter().take(12).cloned().collect();
+                }
+                let _ = st.save();
             }
-            let fc = res.get("flows").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
-            let tc = res.get("timers").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
-            let rc = res.get("commitments").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
-            json!({"ok":true,"output":format!("Synced PC: {fc} flows ({added} new), {tc} timers, {rc} reminders.")})
+            json!({"ok":true,"output":format!("Synced two-way: pushed {pushed} -> PC; added {added_flows} flows, {added_facts} facts, {added_rems} reminders, {added_snips} snippets, {added_moms} moments; {routines_cnt} shared routines.")})
+        }
+        Err(e) => json!({"ok":false,"output":e}),
+    };
+    ret_str(&mut env, &out.to_string())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeBridgeListTools(
+    mut env: JNIEnv,
+    _cls: JClass,
+    base_url: JString,
+    token: JString,
+) -> jstring {
+    let Some(state) = CORE.get() else { return ret_str(&mut env, "{\"ok\":false,\"output\":\"Core not ready\"}") };
+    let base = jstr(&mut env, &base_url);
+    let tok = jstr(&mut env, &token);
+    let client = state.bridge.clone();
+    let out = match state.rt.block_on(client.get_json(&base, &tok, "/tools")) {
+        Ok(v) => {
+            let list = v.get("tools").and_then(Value::as_array).map(|arr| {
+                arr.iter().map(|t| format!("{}: {}", t.get("name").and_then(Value::as_str).unwrap_or(""), t.get("description").and_then(Value::as_str).unwrap_or("").chars().take(90).collect::<String>())).collect::<Vec<_>>().join("\n")
+            }).unwrap_or_default();
+            json!({"ok":true,"output":if list.is_empty() { "No PC tools listed.".into() } else { list }})
+        }
+        Err(e) => json!({"ok":false,"output":e}),
+    };
+    ret_str(&mut env, &out.to_string())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeBridgeCallTool(
+    mut env: JNIEnv,
+    _cls: JClass,
+    base_url: JString,
+    token: JString,
+    name: JString,
+    args_json: JString,
+) -> jstring {
+    let Some(state) = CORE.get() else { return ret_str(&mut env, "{\"ok\":false,\"output\":\"Core not ready\"}") };
+    let base = jstr(&mut env, &base_url);
+    let tok = jstr(&mut env, &token);
+    let tname = jstr(&mut env, &name);
+    let raw_args = jstr(&mut env, &args_json);
+    let targs: Value = serde_json::from_str(&raw_args).unwrap_or_else(|_| json!({}));
+    let client = state.bridge.clone();
+    let out = match state.rt.block_on(client.post_json(&base, &tok, "/tool", &json!({ "name": tname, "args": targs }))) {
+        Ok(v) => {
+            let txt = v.get("output").and_then(Value::as_str).unwrap_or("Done").to_string();
+            let mut st = state.store.lock().unwrap();
+            st.log_timeline("pc", &tname, &txt, true, 0);
+            let _ = st.save();
+            json!({"ok":true,"output":txt})
+        }
+        Err(e) => json!({"ok":false,"output":e}),
+    };
+    ret_str(&mut env, &out.to_string())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeBridgeAgent(
+    mut env: JNIEnv,
+    _cls: JClass,
+    base_url: JString,
+    token: JString,
+    body_json: JString,
+) -> jstring {
+    let Some(state) = CORE.get() else { return ret_str(&mut env, "{\"ok\":false,\"output\":\"Core not ready\"}") };
+    let base = jstr(&mut env, &base_url);
+    let tok = jstr(&mut env, &token);
+    let body: Value = serde_json::from_str(&jstr(&mut env, &body_json)).unwrap_or_else(|_| json!({}));
+    let client = state.bridge.clone();
+    let out = match state.rt.block_on(client.post_json(&base, &tok, "/agent", &body)) {
+        Ok(v) => {
+            let txt = v.get("output").and_then(Value::as_str).unwrap_or("OK").to_string();
+            let mut st = state.store.lock().unwrap();
+            st.log_timeline("pc", "pc_agent", &txt, true, 0);
+            let _ = st.save();
+            json!({"ok":true,"output":txt})
+        }
+        Err(e) => json!({"ok":false,"output":e}),
+    };
+    ret_str(&mut env, &out.to_string())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeWebSearch(
+    mut env: JNIEnv,
+    _cls: JClass,
+    query: JString,
+    url: JString,
+    limit: jint,
+) -> jstring {
+    let Some(state) = CORE.get() else { return ret_str(&mut env, "{\"ok\":false,\"output\":\"Core not ready\"}") };
+    let q = jstr(&mut env, &query);
+    let u = jstr(&mut env, &url);
+    let cap = limit.clamp(1, 8) as usize;
+    let res = state.rt.block_on(async move {
+        if !u.trim().is_empty() { web::web_fetch(&u).await } else { web::web_search(&q, cap).await }
+    });
+    let out = match res {
+        Ok(o) => json!({"ok":true,"output":o}),
+        Err(e) => json!({"ok":false,"output":e}),
+    };
+    ret_str(&mut env, &out.to_string())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeBridgeRoutine(
+    mut env: JNIEnv,
+    _cls: JClass,
+    base_url: JString,
+    token: JString,
+    body_json: JString,
+) -> jstring {
+    let Some(state) = CORE.get() else { return ret_str(&mut env, "{\"ok\":false,\"output\":\"Core not ready\"}") };
+    let base = jstr(&mut env, &base_url);
+    let tok = jstr(&mut env, &token);
+    let body: Value = serde_json::from_str(&jstr(&mut env, &body_json)).unwrap_or_else(|_| json!({}));
+    let client = state.bridge.clone();
+    let out = match state.rt.block_on(client.post_json(&base, &tok, "/routine", &body)) {
+        Ok(v) => {
+            let txt = v.get("output").and_then(Value::as_str).unwrap_or("OK").to_string();
+            let mut st = state.store.lock().unwrap();
+            st.log_timeline("pc", "pc_routine", &txt, true, 0);
+            let _ = st.save();
+            json!({"ok":true,"output":txt})
         }
         Err(e) => json!({"ok":false,"output":e}),
     };

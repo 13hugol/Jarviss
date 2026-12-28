@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 
 const MAX_BODY_BYTES = 64 * 1024;
-const RATE_LIMIT_PER_MIN = 60;
+const RATE_LIMIT_PER_MIN = 120;
 // Only allow Capacitor/local app origins (Android WebView runs on https://localhost).
 const ALLOWED_ORIGINS = new Set(['https://localhost', 'http://localhost', 'capacitor://localhost']);
 
@@ -77,6 +77,11 @@ export function createBridge({
   getToken = () => '',
   getStatus = () => ({}),
   getSyncData = () => ({}),
+  getTools = () => [],
+  onSyncPush = async () => ({ merged: 0 }),
+  onCallTool = async () => ({ ok: false, error: 'Not configured' }),
+  onAgent = async () => ({ ok: false, error: 'Not configured' }),
+  onRoutine = async () => ({ ok: false, error: 'Not configured' }),
   getMessages = () => ({ seq: 0, messages: [] }),
   onAsk = async () => ({ queued: true }),
   onStop = async () => ({ ok: true }),
@@ -127,6 +132,36 @@ export function createBridge({
       }
       if (req.method === 'GET' && route === '/sync') {
         return sendJson(res, 200, { ok: true, ...getSyncData() }, cors);
+      }
+      if (req.method === 'POST' && route === '/sync/push') {
+        const body = await readJsonBody(req);
+        const result = await onSyncPush(body && typeof body === 'object' ? body : {});
+        log('bridge_sync_push', { merged: result?.merged ?? 0 });
+        return sendJson(res, 200, { ok: true, ...result }, cors);
+      }
+      if (req.method === 'GET' && route === '/tools') {
+        return sendJson(res, 200, { ok: true, tools: getTools() }, cors);
+      }
+      if (req.method === 'POST' && route === '/tool') {
+        const body = await readJsonBody(req);
+        const name = String(body?.name ?? '').trim();
+        if (!name || name.length > 80) return sendJson(res, 400, { ok: false, error: 'Provide tool name' }, cors);
+        const args = body?.args && typeof body.args === 'object' ? body.args : {};
+        const result = await onCallTool(name, args);
+        log('bridge_tool', { name, ok: result?.ok !== false });
+        return sendJson(res, result?.ok === false ? 400 : 200, { ok: result?.ok !== false, ...result }, cors);
+      }
+      if (req.method === 'POST' && route === '/agent') {
+        const body = await readJsonBody(req);
+        const result = await onAgent(body && typeof body === 'object' ? body : {});
+        log('bridge_agent', { action: String(body?.action || 'list'), ok: result?.ok !== false });
+        return sendJson(res, result?.ok === false ? 400 : 200, { ok: result?.ok !== false, ...result }, cors);
+      }
+      if (req.method === 'POST' && route === '/routine') {
+        const body = await readJsonBody(req);
+        const result = await onRoutine(body && typeof body === 'object' ? body : {});
+        log('bridge_routine', { action: String(body?.action || 'list'), ok: result?.ok !== false });
+        return sendJson(res, result?.ok === false ? 400 : 200, { ok: result?.ok !== false, ...result }, cors);
       }
       if (req.method === 'GET' && route === '/messages') {
         const since = Math.max(0, Number(url.searchParams.get('since') || 0) || 0);

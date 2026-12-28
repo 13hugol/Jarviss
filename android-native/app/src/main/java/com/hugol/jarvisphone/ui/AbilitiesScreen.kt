@@ -305,6 +305,84 @@ object AbilitiesScreen {
                     setPadding(0, JarvisTheme.dp(ctx, 6), 0, 0)
                 })
             }
+
+            // PC Agent direct delegation (multi-turn background PC worker)
+            val agentIn = JarvisTheme.input(ctx, "Send multi-turn task to PC agent…")
+            val agRow = JarvisTheme.row(ctx, 4)
+            agRow.addView(agentIn.apply {
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    rightMargin = JarvisTheme.dp(ctx, 6)
+                }
+            })
+            agRow.addView(JarvisTheme.pillButton(ctx, "AGENT", true, accent) {
+                val brief = agentIn.text.toString().trim()
+                if (brief.isEmpty()) return@pillButton
+                agentIn.setText("")
+                val u = urlIn.text.toString().trim()
+                val t = tokIn.text.toString().trim()
+                ioPool.execute {
+                    val res = JarvisCoreBridge.bridgeAgent(u, t, JSONObject().put("action", "start").put("type", "researcher").put("brief", brief))
+                    pcBridgeOut = res.optString("output")
+                    (ctx as? android.app.Activity)?.runOnUiThread { onRefresh() }
+                }
+            })
+            addView(agRow)
+        })
+
+        // 5b. Shared Routines (synced two-way with PC Jarvis jobs.json)
+        val routines = snap.optJSONArray("routines") ?: JSONArray()
+        root.addView(JarvisTheme.card(ctx).apply {
+            val h = JarvisTheme.row(ctx, 4)
+            h.addView(JarvisTheme.heading(ctx, "Shared Routines (${routines.length()})", "Same scheduled jobs on PC & Phone", accent).apply {
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            h.addView(JarvisTheme.pillButton(ctx, "SYNC ALL", false, accent) {
+                val u = cfg.optString("pc_bridge_url")
+                val t = SecretStore.get(ctx, "pc_bridge_token")
+                ioPool.execute {
+                    val res = JarvisCoreBridge.bridgeSync(u, t)
+                    pcBridgeOut = res.optString("output")
+                    (ctx as? android.app.Activity)?.runOnUiThread {
+                        toast(ctx, res.optString("output"))
+                        onRefresh()
+                    }
+                }
+            })
+            addView(h)
+            if (routines.length() == 0) {
+                addView(JarvisTheme.monoText(ctx, "No shared PC routines yet — tap SYNC ALL or create one by voice.", JarvisTheme.DIM, 10.5f))
+            } else {
+                for (i in 0 until minOf(routines.length(), 10)) {
+                    val r = routines.optJSONObject(i) ?: continue
+                    val rid = r.optString("id")
+                    val paused = r.optBoolean("paused")
+                    val rr = JarvisTheme.row(ctx, 4)
+                    rr.addView(LinearLayout(ctx).apply {
+                        orientation = LinearLayout.VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = JarvisTheme.dp(ctx, 6) }
+                        addView(JarvisTheme.monoText(ctx, "${if (paused) "‖" else "●"} ${r.optString("title")}", if (paused) JarvisTheme.DIM else accent, 11f))
+                        addView(JarvisTheme.monoText(ctx, "${r.optString("repeat").ifEmpty { "once" }} · ${r.optString("next")}", JarvisTheme.DIM, 9.5f))
+                    })
+                    rr.addView(JarvisTheme.pillButton(ctx, "RUN", true, accent) {
+                        val u = cfg.optString("pc_bridge_url")
+                        val t = SecretStore.get(ctx, "pc_bridge_token")
+                        ioPool.execute {
+                            val res = JarvisCoreBridge.bridgeRoutine(u, t, JSONObject().put("action", "run").put("id", rid))
+                            (ctx as? android.app.Activity)?.runOnUiThread { toast(ctx, res.optString("output")) }
+                        }
+                    }.apply { layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = JarvisTheme.dp(ctx, 4) } })
+                    rr.addView(JarvisTheme.pillButton(ctx, if (paused) "RESUME" else "PAUSE", false, accent) {
+                        val u = cfg.optString("pc_bridge_url")
+                        val t = SecretStore.get(ctx, "pc_bridge_token")
+                        ioPool.execute {
+                            JarvisCoreBridge.bridgeRoutine(u, t, JSONObject().put("action", if (paused) "resume" else "pause").put("id", rid))
+                            JarvisCoreBridge.bridgeSync(u, t)
+                            (ctx as? android.app.Activity)?.runOnUiThread { onRefresh() }
+                        }
+                    })
+                    addView(rr)
+                }
+            }
         })
 
         // 6. Privacy Guard
