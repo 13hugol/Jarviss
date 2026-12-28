@@ -435,13 +435,25 @@ async fn run_interactions(
     let http = Client::builder().timeout(Duration::from_secs(20)).build().unwrap_or_default();
     let mut create_body = build_interactions_create(&cfg, &system_prompt);
     let create_url = "https://generativelanguage.googleapis.com/v1beta/interactions";
-    let mut resp = http.post(create_url).header("x-goog-api-key", api_key.trim()).json(&create_body).send().await;
+    let mut resp = http
+        .post(create_url)
+        .header("x-goog-api-key", api_key.trim())
+        .header("api-revision", "2026-05-20")
+        .json(&create_body)
+        .send()
+        .await;
     if let Ok(r) = &resp {
         if !r.status().is_success() && create_body.pointer("/generation_config/speech_config").is_some() {
             if let Some(gc) = create_body.get_mut("generation_config").and_then(Value::as_object_mut) {
                 gc.remove("speech_config");
             }
-            resp = http.post(create_url).header("x-goog-api-key", api_key.trim()).json(&create_body).send().await;
+            resp = http
+                .post(create_url)
+                .header("x-goog-api-key", api_key.trim())
+                .header("api-revision", "2026-05-20")
+                .json(&create_body)
+                .send()
+                .await;
         }
     }
     let created: Value = match resp {
@@ -463,15 +475,8 @@ async fn run_interactions(
         return;
     };
 
-    // Per @google/genai@3.11.1/dist/web/index.mjs:16346: POST /v1beta/interactions/{id}/auth_tokens
-    let tok_url = format!("https://generativelanguage.googleapis.com/v1beta/interactions/{interaction_id}/auth_tokens");
-    let auth_token = match http.post(&tok_url).header("x-goog-api-key", api_key.trim()).json(&json!({})).send().await {
-        Ok(r) if r.status().is_success() => r.json::<Value>().await.ok().and_then(|v| v.get("auth_token").and_then(Value::as_str).map(String::from)),
-        _ => None,
-    };
-
-    // Per @google/genai@3.11.1/dist/web/index.mjs:452: wss://.../v1beta/interactions/live
-    let ws_url = interactions_ws_url(auth_token.as_deref());
+    // Match PC @google/genai server WS auth (x-goog-api-key + api-revision header, skipping extra browser auth_token round-trip).
+    let ws_url = interactions_ws_url(None);
     let mut req = match ws_url.into_client_request() {
         Ok(r) => r,
         Err(e) => {
@@ -479,11 +484,10 @@ async fn run_interactions(
             return;
         }
     };
-    if auth_token.is_none() {
-        if let Ok(hv) = HeaderValue::from_str(api_key.trim()) {
-            req.headers_mut().insert("x-goog-api-key", hv);
-        }
+    if let Ok(hv) = HeaderValue::from_str(api_key.trim()) {
+        req.headers_mut().insert("x-goog-api-key", hv);
     }
+    req.headers_mut().insert("api-revision", HeaderValue::from_static("2026-05-20"));
     let conn = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(req)).await;
     let (ws, _) = match conn {
         Ok(Ok(ok)) => ok,
@@ -514,6 +518,7 @@ async fn run_interactions(
     let mut pending_steps: HashMap<i64, PendingStep> = HashMap::new();
     let mut emitted_calls: HashSet<String> = HashSet::new();
     let mut plan_turns: u32 = 0;
+    let mut saw_audio = false;
 
     loop {
         tokio::select! {
@@ -566,6 +571,33 @@ async fn run_interactions(
                 match maybe_msg {
                     Some(Ok(Message::Text(txt))) => {
                         if let Ok(ev) = serde_json::from_str::<Value>(&txt) {
+                            let et = ev.get("event_type").and_then(Value::as_str).unwrap_or("");
+                            if et == "output.audio.append" && !saw_audio {
+                                saw_audio = true;
+                                emit(LiveEvent::Status { state: "speaking", text: format!("Speaking · {model}") });
+                            } else if et == "output.audio.stop" {
+                                saw_audio = false;
+                            }
+                            if matches!(et, "interaction.completed" | "interaction.cancelled") {
+                                emit(LiveEvent::Closed);
+                                return;
+                            }
+                            handle_interaction_event(&ev, &model, &mut transcripts, &mut pending_steps, &mut emitted_calls, &emit);
+                        }
+                    }
+                    Some(Ok(Message::Binary(bin))) => {
+                        if let Ok(ev) = serde_json::from_slice::<Value>(&bin) {
+                            let et = ev.get("event_type").and_then(Value::as_str).unwrap_or("");
+                            if et == "output.audio.append" && !saw_audio {
+                                saw_audio = true;
+                                emit(LiveEvent::Status { state: "speaking", text: format!("Speaking · {model}") });
+                            } else if et == "output.audio.stop" {
+                                saw_audio = false;
+                            }
+                            if matches!(et, "interaction.completed" | "interaction.cancelled") {
+                                emit(LiveEvent::Closed);
+                                return;
+                            }
                             handle_interaction_event(&ev, &model, &mut transcripts, &mut pending_steps, &mut emitted_calls, &emit);
                         }
                     }
@@ -709,6 +741,7 @@ fn handle_interaction_event(
                 }
                 "idle" | "completed" => emit(LiveEvent::TurnDone { busy: false }),
                 "in_progress" => emit(LiveEvent::Status { state: "thinking", text: "Thinking…".into() }),
+                "failed" | "cancelled" => emit(LiveEvent::Error { reason: "network".into(), message: format!("Interaction {model} {ev}"), model: model.to_string(), retry_ms: 0 }),
                 _ => {}
             }
         }

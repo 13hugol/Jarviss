@@ -107,26 +107,45 @@ class JarvisAudioEngine(
         }
     }
 
-    private fun attrs(): AudioAttributes = AudioAttributes.Builder()
-        .setUsage(
-            if (audioMode == MODE_COMM) AudioAttributes.USAGE_VOICE_COMMUNICATION
-            else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) AudioAttributes.USAGE_ASSISTANT
-            else AudioAttributes.USAGE_MEDIA
-        )
-        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-        .build()
+    private fun attrs(): AudioAttributes {
+        val useAssistant = audioMode == MODE_ASSISTANT || headsetConnected
+        return AudioAttributes.Builder()
+            .setUsage(
+                if (useAssistant && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) AudioAttributes.USAGE_ASSISTANT
+                else if (useAssistant) AudioAttributes.USAGE_MEDIA
+                else AudioAttributes.USAGE_VOICE_COMMUNICATION
+            )
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+    }
 
     private fun requestFocus() {
         if (hasFocus) return
         runCatching {
             val am = context.getSystemService(AudioManager::class.java) ?: return
             applySystemMode(true)
-            val gain = if (audioMode == MODE_COMM) AudioManager.AUDIOFOCUS_GAIN_TRANSIENT else AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+            val useAssistant = audioMode == MODE_ASSISTANT || headsetConnected
+            val gain = if (useAssistant) AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK else AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val r = AudioFocusRequest.Builder(gain).setAudioAttributes(attrs()).setOnAudioFocusChangeListener {}.build()
                 focusReq = r
                 hasFocus = am.requestAudioFocus(r) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
             }
+        }
+    }
+
+    /** Subtle Gemini-style summon feedback (respects Silent/Vibrate mode). */
+    fun playSummonChime() {
+        runCatching {
+            val am = context.getSystemService(AudioManager::class.java) ?: return
+            if (am.ringerMode != AudioManager.RINGER_MODE_NORMAL) return
+            val stream = if (audioMode == MODE_ASSISTANT || headsetConnected) AudioManager.STREAM_MUSIC else AudioManager.STREAM_NOTIFICATION
+            val tg = android.media.ToneGenerator(stream, 28)
+            tg.startTone(android.media.ToneGenerator.TONE_PROP_BEEP2, 75)
+            Thread {
+                try { Thread.sleep(160L) } catch (_: InterruptedException) {}
+                runCatching { tg.release() }
+            }.start()
         }
     }
 
@@ -140,7 +159,7 @@ class JarvisAudioEngine(
     }
 
     private fun ensureTrackLocked(rate: Int): AudioTrack? {
-        val wantSession = if (audioMode == MODE_COMM && captureSession != AudioManager.AUDIO_SESSION_ID_GENERATE) captureSession else AudioManager.AUDIO_SESSION_ID_GENERATE
+        val wantSession = if (audioMode == MODE_COMM && !headsetConnected && captureSession != AudioManager.AUDIO_SESSION_ID_GENERATE) captureSession else AudioManager.AUDIO_SESSION_ID_GENERATE
         val cur = track
         if (cur != null && trackRate == rate && trackSession == wantSession && cur.state == AudioTrack.STATE_INITIALIZED) {
             requestFocus()

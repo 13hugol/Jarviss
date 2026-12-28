@@ -239,7 +239,7 @@ class JarvisWakeService : Service() {
             initRecognizer()
             if (screenInteractive && !JarvisCallService.isRunning) startListeningNow()
         }
-        return START_NOT_STICKY
+        return START_STICKY
     }
 
     override fun onDestroy() {

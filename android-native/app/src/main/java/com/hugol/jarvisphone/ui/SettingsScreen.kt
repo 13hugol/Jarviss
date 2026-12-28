@@ -174,8 +174,8 @@ object SettingsScreen {
         // 5. Audio & Vision
         val route = JarvisCoreBridge.audioEngine?.detectRoute()?.second ?: "speaker"
         root.addView(JarvisTheme.card(ctx).apply {
-            addView(JarvisTheme.heading(ctx, "Audio & Vision", "Route: $route · exact Gemini Live HW AEC pipeline", accent))
-            addView(JarvisTheme.toggleRow(ctx, "Gemini Live HW AEC", "ON = MODE_IN_COMMUNICATION + shared session AEC (zero echo). OFF = non-call mode.", cfg.optString("audio_mode", "comm") != "assistant") { on ->
+            addView(JarvisTheme.heading(ctx, "Audio & Vision", "Route: $route · Bluetooth uses USAGE_ASSISTANT (Sound Assistant ducking + stereo A2DP)", accent))
+            addView(JarvisTheme.toggleRow(ctx, "Speakerphone HW AEC", "ON = zero-echo MODE_IN_COMMUNICATION on speaker only (Bluetooth/wired always use USAGE_ASSISTANT). OFF = Sound Assistant mode everywhere.", cfg.optString("audio_mode", "comm") != "assistant") { on ->
                 JarvisCoreBridge.updateConfig(JSONObject().put("audio_mode", if (on) "comm" else "assistant"))
                 JarvisCoreBridge.audioEngine?.setMode(if (on) "comm" else "assistant")
             })
