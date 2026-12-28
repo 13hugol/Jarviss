@@ -28,7 +28,7 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
-    private void captureIntent(Intent intent) {
+    private void captureIntent(Intent intent, boolean dispatchNow) {
         if (intent == null) return;
         String action = intent.getStringExtra("jarvis_action");
         String utt = intent.getStringExtra("jarvis_utterance");
@@ -41,7 +41,7 @@ public class MainActivity extends BridgeActivity {
         if (action != null && !action.isEmpty()) {
             pendingAction = action;
             pendingUtterance = utt != null ? utt : "";
-            dispatchPendingAction();
+            if (dispatchNow) dispatchPendingAction();
         }
     }
 
@@ -96,14 +96,15 @@ public class MainActivity extends BridgeActivity {
             });
             ViewCompat.requestApplyInsets(content);
         }
-        captureIntent(getIntent());
+        // Cold start leaves pendingAction for boot() -> consumeLaunchAction() so WebView doesn't miss it.
+        captureIntent(getIntent(), false);
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        captureIntent(intent);
+        captureIntent(intent, true);
     }
 
     @Override

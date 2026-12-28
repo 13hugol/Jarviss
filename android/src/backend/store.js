@@ -11,9 +11,8 @@ export const DEFAULT_CONFIG = {
   userName: 'Bhugol',
   look: 'jarvis',
   size: 'default',
-  voiceMode: 'live',          // 'classic' | 'live'
+  voiceMode: 'live',          // Live-only (no Classic fallback)
   liveModel: 'gemini-4-live', // 'gemini-4-live' | 'gemini-live-1' | 'gemini-live-duplex-1' | 'gemini-4-live-translate'
-  classicModel: 'gemini-2.5-flash',
   liveVoice: 'Kore',
   voiceId: '',                // optional replicated voice_... / voicekey_...
   liveThinking: 'minimal',    // 'minimal' | 'low' | 'medium' | 'high'
@@ -22,7 +21,7 @@ export const DEFAULT_CONFIG = {
   camera: false,
   screen: false,
   proactiveVideo: false,
-  speakClassic: true,
+  audioMode: 'comm',          // 'comm' = exact Google Gemini Live hardware AEC | 'assistant' = non-call MODE_NORMAL
   wakeWord: false,
   backgroundWake: false,
   wakeName: 'Jarvis',
@@ -75,7 +74,7 @@ function mergeData(raw) {
   // Never keep a stale 3.8 model id or Classic voice mode (app is Live-only).
   if (cfg.liveModel === 'gemini-3.8-live') cfg.liveModel = 'gemini-4-live';
   cfg.voiceMode = 'live';
-  cfg.speakClassic = false;
+  if (cfg.audioMode !== 'assistant') cfg.audioMode = 'comm';
   // Prune expired rate-limit cooldown entries on load.
   const now = Date.now();
   const cleanCd = {};

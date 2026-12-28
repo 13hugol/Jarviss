@@ -306,9 +306,10 @@ function playPcm(pcmB64, rate = OUT_RATE) {
   const approxBytes = Math.floor((pcmB64.length * 3) / 4);
   const durMs = Math.max(0, (approxBytes / 2 / rate) * 1000);
   assistantSpeakingUntil = Math.max(Date.now(), assistantSpeakingUntil) + durMs;
+  const mode = data.config.audioMode === 'assistant' ? 'assistant' : 'comm';
   if (native) {
-    // Native Android AudioTrack (USAGE_ASSISTANT + MAY_DUCK, MODE_NORMAL) plays clearly even when backgrounded.
-    Device.playPcm({ data: pcmB64, rate }).catch(() => {});
+    // Native Android AudioTrack: 'comm' (exact Google Gemini Live hardware AEC) or 'assistant' (MODE_NORMAL + AEC3).
+    Device.playPcm({ data: pcmB64, rate, mode }).catch(() => {});
     return;
   }
   if (!outCtx) return;
@@ -474,7 +475,8 @@ async function startMic() {
     // Google-style non-call full-duplex capture:
     // Native AudioRecord(MIC, 16 kHz) + WebRTC AEC3 fed directly with AudioTrack(USAGE_ASSISTANT) render frames.
     // Keeps AudioManager in MODE_NORMAL (zero Samsung Call Mode) while cancelling speaker echo mathematically.
-    await Device.setAssistantAudioMode().catch(() => {});
+    const mode = data.config.audioMode === 'assistant' ? 'assistant' : 'comm';
+    await Device.setAssistantAudioMode({ mode }).catch(() => {});
     await refreshAudioRoute();
     clearInterval(audioRouteTimer);
     audioRouteTimer = setInterval(refreshAudioRoute, 3000);
@@ -484,6 +486,8 @@ async function startMic() {
       if (!ev?.data) return;
       const rms = Number(ev.rms) || 0;
       nativeAecActive = !!ev.aecActive;
+      const erleDb = Number(ev.erleDb) || 0;
+      const evMode = ev.audioMode || mode;
       micLevel = Math.min(100, Math.round(rms * 380));
       const now = Date.now();
       if (!document.hidden && activePage === 'listening' && now - lastMicBarAt >= 100) {
@@ -493,12 +497,17 @@ async function startMic() {
       if (muted || !engine.isOpen) return;
       const isDuplex = isDuplexModel(engine.activeModel || data.config.liveModel);
       const speaking = !!ev.speaking || now < assistantSpeakingUntil + 250;
-      // If user disabled barge-in, or on rare devices where native AEC3 .so couldn't load, mute loudspeaker bleed cleanly.
-      if (speaking && (data.config.bargeIn === false || (!headsetConnected && !nativeAecActive))) {
+      // In 'comm' mode (exact Google Gemini Live method), hardware AEC cancels speaker echo cleanly.
+      // In 'assistant' (MODE_NORMAL) mode, safety-mute speaker bleed whenever software AEC3 ERLE < 6 dB.
+      const needMute = speaking && (
+        data.config.bargeIn === false ||
+        (!headsetConnected && evMode !== 'comm' && (!nativeAecActive || erleDb < 6)) ||
+        (!headsetConnected && evMode === 'comm' && !nativeAecActive)
+      );
+      if (needMute) {
         if (!isDuplex) engine.pushAudio(reusableSilentBuf);
         return;
       }
-      // Optional gentle user noise gate (default 0 = off, let WebRTC AEC3 + Gemini's neural VAD handle turns).
       const gate = (Number(data.config.noiseGate) || 0) * 0.12;
       if (gate > 0 && micLevel < gate) {
         if (!isDuplex) engine.pushAudio(reusableSilentBuf);
@@ -507,7 +516,7 @@ async function startMic() {
       lastVoiceAt = now;
       engine.pushAudioB64(ev.data, 1280);
     });
-    const st = await Device.startAudioCapture();
+    const st = await Device.startAudioCapture({ mode });
     nativeAecLoaded = !!st?.aecLoaded;
     nativeAecActive = !!st?.aecActive;
     lastVoiceAt = Date.now();
@@ -1409,7 +1418,12 @@ function renderSpeaking() {
         if (c.screen) await startScreen().catch(() => { c.screen = false; }); else stopScreen();
         renderSpeaking();
       }, 'scr'),
-      toggleRow('Barge-in', headsetConnected ? `Full-duplex (${audioRoute}) — WebRTC AEC3 bypassed for pure earbud audio.` : nativeAecLoaded || native ? 'Real WebRTC AEC3 on speakerphone (keeps Assistant Mode — no Call Mode).' : 'Loudspeaker echo cancellation while speaking.', c.bargeIn !== false, () => {
+      toggleRow('Gemini Live audio mode', 'ON = exact Google Gemini Live method (MODE_IN_COMMUNICATION + hardware AEC, zero self-echo). OFF = non-call MODE_NORMAL with safety mute.', c.audioMode !== 'assistant', () => {
+        c.audioMode = c.audioMode === 'assistant' ? 'comm' : 'assistant'; scheduleSave();
+        if (native) Device.setAssistantAudioMode({ mode: c.audioMode }).catch(() => {});
+        renderSpeaking();
+      }, 'amode'),
+      toggleRow('Barge-in', headsetConnected ? `Full-duplex (${audioRoute}) — pure earbud audio.` : c.audioMode !== 'assistant' ? 'Hardware echo cancellation active — interrupt Jarvis naturally.' : 'Non-call mode mutes residual bleed unless ERLE ≥ 6 dB.', c.bargeIn !== false, () => {
         c.bargeIn = c.bargeIn === false; scheduleSave(); renderSpeaking();
       }, 'barge'),
       toggleRow('Proactive video', supportsProactiveVideo(c.liveModel) ? 'Speaks briefly on meaningful screen or camera changes (high detail on Gemini 4 Live).' : 'Turn on screen/camera; best on Gemini 4 Live.', c.proactiveVideo, () => {
@@ -1861,13 +1875,17 @@ async function boot() {
   buildNav();
   syncHeader();
   goPage('home');
-  await refreshAccStatus();
-  startPhoneCommandLink();
+  // Consume shortcut / Assistant launch intent IMMEDIATELY before slow status checks so shortcuts open instantly!
   if (native) {
+    try { const la = await Device.consumeLaunchAction(); if (la?.action) handleLaunchAction(la); } catch {}
     if (data.config.backgroundWake) {
       Device.startWakeService({ wakeName: data.config.wakeName || 'Jarvis' }).catch(() => {});
     }
-    try { const la = await Device.consumeLaunchAction(); if (la?.action) handleLaunchAction(la); } catch {}
+  }
+  refreshAccStatus();
+  startPhoneCommandLink();
+  if (data.config.pcBridgeUrl && pcBridgeToken) {
+    toolExec.execute('pc_sync_flows', {}).catch(() => {});
   }
   if (!isReduced()) setTimeout(() => { $('frame').classList.remove('opening'); headerAvatar?.act('wave'); }, 320);
   else $('frame').classList.remove('opening');

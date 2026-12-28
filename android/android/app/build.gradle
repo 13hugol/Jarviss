@@ -15,7 +15,7 @@ android {
         applicationId "com.hugol.jarvisphone"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 2
+        versionCode 3
         versionName "0.2.15"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
@@ -64,7 +64,6 @@ def extractAec3Jni = tasks.register("extractAec3Jni", Copy) {
     from({ zipTree(configurations.aec3Aar.singleFile) }) {
         include 'jni/arm64-v8a/libwebrtc_aec3_jni.so'
         include 'jni/armeabi-v7a/libwebrtc_aec3_jni.so'
-        include 'jni/x86_64/libwebrtc_aec3_jni.so'
         eachFile { fcp ->
             fcp.relativePath = new RelativePath(true, *fcp.relativePath.segments.drop(1))
         }

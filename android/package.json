@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "sync-pc": "node scripts/sync-pc.mjs",
-    "build": "node scripts/sync-pc.mjs && esbuild src/main.js --bundle --format=iife --target=es2022 --outfile=www/app.js",
+    "build": "node scripts/sync-pc.mjs && esbuild src/main.js --bundle --minify --format=iife --target=es2022 --outfile=www/app.js",
     "sync": "npm run build && cap sync android"
   },
   "dependencies": {

@@ -15,117 +15,63 @@ const def = (name, description, properties = {}, required = [], { duplex = true 
 });
 
 export const TOOL_DEFS = [
-  // ---- Native Android hands & overlay ----
-  def('phone_list_apps', 'List installed apps on this phone (name and package).', {}),
-  def('phone_open_app', 'Open an app by package name or app name.', { package: str, name: str }),
-  def('phone_current_app', 'Report the foreground app name and package.', {}),
-  def('phone_read_screen', 'Read indexed interactive controls and visible text on screen (PC read_window parity).', { structured: bool }),
-  def('phone_tap_index', 'Tap a control by index from phone_read_screen (re-resolves live node semantically, then verified gesture fallback).', { index: num }, ['index']),
-  def('phone_tap_text', 'Smart-tap a control by fuzzy text/hint/viewId across all dialogs/sheets/IME. Supports scrollToFind, role, occurrence.', { text: str, role: str, occurrence: num, scrollToFind: bool, maxScrolls: num }, ['text']),
-  def('phone_long_press', 'Long press a control by text or coordinates (0-1000).', { text: str, x: num, y: num, durationMs: num }, [], { duplex: false }),
-  def('phone_type', 'Type text into a target field (label/hint/index) or focused field with paste fallback, optional clear, and enter/submit.', { text: str, target: str, index: num, clear: bool, enter: bool }),
-  def('phone_wait_for', 'Wait until visible text appears (or gone:true disappears) on screen, up to timeoutMs (default 6000).', { text: str, gone: bool, timeoutMs: num }, ['text']),
-  def('phone_workflow', 'Run a multi-step phone workflow atomically in ONE call (max 25 steps) or replay/save a named workflow. Step actions: open_app{name|package}, tap{text|index|x,y,role,occurrence,scrollToFind,optional}, long_press{text|x,y}, type{text,target,index,clear,enter}, scroll{direction,count}, swipe{x1,y1,x2,y2}, key{key}, wait{ms}, wait_for{text,gone,timeoutMs}, assert_text{text,gone}, open_url{url}, open_settings{panel}, read{structured}. Returns step log + fresh screen snapshot.', {
-    steps: { type: 'array', items: { type: 'object' } },
-    saved: str,
-    saveAs: str,
-    stopOnError: bool,
-    readAfter: bool,
+  // ---- Core phone hands (direct high-frequency tools + unified phone_act & atomic workflow) ----
+  def('phone_open_app', 'Open an app by name or package.', { name: str, package: str }),
+  def('phone_read_screen', 'Read indexed interactive controls with [x,y] coords and visible text.', { structured: bool }),
+  def('phone_tap_text', 'Smart-tap a control by fuzzy text/hint/viewId (supports scrollToFind, role, occurrence).', { text: str, role: str, occurrence: num, scrollToFind: bool }, ['text']),
+  def('phone_type', 'Type into target field (label/hint/index) or focused field; optional clear & enter.', { text: str, target: str, index: num, clear: bool, enter: bool }),
+  def('phone_act', 'Other UI actions: tap_index{index}, tap_pos{x,y}, long_press{text,x,y}, scroll{direction}, swipe{x1,y1,x2,y2}, key{key}, wait_for{text,gone,timeoutMs}, list_apps, current_app.', {
+    action: { type: 'string', enum: ['tap_index', 'tap_pos', 'long_press', 'scroll', 'swipe', 'key', 'wait_for', 'list_apps', 'current_app'] },
+    index: num, text: str, x: num, y: num, x1: num, y1: num, x2: num, y2: num, durationMs: num,
+    direction: { type: 'string', enum: ['up', 'down', 'left', 'right'] }, key: str, gone: bool, timeoutMs: num,
+  }, ['action']),
+  def('phone_workflow', 'Run up to 25 steps atomically in ONE call (or replay/save via saved/saveAs). Actions: open_app, tap, long_press, type, scroll, swipe, key, wait, wait_for, assert_text, open_url, open_settings, read.', {
+    steps: { type: 'array', items: { type: 'object' } }, saved: str, saveAs: str, stopOnError: bool, readAfter: bool,
   }),
-  def('phone_tap_position', 'Tap screen coordinates (0-1000 x, y). Last resort.', { x: num, y: num }, ['x', 'y'], { duplex: false }),
-  def('phone_scroll', 'Scroll the current screen up, down, left, or right.', { direction: { type: 'string', enum: ['up', 'down', 'left', 'right'] } }, ['direction']),
-  def('phone_swipe', 'Swipe from (x1,y1) to (x2,y2) in 0-1000 coordinates.', { x1: num, y1: num, x2: num, y2: num, durationMs: num }, [], { duplex: false }),
-  def('phone_key', 'Global action: back, home, recents, notifications, quick_settings, power_dialog, lock_screen, screenshot.', {
-    key: { type: 'string', enum: ['back', 'home', 'recents', 'notifications', 'quick_settings', 'power_dialog', 'lock_screen', 'screenshot'] },
-  }, ['key']),
-  def('phone_screenshot', 'Capture the current phone screen and inspect it visually.', {}),
-  def('phone_overlay', 'Show or hide the floating on-screen Jarvis orb over other apps.', { action: { type: 'string', enum: ['show', 'hide', 'status'] } }, ['action']),
-  def('phone_clipboard', 'Read (get) or set the phone clipboard.', { action: { type: 'string', enum: ['get', 'set'] }, text: str }, ['action']),
-  def('phone_battery', 'Read battery percentage, charging status, and temperature.', {}),
-  def('phone_notifications', 'Read current notifications (needs notification access).', {}),
-
-  // ---- Deep system controls & telemetry ----
-  def('phone_device_info', 'Detailed device specs, RAM, storage, screen, Android version, and USB/wireless debug status.', {}),
-  def('phone_volume', 'Control volume, ringer mode (normal/vibrate/silent), or media playback (play_pause/next/prev/stop).', {
-    action: { type: 'string', enum: ['get', 'set', 'ringer', 'media'] },
-    stream: { type: 'string', enum: ['music', 'ring', 'alarm', 'notification', 'call'] },
-    value: num,
-    mode: { type: 'string', enum: ['normal', 'vibrate', 'silent'] },
-    command: { type: 'string', enum: ['play_pause', 'play', 'pause', 'next', 'previous', 'stop'] },
+  def('phone_screenshot', 'Capture current screen image to inspect visually.', {}),
+  def('phone_alarm', 'Set an Android Clock alarm or timer (skipUi defaults true).', { type: { type: 'string', enum: ['alarm', 'timer'] }, hour: num, minute: num, minutes: num, seconds: num, label: str, skipUi: bool }, ['type']),
+  def('phone_system', 'Hardware & telemetry: battery, volume, brightness, torch, network, overlay, clipboard, notifications, device_info, usage_stats, sensors, dumpsys, routine.', {
+    action: { type: 'string', enum: ['battery', 'volume', 'brightness', 'torch', 'network', 'overlay', 'clipboard_get', 'clipboard_set', 'notifications', 'device_info', 'usage_stats', 'sensors', 'dumpsys', 'routine'] },
+    mode: str, stream: str, value: num, command: str, on: bool, text: str, name: str, service: str, hours: num, subAction: str,
   }, ['action']),
-  def('phone_brightness', 'Read or set screen brightness (1-100%).', { action: { type: 'string', enum: ['get', 'set'] }, value: num }, ['action']),
-  def('phone_torch', 'Turn camera flashlight on or off.', { on: bool }),
-  def('phone_network', 'Inspect Wi-Fi, mobile/VPN transport, airplane mode, and Bluetooth state.', {}),
-  def('phone_open_url', 'Open a validated https, http, geo, mailto, or tel link.', { url: str }, ['url']),
-  def('phone_open_settings', 'Open an Android Settings panel (wifi, bluetooth, display, sound, battery, apps, storage, developer, wireless_debug, accessibility, notifications, overlay, write_settings, usage_access, location, security).', { panel: str }, ['panel']),
-  def('phone_alarm', 'Set a real Android Clock alarm or timer (skipUi defaults true so it sets immediately).', { type: { type: 'string', enum: ['alarm', 'timer'] }, hour: num, minute: num, minutes: num, seconds: num, label: str, skipUi: bool }, ['type']),
-  def('phone_sms_draft', 'Open SMS composer pre-filled with recipient and message (never sends automatically).', { to: str, body: str }, ['body']),
-  def('phone_dial', 'Open the phone dialer with a number filled in (never dials automatically).', { number: str }, ['number']),
-  def('phone_calendar_add', 'Open Android Calendar to add an event.', { title: str, description: str, location: str }, ['title']),
-  def('phone_share', 'Open Android Share sheet with text.', { text: str }, ['text']),
-  def('phone_web_search', 'Search Google in the browser for a query.', { query: str }, ['query']),
-  def('phone_routine', 'Run a Bixby-style quick routine: focus (vibrate, Privacy Guard ON, 25m timer), night (silent, dim 12%, torch OFF), ready (normal ringer, bright 80%, overlay ON), drive (music vol 75%, network status).', {
-    name: { type: 'string', enum: ['focus', 'night', 'ready', 'drive'] },
-  }, ['name']),
-  def('phone_usage_stats', 'Top foreground apps by screen time (needs Usage Access).', { hours: num }, [], { duplex: false }),
-  def('phone_sensors', 'List available hardware sensors on this device.', {}, [], { duplex: false }),
-  def('phone_setting_get', 'Read an Android system, secure, or global setting.', { namespace: { type: 'string', enum: ['system', 'secure', 'global'] }, key: str }, ['namespace', 'key'], { duplex: false }),
-  def('phone_setting_set', 'Update an allowlisted Android system/secure/global setting (needs Write Settings or ADB-granted WRITE_SECURE_SETTINGS).', { namespace: { type: 'string', enum: ['system', 'secure', 'global'] }, key: str, value: str }, ['namespace', 'key', 'value'], { duplex: false }),
-  def('phone_dumpsys', 'Read-only dumpsys diagnostics (battery, meminfo, thermalservice, wifi, connectivity, power, cpuinfo, diskstats; needs ADB-granted DUMP).', { service: str }, ['service'], { duplex: false }),
-  def('phone_shell', 'Run a safe command in Jarvis\'s built-in background shell (/system/bin/sh, no external terminal app needed). Unprivileged app sandbox; use for ls, getprop, df, free, uname, ps, date, uptime, ping, file checks inside Jarvis storage.', { command: str }, ['command']),
-  def('pc_status', 'Check connected PC Jarvis status (requires PC Bridge URL & token in Abilities).', {}),
-  def('pc_ask', 'Chat with or run a task on your connected PC Jarvis and wait for PC Jarvis\'s real reply.', { text: str, interrupt: bool }, ['text']),
-  def('pc_messages', 'Read recent replies and tool activity from your connected PC Jarvis.', { since: num }),
-  def('pc_stop', 'Stop the currently running task on your connected PC Jarvis.', {}),
-  def('pc_sync_flows', 'Pull Flows memory, reminders, and active timers from your connected PC Jarvis.', {}),
-
-  // ---- Shared PC app-level features ----
-  def('timer', 'Manage countdown timers: set, list, pause, resume, extend, cancel.', {
-    action: { type: 'string', enum: ['set', 'list', 'pause', 'resume', 'extend', 'cancel'] },
-    id: str, duration: str, label: str,
+  def('phone_intent', 'Intents: open_url{url}, open_settings{panel}, sms_draft{to,body}, dial{number}, calendar_add{title,description,location}, share{text}, web_search{query}.', {
+    action: { type: 'string', enum: ['open_url', 'open_settings', 'sms_draft', 'dial', 'calendar_add', 'share', 'web_search'] },
+    url: str, panel: str, to: str, body: str, number: str, title: str, description: str, location: str, text: str, query: str,
   }, ['action']),
-  def('snippet', 'Manage saved snippets vault: save, list, search, get, copy, delete.', {
-    action: { type: 'string', enum: ['save', 'list', 'search', 'get', 'copy', 'delete'] },
-    id: str, title: str, text: str, query: str, tags: str,
+  def('phone_setting', 'Read or update an allowlisted Android system/secure/global setting.', {
+    action: { type: 'string', enum: ['get', 'set'] }, namespace: { type: 'string', enum: ['system', 'secure', 'global'] }, key: str, value: str,
+  }, ['action', 'namespace', 'key'], { duplex: false }),
+  def('pc_bridge', 'Control connected PC Jarvis: status, ask{text,interrupt}, messages{since}, stop, sync_flows.', {
+    action: { type: 'string', enum: ['status', 'ask', 'messages', 'stop', 'sync_flows'] }, text: str, interrupt: bool, since: num,
+  }, ['action']),
+
+  // ---- Shared PC app-level features (consolidated for lean token budget) ----
+  def('timer', 'Countdown timers: set, list, pause, resume, extend, cancel.', {
+    action: { type: 'string', enum: ['set', 'list', 'pause', 'resume', 'extend', 'cancel'] }, id: str, duration: str, label: str,
+  }, ['action']),
+  def('snippet', 'Snippets vault: save, list, search, get, copy, delete.', {
+    action: { type: 'string', enum: ['save', 'list', 'search', 'get', 'copy', 'delete'] }, id: str, title: str, text: str, query: str, tags: str,
   }, ['action']),
   def('undo', 'Undo the last saved note, snippet, flow deletion, or clipboard change.', {}),
-  def('privacy_guard', 'Inspect or change Privacy Guard rules: status, enable, disable, add, remove.', {
-    action: { type: 'string', enum: ['status', 'enable', 'disable', 'add', 'remove'] },
-    entry: str,
+  def('privacy_guard', 'Privacy Guard: status, enable, disable, add, remove.', {
+    action: { type: 'string', enum: ['status', 'enable', 'disable', 'add', 'remove'] }, entry: str,
   }, ['action']),
-
-  // ---- Flows memory ----
-  def('remember_flow', 'Save a workflow, request, or decision into Flows memory.', { title: str, text: str, status: { type: 'string', enum: ['open', 'done', 'paused'] }, steps: str }, ['text']),
-  def('search_flows', 'Search Flows memory by keywords.', { query: str }, ['query']),
-  def('list_flows', 'List saved Flows memory entries.', { status: { type: 'string', enum: ['open', 'done', 'paused'] } }),
-  def('update_flow', 'Update a flow status, note, or step by id.', { id: str, status: { type: 'string', enum: ['open', 'done', 'paused'] }, note: str, addStep: str }, ['id']),
-
-  // ---- Facts & Reminders ----
-  def('remember_fact', 'Remember a lasting fact about the user.', { text: str }, ['text']),
-  def('forget_fact', 'Forget a saved fact by id or matching text.', { query: str }, ['query']),
-  def('remember_commitment', 'Add a reminder or commitment.', { text: str, due: str, repeat: str }, ['text']),
-  def('list_commitments', 'List open (or all) reminders and commitments.', { status: { type: 'string', enum: ['open', 'done', 'dropped', 'all'] } }),
-  def('update_commitment', 'Mark a reminder done/dropped or update text or due time.', { id: str, status: { type: 'string', enum: ['open', 'done', 'dropped'] }, due: str, text: str }, ['id']),
-  def('snooze_reminder', 'Snooze a reminder by minutes.', { id: str, minutes: num }, ['id']),
-
-  // ---- Moments ----
-  def('save_moment', 'Save a named moment (with optional current screenshot).', { title: str, note: str, tags: str, capture: bool }, ['title']),
-  def('search_moments', 'Search saved moments by keyword.', { query: str }, ['query']),
-  def('list_moments', 'List saved moments.', {}),
-  def('forget_moment', 'Delete a saved moment by id.', { id: str }, ['id'], { duplex: false }),
-
-  // ---- Second brain notes ----
-  def('read_note', 'Read a Second brain note by title or id.', { query: str }, ['query']),
-  def('write_note', 'Create or update a Second brain note.', { title: str, body: str, tags: str }, ['title', 'body']),
-  def('search_notes', 'Search Second brain notes by keyword.', { query: str }, ['query']),
-  def('list_notes', 'List all Second brain note titles.', {}),
-
-  // ---- Self-awareness & configuration ----
-  def('self_status', 'Report Jarvis status, model, settings, permissions, and counts.', {}),
-  def('self_configure', 'Change Jarvis settings (liveModel: gemini-4-live|gemini-live-1|gemini-live-duplex-1|gemini-4-live-translate, autoSwitchModel, batterySaver, liveVoice, liveThinking, look, proactiveVideo, wakeWord, wakeName, noiseGate, privacyEnabled).', {
-    setting: str, value: str,
-  }, ['setting', 'value']),
-  def('about_jarvis', 'Explain Jarvis features, pages, and authorship.', {}, [], { duplex: false }),
+  def('flows', 'Flows memory: add, search, list, update.', {
+    action: { type: 'string', enum: ['add', 'search', 'list', 'update'] }, id: str, title: str, text: str, query: str, status: str, steps: str, note: str, addStep: str,
+  }, ['action']),
+  def('memory', 'Facts & reminders: remember_fact, forget_fact, add_reminder, list_reminders, update_reminder, snooze.', {
+    action: { type: 'string', enum: ['remember_fact', 'forget_fact', 'add_reminder', 'list_reminders', 'update_reminder', 'snooze'] },
+    id: str, text: str, query: str, due: str, repeat: str, status: str, minutes: num,
+  }, ['action']),
+  def('moments', 'Saved moments: save, search, list, forget.', {
+    action: { type: 'string', enum: ['save', 'search', 'list', 'forget'] }, id: str, title: str, note: str, tags: str, query: str, capture: bool,
+  }, ['action']),
+  def('notes', 'Second brain notes: read, write, search, list.', {
+    action: { type: 'string', enum: ['read', 'write', 'search', 'list'] }, query: str, title: str, body: str, tags: str,
+  }, ['action']),
+  def('self', 'Jarvis info & settings: status, configure{setting,value}, about.', {
+    action: { type: 'string', enum: ['status', 'configure', 'about'] }, setting: str, value: str,
+  }, ['action']),
 ];
 
 export function liveDeclarations({ nonBlocking = true } = {}) {
@@ -135,16 +81,6 @@ export function liveDeclarations({ nonBlocking = true } = {}) {
       description: t.description.length > 160 ? t.description.slice(0, 159).trimEnd() + '…' : t.description,
       parametersJsonSchema: t.parameters,
       ...(nonBlocking ? { behavior: 'NON_BLOCKING' } : {}),
-    })),
-  }];
-}
-
-export function classicDeclarations() {
-  return [{
-    functionDeclarations: TOOL_DEFS.map((t) => ({
-      name: t.name,
-      description: t.description,
-      parameters: t.parameters,
     })),
   }];
 }
@@ -624,13 +560,51 @@ export function createToolExecutor({ Device, native, backend, pushFrame, getVers
       case 'write_note': { const n = backend.notes.write({ title: args.title, body: args.body, tags: args.tags }); backend.logActivity('did', `Saved note "${n.title}"`); return `Saved note "${n.title}" [${n.id}].`; }
       case 'search_notes': { const l = backend.notes.search(args.query); return l.length ? l.map((n) => `[${n.id}] ${n.title}: ${n.body.slice(0, 100)}`).join('\n') : 'No matching notes.'; }
       case 'list_notes': { const l = backend.notes.list(); return l.length ? l.map((n) => `[${n.id}] ${n.title}`).join('\n') : 'No notes yet.'; }
+      case 'phone_act': {
+        const a = args.action;
+        if (a === 'tap_pos') return await execute('phone_tap_position', args);
+        if (a === 'list_apps' || a === 'current_app') return await execute(`phone_${a}`, args);
+        return await execute(`phone_${a}`, args);
+      }
+      case 'phone_system': {
+        const a = args.action;
+        if (a === 'clipboard_get') return await execute('phone_clipboard', { action: 'get' });
+        if (a === 'clipboard_set') return await execute('phone_clipboard', { action: 'set', text: args.text });
+        if (a === 'volume' || a === 'brightness' || a === 'overlay') {
+          return await execute(`phone_${a}`, { ...args, action: args.subAction || (a === 'overlay' ? 'status' : args.value != null ? 'set' : args.mode ? 'ringer' : args.command ? 'media' : 'get') });
+        }
+        return await execute(`phone_${a}`, args);
+      }
+      case 'phone_intent': return await execute(`phone_${args.action}`, args);
+      case 'phone_setting': return await execute(args.action === 'set' ? 'phone_setting_set' : 'phone_setting_get', args);
+      case 'pc_bridge': return await execute(`pc_${args.action}`, args);
+      case 'flows': {
+        const map = { add: 'remember_flow', search: 'search_flows', list: 'list_flows', update: 'update_flow' };
+        return await execute(map[args.action] || 'list_flows', args);
+      }
+      case 'memory': {
+        const map = { remember_fact: 'remember_fact', forget_fact: 'forget_fact', add_reminder: 'remember_commitment', list_reminders: 'list_commitments', update_reminder: 'update_commitment', snooze: 'snooze_reminder' };
+        return await execute(map[args.action] || 'list_commitments', args);
+      }
+      case 'moments': {
+        const map = { save: 'save_moment', search: 'search_moments', list: 'list_moments', forget: 'forget_moment' };
+        return await execute(map[args.action] || 'list_moments', args);
+      }
+      case 'notes': {
+        const map = { read: 'read_note', write: 'write_note', search: 'search_notes', list: 'list_notes' };
+        return await execute(map[args.action] || 'list_notes', args);
+      }
+      case 'self': {
+        const map = { status: 'self_status', configure: 'self_configure', about: 'about_jarvis' };
+        return await execute(map[args.action] || 'self_status', args);
+      }
       case 'self_status': {
         const d = backend.data();
         const c = d.config;
         const access = native ? await Device.systemAccessStatus().catch(() => ({})) : {};
         return JSON.stringify({
           version: getVersion(), platform: native ? 'android' : 'web',
-          voiceMode: c.voiceMode, liveModel: c.liveModel, classicModel: c.classicModel,
+          voiceMode: c.voiceMode, liveModel: c.liveModel, audioMode: c.audioMode,
           liveThinking: c.liveThinking, look: c.look, voice: c.liveVoice,
           access,
           counts: { flows: d.flows.length, facts: d.facts.length, reminders: d.commitments.length, snippets: d.snippets.length, timers: d.timers.length, moments: d.moments.length, notes: d.notes.length },
@@ -642,7 +616,8 @@ export function createToolExecutor({ Device, native, backend, pushFrame, getVers
         const c = backend.data().config;
         const boolVal = (x) => String(x).toLowerCase() === 'true' || x === true;
         switch (k) {
-          case 'voiceMode': c.voiceMode = 'live'; break; // Live-only (no Classic mode)
+          case 'voiceMode': c.voiceMode = 'live'; break; // Live-only
+          case 'audioMode': c.audioMode = String(vRaw) === 'assistant' ? 'assistant' : 'comm'; break;
           case 'liveModel': {
             const allowed = ['gemini-4-live', 'gemini-live-1', 'gemini-live-duplex-1', 'gemini-4-live-translate'];
             if (!allowed.includes(String(vRaw))) throw new Error(`Unknown live model; choose one of ${allowed.join(', ')}`);
@@ -659,7 +634,6 @@ export function createToolExecutor({ Device, native, backend, pushFrame, getVers
           case 'wakeName': c.wakeName = String(vRaw).slice(0, 24) || 'Jarvis'; break;
           case 'noiseGate': c.noiseGate = Math.max(0, Math.min(100, Math.round(Number(vRaw) || 0))); break;
           case 'privacyEnabled': c.privacyEnabled = boolVal(vRaw); break;
-          case 'speakClassic': c.speakClassic = boolVal(vRaw); break;
           default: throw new Error(`Unknown setting "${k}".`);
         }
         backend.commit();

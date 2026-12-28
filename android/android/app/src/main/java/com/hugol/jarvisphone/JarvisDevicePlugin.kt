@@ -1326,25 +1326,29 @@ class JarvisDevicePlugin : Plugin() {
         }
     }
 
-    // ---- Native AI Assistant full-duplex audio engine (AudioRecord + WebRTC AEC3 + AudioTrack USAGE_ASSISTANT in MODE_NORMAL) ----
+    // ---- Native AI Assistant full-duplex audio engine (Gemini Live comm hardware AEC + non-call AEC3 fallback) ----
     private val audioEngine by lazy {
-        JarvisAudioEngine(context.applicationContext) { dataB64, rms, speaking, aecActive ->
+        JarvisAudioEngine(context.applicationContext) { dataB64, rms, speaking, aecActive, mode, erleDb ->
             val ev = JSObject()
                 .put("data", dataB64)
                 .put("rms", rms.toDouble())
                 .put("speaking", speaking)
                 .put("aecActive", aecActive)
+                .put("audioMode", mode)
+                .put("erleDb", erleDb.toDouble())
             notifyListeners("micPcm", ev)
         }
     }
 
     @PluginMethod
     fun setAssistantAudioMode(call: PluginCall) {
-        audioEngine.enforceAssistantMode()
+        val mode = call.getString("mode")
+        if (mode != null) audioEngine.setMode(mode)
+        else audioEngine.enforceAssistantMode()
         call.resolve(JSObject().put("ok", true))
     }
 
-    /** Detects wired/Bluetooth/USB headphones so full-duplex barge-in bypasses AEC3 when earbuds are worn. */
+    /** Detects wired/Bluetooth/USB headphones so full-duplex barge-in bypasses software AEC when earbuds are worn. */
     @PluginMethod
     fun audioOutputInfo(call: PluginCall) {
         val (headset, route) = audioEngine.detectAudioRoute()
@@ -1365,7 +1369,8 @@ class JarvisDevicePlugin : Plugin() {
             call.reject("Microphone permission required")
             return
         }
-        val ok = audioEngine.startCapture()
+        val mode = call.getString("mode")
+        val ok = audioEngine.startCapture(mode)
         if (!ok) {
             call.reject("Native AudioRecord could not start")
             return
@@ -1386,7 +1391,8 @@ class JarvisDevicePlugin : Plugin() {
     fun playPcm(call: PluginCall) {
         val data = call.getString("data") ?: run { call.resolve(); return }
         val rate = (call.getInt("rate") ?: 24000).coerceIn(8000, 48000)
-        audioEngine.playPcm(data, rate)
+        val mode = call.getString("mode")
+        audioEngine.playPcm(data, rate, mode)
         call.resolve()
     }
 

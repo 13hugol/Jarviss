@@ -4,7 +4,7 @@
 // - Classic multi-turn chat (gemini-2.5-flash / pro) with tool execution loop + optional Web Speech TTS
 import { GoogleGenAI, Modality } from '@google/genai';
 import { isDuplexModel, isInteractionsModel, supportsProactiveVideo, createLiveMeter } from './features.js';
-import { liveDeclarations, classicDeclarations, interactionsDeclarations } from './tools.js';
+import { liveDeclarations, interactionsDeclarations } from './tools.js';
 
 const URGENT_TOOLS = new Set(['phone_screenshot', 'phone_read_screen', 'phone_workflow', 'phone_wait_for', 'pc_ask']);
 const PARALLEL_READ_TOOLS = new Set([
@@ -86,7 +86,6 @@ export function createEngine({ backend, execTool, getKey, getVersion, onEvent })
   const emittedCalls = new Set();
   const transcripts = new Map();
   const meter = createLiveMeter({ inRate: IN_RATE });
-  let classicHistory = [];
   let meterTimer = null;
 
   const emitMeter = () => onEvent({ type: 'meter', snap: meter.snapshot() });
@@ -596,63 +595,6 @@ export function createEngine({ backend, execTool, getKey, getVersion, onEvent })
     } catch { return false; }
   }
 
-  // ---- Classic chat mode (full multi-step function calling loop on the same Gemini key) ----
-  async function sendClassic(text, { image = null } = {}) {
-    const key = getKey();
-    if (!key) throw new Error('Add your Gemini API key on the Model page first.');
-    const cfg = backend.data().config;
-    const model = cfg.classicModel || 'gemini-2.5-flash';
-    const client = new GoogleGenAI({ apiKey: key });
-    const parts = [{ text }];
-    if (image?.data) parts.push({ inlineData: { data: image.data, mimeType: image.mimeType || 'image/jpeg' } });
-    classicHistory.push({ role: 'user', parts });
-    const systemInstruction = backend.buildSystemPrompt({ mode: 'classic', version: getVersion() });
-    let finalText = '';
-    for (let step = 0; step < 6; step++) {
-      onEvent({ type: 'status', state: 'thinking', text: step ? 'Working…' : 'Thinking…' });
-      const res = await client.models.generateContent({
-        model,
-        contents: classicHistory,
-        config: {
-          systemInstruction,
-          tools: classicDeclarations(),
-        },
-      });
-      const tok = res?.usageMetadata?.totalTokenCount || 0;
-      if (tok) backend.bumpUsage({ requests: step === 0 ? 1 : 0, tokens: tok });
-      else if (step === 0) backend.bumpUsage({ requests: 1 });
-      const calls = res?.functionCalls || [];
-      const candContent = res?.candidates?.[0]?.content;
-      if (candContent) classicHistory.push(candContent);
-      if (!calls.length) {
-        finalText = res?.text || candContent?.parts?.map((p) => p.text || '').join('') || 'Done.';
-        break;
-      }
-      const fnParts = [];
-      for (const fc of calls) {
-        const id = fc.id || `cl-${Date.now()}`;
-        onEvent({ type: 'tool', id, name: fc.name, args: fc.args || {} });
-        let output, ok = true;
-        try { output = await execTool(fc.name, fc.args || {}); }
-        catch (e) { ok = false; output = `Error: ${e?.message || e}`; }
-        onEvent({ type: 'toolEnd', id, name: fc.name, ok, output: String(output).slice(0, 220) });
-        fnParts.push({ functionResponse: { name: fc.name, response: { output: String(output).slice(0, 6000) } } });
-      }
-      classicHistory.push({ role: 'user', parts: fnParts });
-    }
-    classicHistory = classicHistory.slice(-24);
-    if (cfg.speakClassic && 'speechSynthesis' in window && finalText) {
-      try {
-        window.speechSynthesis.cancel();
-        const u = new SpeechSynthesisUtterance(finalText.replace(/[*`#]/g, ''));
-        u.rate = 1.02;
-        window.speechSynthesis.speak(u);
-      } catch {}
-    }
-    onEvent({ type: 'status', state: 'idle', text: 'Ready.' });
-    return finalText;
-  }
-
   return {
     get isOpen() { return !stopped && !!session; },
     get isConnecting() { return connecting; },
@@ -667,8 +609,6 @@ export function createEngine({ backend, execTool, getKey, getVersion, onEvent })
     pushAudioB64,
     pushFrame,
     sendLiveText,
-    sendClassic,
-    resetChat: () => { classicHistory = []; },
     noteFrameSkipped: () => meter.noteFrameSkipped?.(),
   };
 }
