@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg">#051214</color>
+    <color name="panel">#0C1E22</color>
+    <color name="line">#1B3A40</color>
+    <color name="accent">#5CE1B8</color>
+    <color name="ink">#E6F5F0</color>
+    <color name="dim">#7B9A94</color>
+    <color name="err">#FF6B6B</color>
+    <style name="Theme.JarvisNative" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">@color/bg</item>
+        <item name="android:statusBarColor">@color/bg</item>
+        <item name="android:navigationBarColor">@color/bg</item>
+        <item name="android:colorAccent">@color/accent</item>
+        <item name="android:textColorPrimary">@color/ink</item>
+    </style>
+</resources>
