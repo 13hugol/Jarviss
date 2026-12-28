@@ -26,7 +26,6 @@ struct CoreState {
     live_tx: Arc<Mutex<Option<mpsc::UnboundedSender<LiveCmd>>>>,
     bridge: BridgeClient,
     callback: Arc<Mutex<Option<(JavaVM, GlobalRef)>>>,
-    wake: Arc<Mutex<wake::WakeWord>>,
 }
 
 static CORE: OnceLock<CoreState> = OnceLock::new();
@@ -76,6 +75,9 @@ pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeInit(
     data_dir: JString,
     callback_obj: jni::objects::JObject,
 ) -> jboolean {
+    // CRITICAL: rustls 0.23 requires an explicit process-level CryptoProvider on Android.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let dir = jstr(&mut env, &data_dir);
     let vm = match env.get_java_vm() {
         Ok(v) => v,
@@ -88,6 +90,12 @@ pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeInit(
     let state = CORE.get_or_init(|| {
         let rt = Runtime::new().expect("tokio runtime");
         let st = store::Store::open(&dir);
+        // Forward any unexpected Rust panic straight to Kotlin instead of hanging on "Connecting…".
+        std::panic::set_hook(Box::new(|info| {
+            if let Some(c) = CORE.get() {
+                emit_to_kotlin(c, "error", &json!({"reason":"panic","message":format!("Rust panic: {info}")}));
+            }
+        }));
         CoreState {
             rt,
             store: Arc::new(Mutex::new(st)),
@@ -95,7 +103,6 @@ pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeInit(
             live_tx: Arc::new(Mutex::new(None)),
             bridge: BridgeClient::new(),
             callback: Arc::new(Mutex::new(None)),
-            wake: Arc::new(Mutex::new(wake::WakeWord::default())),
         }
     });
     *state.callback.lock().unwrap() = Some((vm, global));
@@ -103,18 +110,12 @@ pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeInit(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeVersion(
-    mut env: JNIEnv,
-    _cls: JClass,
-) -> jstring {
+pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeVersion(mut env: JNIEnv, _cls: JClass) -> jstring {
     ret_str(&mut env, VERSION)
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeGetSnapshot(
-    mut env: JNIEnv,
-    _cls: JClass,
-) -> jstring {
+pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeGetSnapshot(mut env: JNIEnv, _cls: JClass) -> jstring {
     let Some(state) = CORE.get() else { return ret_str(&mut env, "{}") };
     let json = serde_json::to_string(&state.store.lock().unwrap().data).unwrap_or_else(|_| "{}".into());
     ret_str(&mut env, &json)
@@ -144,6 +145,166 @@ pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeSetConf
         }
     }
     0
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeRunLocalTool(
+    mut env: JNIEnv,
+    _cls: JClass,
+    name: JString,
+    args_json: JString,
+) -> jstring {
+    let Some(state) = CORE.get() else { return ret_str(&mut env, "{\"ok\":false,\"output\":\"Core not ready\"}") };
+    let tool = jstr(&mut env, &name);
+    let raw_args = jstr(&mut env, &args_json);
+    let args: Value = serde_json::from_str(&raw_args).unwrap_or_else(|_| json!({}));
+    let mut st = state.store.lock().unwrap();
+    let out = match tools::execute_local(&mut st, &tool, &args, VERSION) {
+        Some(Ok(msg)) => json!({"ok":true,"output":msg}),
+        Some(Err(e)) => json!({"ok":false,"output":e}),
+        None => json!({"ok":false,"output":"Not a local store tool"}),
+    };
+    ret_str(&mut env, &out.to_string())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeSaveWorkflow(
+    mut env: JNIEnv,
+    _cls: JClass,
+    title: JString,
+    steps_json: JString,
+) -> jstring {
+    let Some(state) = CORE.get() else { return ret_str(&mut env, "") };
+    let t = jstr(&mut env, &title);
+    let raw = jstr(&mut env, &steps_json);
+    let steps_val: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!([]));
+    if store::looks_secret(&raw) {
+        return ret_str(&mut env, "ERR:Refused to save secret");
+    }
+    let labels: Vec<String> = steps_val.as_array().map(|arr| {
+        arr.iter().map(|s| {
+            let a = s.get("action").and_then(Value::as_str).unwrap_or("step");
+            let d = s.get("text").or_else(|| s.get("name")).or_else(|| s.get("target")).and_then(Value::as_str).unwrap_or("");
+            if d.is_empty() { a.to_string() } else { format!("{a}({d})") }
+        }).collect()
+    }).unwrap_or_default();
+    let mut st = state.store.lock().unwrap();
+    let id = store::uid("wf");
+    st.data.flows.insert(0, store::FlowItem {
+        id: id.clone(),
+        title: if t.trim().is_empty() { "Recorded workflow".into() } else { t.trim().to_string() },
+        text: format!("Recorded {} step(s)", labels.len()),
+        status: "done".into(),
+        steps: labels,
+        workflow_steps: Some(steps_val),
+        mode: "recorded".into(),
+        created_at: store::now_ms(),
+        updated_at: store::now_ms(),
+    });
+    let _ = st.save();
+    ret_str(&mut env, &id)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeClearTimeline(_env: JNIEnv, _cls: JClass) {
+    if let Some(state) = CORE.get() {
+        let mut st = state.store.lock().unwrap();
+        st.data.timeline.clear();
+        let _ = st.save();
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeClearHistory(_env: JNIEnv, _cls: JClass) {
+    if let Some(state) = CORE.get() {
+        let mut st = state.store.lock().unwrap();
+        st.data.conversations.clear();
+        st.data.timeline.clear();
+        let _ = st.save();
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeRecordStatement(
+    mut env: JNIEnv,
+    _cls: JClass,
+    text: JString,
+    mode: JString,
+) {
+    let Some(state) = CORE.get() else { return };
+    let t = jstr(&mut env, &text);
+    let m = jstr(&mut env, &mode);
+    let clean = t.trim();
+    if clean.len() < 4 || store::looks_secret(clean) {
+        return;
+    }
+    let mut st = state.store.lock().unwrap();
+    if st.data.flows.iter().take(5).any(|f| f.text.eq_ignore_ascii_case(clean)) {
+        return;
+    }
+    st.data.flows.insert(0, store::FlowItem {
+        id: store::uid("fl"),
+        title: clean.chars().take(48).collect(),
+        text: clean.to_string(),
+        status: "open".into(),
+        steps: Vec::new(),
+        workflow_steps: None,
+        mode: if m.is_empty() { "live".into() } else { m },
+        created_at: store::now_ms(),
+        updated_at: store::now_ms(),
+    });
+    let _ = st.save();
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeTickTimers(mut env: JNIEnv, _cls: JClass) -> jstring {
+    let Some(state) = CORE.get() else { return ret_str(&mut env, "[]") };
+    let now = store::now_ms();
+    let mut done_labels = Vec::new();
+    let mut st = state.store.lock().unwrap();
+    for t in st.data.timers.iter_mut() {
+        if t.status == "running" {
+            let rem = t.ends_at - now;
+            if rem <= 0 {
+                t.remaining_ms = 0;
+                t.status = "done".into();
+                done_labels.push(t.label.clone());
+            } else {
+                t.remaining_ms = rem;
+            }
+        }
+    }
+    if !done_labels.is_empty() {
+        let _ = st.save();
+    }
+    ret_str(&mut env, &serde_json::to_string(&done_labels).unwrap_or_else(|_| "[]".into()))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeExportJson(mut env: JNIEnv, _cls: JClass) -> jstring {
+    let Some(state) = CORE.get() else { return ret_str(&mut env, "{}") };
+    let json = serde_json::to_string_pretty(&state.store.lock().unwrap().data).unwrap_or_else(|_| "{}".into());
+    ret_str(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeImportJson(mut env: JNIEnv, _cls: JClass, raw: JString) -> jboolean {
+    let Some(state) = CORE.get() else { return 0 };
+    let s = jstr(&mut env, &raw);
+    let Ok(mut parsed) = serde_json::from_str::<store::AppData>(&s) else { return 0 };
+    parsed.config.normalize(store::now_ms());
+    let mut st = state.store.lock().unwrap();
+    st.data = parsed;
+    if st.save().is_ok() { 1 } else { 0 }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeClearCooldowns(_env: JNIEnv, _cls: JClass) {
+    if let Some(state) = CORE.get() {
+        let mut st = state.store.lock().unwrap();
+        st.data.config.model_cooldowns.clear();
+        let _ = st.save();
+    }
 }
 
 #[no_mangle]
@@ -195,7 +356,7 @@ pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeStartLi
     let Some(state) = CORE.get() else { return 0 };
     let key = jstr(&mut env, &api_key);
     if key.trim().is_empty() {
-        emit_to_kotlin(state, "error", &json!({"reason":"key","message":"Add your Gemini API key on Model first."}));
+        emit_to_kotlin(state, "error", &json!({"reason":"key","message":"Add your Gemini API key in SET first."}));
         return 0;
     }
     let (cfg, sys_prompt) = {
@@ -225,6 +386,7 @@ pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeStartLi
             }
             emit_to_kotlin(core_ref, "caption", &json!({"who":who,"text":text,"segId":seg_id,"done":done}));
         }
+        LiveEvent::Thought { text } => emit_to_kotlin(core_ref, "thought", &json!({"text":text})),
         LiveEvent::Interrupted => emit_to_kotlin(core_ref, "interrupted", &json!({})),
         LiveEvent::TurnDone { busy } => {
             let snap = {
@@ -235,7 +397,6 @@ pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeStartLi
             emit_to_kotlin(core_ref, "turnDone", &json!({"busy":busy,"meter":snap}));
         }
         LiveEvent::ToolCall { id, name, args } => {
-            // Try pure Rust local tool first; otherwise dispatch straight to Kotlin OS layer.
             let local = {
                 let mut st = core_ref.store.lock().unwrap();
                 tools::execute_local(&mut st, &name, &args, VERSION)
@@ -258,9 +419,22 @@ pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeStartLi
                 emit_to_kotlin(core_ref, "deviceTool", &json!({"id":id,"name":name,"args":args}));
             }
         }
-        LiveEvent::Error { reason, message, retry_ms } => {
+        LiveEvent::Error { reason, message, model, retry_ms } => {
             *core_ref.live_tx.lock().unwrap() = None;
-            emit_to_kotlin(core_ref, "error", &json!({"reason":reason,"message":message,"retryMs":retry_ms}));
+            let mut next_model = Value::Null;
+            if reason == "quota" {
+                let mut st = core_ref.store.lock().unwrap();
+                let until = store::now_ms() + retry_ms.max(10_000);
+                st.data.config.model_cooldowns.insert(model.clone(), until);
+                if st.data.config.auto_switch_model {
+                    if let Some(m) = st.data.config.pick_healthy_model(&[model.clone()], store::now_ms()) {
+                        st.data.config.live_model = m.clone();
+                        next_model = json!(m);
+                    }
+                }
+                let _ = st.save();
+            }
+            emit_to_kotlin(core_ref, "error", &json!({"reason":reason,"message":message,"model":model,"retryMs":retry_ms,"nextModel":next_model}));
         }
         LiveEvent::Closed => {
             *core_ref.live_tx.lock().unwrap() = None;
@@ -275,7 +449,6 @@ pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeStartLi
     1
 }
 
-/// Zero-copy direct ByteBuffer mic PCM entrypoint (no Base64 JSON across JNI!).
 #[no_mangle]
 pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativePushMicPcm(
     env: JNIEnv,
@@ -311,11 +484,7 @@ pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativePushFra
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeSendLiveText(
-    mut env: JNIEnv,
-    _cls: JClass,
-    text: JString,
-) {
+pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeSendLiveText(mut env: JNIEnv, _cls: JClass, text: JString) {
     let Some(state) = CORE.get() else { return };
     let t = jstr(&mut env, &text);
     if t.trim().is_empty() {
@@ -361,10 +530,7 @@ pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeSubmitT
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeHangUp(
-    _env: JNIEnv,
-    _cls: JClass,
-) {
+pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeHangUp(_env: JNIEnv, _cls: JClass) {
     let Some(state) = CORE.get() else { return };
     if let Some(tx) = state.live_tx.lock().unwrap().take() {
         let _ = tx.send(LiveCmd::HangUp);
@@ -411,4 +577,135 @@ pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeBridgeR
     state.rt.spawn(async move {
         let _ = client.post_result(&base, &tok, &cid, ok != 0, &out).await;
     });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeBridgeStatus(
+    mut env: JNIEnv,
+    _cls: JClass,
+    base_url: JString,
+    token: JString,
+) -> jstring {
+    let Some(state) = CORE.get() else { return ret_str(&mut env, "{\"ok\":false,\"output\":\"Core not ready\"}") };
+    let base = jstr(&mut env, &base_url);
+    let tok = jstr(&mut env, &token);
+    let client = state.bridge.clone();
+    let out = match state.rt.block_on(client.get_json(&base, &tok, "/status")) {
+        Ok(v) => json!({"ok":true,"output":v.to_string()}),
+        Err(e) => json!({"ok":false,"output":e}),
+    };
+    ret_str(&mut env, &out.to_string())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeBridgeAsk(
+    mut env: JNIEnv,
+    _cls: JClass,
+    base_url: JString,
+    token: JString,
+    text: JString,
+    interrupt: jboolean,
+) -> jstring {
+    let Some(state) = CORE.get() else { return ret_str(&mut env, "{\"ok\":false,\"output\":\"Core not ready\"}") };
+    let base = jstr(&mut env, &base_url);
+    let tok = jstr(&mut env, &token);
+    let q = jstr(&mut env, &text);
+    let client = state.bridge.clone();
+    let out = match state.rt.block_on(client.ask(&base, &tok, &q, interrupt != 0)) {
+        Ok(rep) => {
+            let mut st = state.store.lock().unwrap();
+            st.log_timeline("pc", "pc_ask", &rep, true, 0);
+            let _ = st.save();
+            json!({"ok":true,"output":rep})
+        }
+        Err(e) => json!({"ok":false,"output":e}),
+    };
+    ret_str(&mut env, &out.to_string())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeBridgeMessages(
+    mut env: JNIEnv,
+    _cls: JClass,
+    base_url: JString,
+    token: JString,
+    since: jint,
+) -> jstring {
+    let Some(state) = CORE.get() else { return ret_str(&mut env, "{\"ok\":false,\"output\":\"Core not ready\"}") };
+    let base = jstr(&mut env, &base_url);
+    let tok = jstr(&mut env, &token);
+    let client = state.bridge.clone();
+    let path = format!("/messages?since={}", since.max(0));
+    let out = match state.rt.block_on(client.get_json(&base, &tok, &path)) {
+        Ok(v) => json!({"ok":true,"output":v.to_string()}),
+        Err(e) => json!({"ok":false,"output":e}),
+    };
+    ret_str(&mut env, &out.to_string())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeBridgeStop(
+    mut env: JNIEnv,
+    _cls: JClass,
+    base_url: JString,
+    token: JString,
+) -> jstring {
+    let Some(state) = CORE.get() else { return ret_str(&mut env, "{\"ok\":false,\"output\":\"Core not ready\"}") };
+    let base = jstr(&mut env, &base_url);
+    let tok = jstr(&mut env, &token);
+    let client = state.bridge.clone();
+    let out = match state.rt.block_on(client.post_json(&base, &tok, "/stop", &json!({}))) {
+        Ok(_) => json!({"ok":true,"output":"Stopped PC Jarvis task."}),
+        Err(e) => json!({"ok":false,"output":e}),
+    };
+    ret_str(&mut env, &out.to_string())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeBridgeSync(
+    mut env: JNIEnv,
+    _cls: JClass,
+    base_url: JString,
+    token: JString,
+) -> jstring {
+    let Some(state) = CORE.get() else { return ret_str(&mut env, "{\"ok\":false,\"output\":\"Core not ready\"}") };
+    let base = jstr(&mut env, &base_url);
+    let tok = jstr(&mut env, &token);
+    let client = state.bridge.clone();
+    let out = match state.rt.block_on(client.get_json(&base, &tok, "/sync")) {
+        Ok(res) => {
+            let mut added = 0usize;
+            if let Some(flows) = res.get("flows").and_then(Value::as_array) {
+                let mut st = state.store.lock().unwrap();
+                for f in flows.iter().take(40) {
+                    let text = f.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                    if text.is_empty() || store::looks_secret(text) || st.data.flows.iter().any(|x| x.text == text) {
+                        continue;
+                    }
+                    let title = f.get("title").and_then(Value::as_str).unwrap_or("").trim();
+                    st.data.flows.insert(0, store::FlowItem {
+                        id: store::uid("fl"),
+                        title: if title.is_empty() { text.chars().take(48).collect() } else { title.to_string() },
+                        text: text.to_string(),
+                        status: f.get("status").and_then(Value::as_str).unwrap_or("open").to_string(),
+                        steps: Vec::new(),
+                        workflow_steps: None,
+                        mode: "pc-sync".into(),
+                        created_at: store::now_ms(),
+                        updated_at: store::now_ms(),
+                    });
+                    added += 1;
+                }
+                if added > 0 {
+                    let _ = st.save();
+                }
+            }
+            let fc = res.get("flows").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+            let tc = res.get("timers").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+            let rc = res.get("commitments").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+            json!({"ok":true,"output":format!("Synced PC: {fc} flows ({added} new), {tc} timers, {rc} reminders.")})
+        }
+        Err(e) => json!({"ok":false,"output":e}),
+    };
+    ret_str(&mut env, &out.to_string())
 }

@@ -24,41 +24,73 @@ pub fn supports_proactive_video(model: &str) -> bool {
 
 pub fn look_label(look: &str) -> &'static str {
     match look {
-        "glayos" => "GLAYOS",
-        "ultren" => "ULTREN",
-        "sarah" => "SARAH",
-        "adrian" => "ADRIAN",
-        "rita" => "RITA",
+        "glayos" => "GlayOS",
+        "ultren" => "Ultren",
+        "sarah" => "Sarah",
+        "adrian" => "Adrian",
+        "rita" => "Rita X",
         _ => "JARVIS",
+    }
+}
+
+pub fn look_style(look: &str) -> &'static str {
+    match look {
+        "glayos" => "Wry, razor-sharp, deadpan lab AI with dry humour — still genuinely helpful and accurate.",
+        "ultren" => "Calm, strategic, coolly articulate AI — crisp, deliberate, zero fluff.",
+        "sarah" => "Warm, upbeat, encouraging friend who gets things done quickly and plainly.",
+        "adrian" => "Grounded, pragmatic teammate — steady, direct, relaxed.",
+        "rita" => "Confident, energetic, sharp-tongued companion who leads with action.",
+        _ => "Composed, unflappable British AI assistant. Crisp, calm, economical sentences with quiet warmth and occasional bone-dry understatement — effortless competence, never robotic. Skip hollow filler.",
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    #[serde(alias = "userName")]
     pub user_name: String,
     pub look: String,
+    #[serde(alias = "liveModel")]
     pub live_model: String,
+    #[serde(alias = "liveVoice")]
     pub live_voice: String,
+    #[serde(alias = "liveThinking")]
     pub live_thinking: String,
+    #[serde(alias = "speechLang")]
     pub speech_lang: String,
+    #[serde(alias = "targetLang")]
     pub target_lang: String,
+    #[serde(alias = "audioMode")]
     pub audio_mode: String, // "comm" (exact Gemini Live HW AEC) | "assistant" (MODE_NORMAL)
+    #[serde(alias = "bargeIn")]
     pub barge_in: bool,
     pub camera: bool,
     pub screen: bool,
+    #[serde(alias = "proactiveVideo")]
     pub proactive_video: bool,
+    #[serde(alias = "wakeWord")]
     pub wake_word: bool,
+    #[serde(alias = "backgroundWake")]
     pub background_wake: bool,
+    #[serde(alias = "wakeName")]
     pub wake_name: String,
+    #[serde(alias = "noiseGate")]
     pub noise_gate: u8,
+    #[serde(alias = "keepAwake")]
     pub keep_awake: bool,
+    #[serde(alias = "rememberKey")]
     pub remember_key: bool,
+    #[serde(alias = "privacyEnabled")]
     pub privacy_enabled: bool,
+    #[serde(alias = "privacyExtra")]
     pub privacy_extra: Vec<String>,
+    #[serde(alias = "batterySaver")]
     pub battery_saver: bool,
+    #[serde(alias = "autoSwitchModel")]
     pub auto_switch_model: bool,
+    #[serde(alias = "modelCooldowns")]
     pub model_cooldowns: BTreeMap<String, i64>,
+    #[serde(alias = "pcBridgeUrl")]
     pub pc_bridge_url: String,
 }
 
@@ -123,5 +155,21 @@ impl Config {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_legacy_capacitor_camelcase_config() {
+        let raw = r#"{"userName":"Test","liveModel":"gemini-live-1","pcBridgeUrl":"https://example.ts.net/jarvis","audioMode":"assistant","autoSwitchModel":false}"#;
+        let cfg: Config = serde_json::from_str(raw).unwrap();
+        assert_eq!(cfg.user_name, "Test");
+        assert_eq!(cfg.live_model, "gemini-live-1");
+        assert_eq!(cfg.pc_bridge_url, "https://example.ts.net/jarvis");
+        assert_eq!(cfg.audio_mode, "assistant");
+        assert!(!cfg.auto_switch_model);
     }
 }

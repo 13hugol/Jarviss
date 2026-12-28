@@ -1,7 +1,7 @@
 use crate::config::{LIVE_MODELS, LOOKS};
 use crate::store::{
     looks_secret, now_ms, uid, CommitmentItem, FactItem, FlowItem, MomentItem, NoteItem,
-    SnippetItem, Store, TimerItem,
+    SnippetItem, Store, TimerItem, UndoEntry,
 };
 use serde_json::{json, Value};
 
@@ -112,13 +112,28 @@ pub fn execute_local(store: &mut Store, name: &str, args: &Value, version: &str)
                     let _ = store.save();
                     Ok(format!("Timer set ({id}): {label} for {}.", Store::format_remaining(ms)))
                 }
-                "pause" | "resume" | "cancel" => {
+                "pause" | "resume" | "cancel" | "extend" => {
                     let id = str_arg("id");
                     if let Some(pos) = store.data.timers.iter().position(|t| t.id == id || t.label.eq_ignore_ascii_case(&id)) {
                         if act == "cancel" {
                             store.data.timers.remove(pos);
                             let _ = store.save();
                             Ok("Timer cancelled.".into())
+                        } else if act == "extend" {
+                            let add = Store::parse_duration_ms(&str_arg("duration")).unwrap_or(60_000);
+                            let t = &mut store.data.timers[pos];
+                            if t.status == "running" {
+                                t.ends_at += add;
+                                t.remaining_ms = (t.ends_at - now_ms()).max(0);
+                            } else {
+                                t.remaining_ms += add;
+                                t.ends_at = now_ms() + t.remaining_ms;
+                            }
+                            t.duration_ms += add;
+                            let label = t.label.clone();
+                            let rem = Store::format_remaining(t.remaining_ms);
+                            let _ = store.save();
+                            Ok(format!("Extended {label} ({rem})."))
                         } else {
                             let t = &mut store.data.timers[pos];
                             if act == "pause" {
@@ -207,6 +222,22 @@ pub fn execute_local(store: &mut Store, name: &str, args: &Value, version: &str)
                         Err("Flow not found.".into())
                     }
                 }
+                "remove" => {
+                    let id = str_arg("id");
+                    if let Some(pos) = store.data.flows.iter().position(|f| f.id == id) {
+                        let removed = store.data.flows.remove(pos);
+                        if let Ok(prev) = serde_json::to_string(&removed) {
+                            store.data.undo.insert(0, UndoEntry {
+                                id: uid("un"), kind: "flow_delete".into(), label: format!("Delete flow \"{}\"", removed.title), prev, at: now_ms(),
+                            });
+                            store.data.undo.truncate(25);
+                        }
+                        let _ = store.save();
+                        Ok(format!("Deleted flow \"{}\".", removed.title))
+                    } else {
+                        Err("Flow not found.".into())
+                    }
+                }
                 _ => {
                     let list: Vec<String> = store.data.flows.iter().take(20)
                         .map(|f| format!("[{}] ({}) {}", f.id, f.status, f.title))
@@ -258,6 +289,13 @@ pub fn execute_local(store: &mut Store, name: &str, args: &Value, version: &str)
                         Ok(format!("Updated reminder [{id}] ({s_out})."))
                     } else { Err("Reminder not found.".into()) }
                 }
+                "remove_reminder" => {
+                    let id = str_arg("id");
+                    let before = store.data.commitments.len();
+                    store.data.commitments.retain(|c| c.id != id);
+                    let _ = store.save();
+                    Ok(if store.data.commitments.len() < before { "Deleted reminder." } else { "Reminder not found." }.into())
+                }
                 "snooze" => {
                     let id = str_arg("id");
                     let mins = args.get("minutes").and_then(Value::as_i64).unwrap_or(15).clamp(1, 1440);
@@ -293,10 +331,19 @@ pub fn execute_local(store: &mut Store, name: &str, args: &Value, version: &str)
                 }
                 "delete" => {
                     let id = str_arg("id");
-                    let before = store.data.snippets.len();
-                    store.data.snippets.retain(|s| s.id != id);
-                    let _ = store.save();
-                    Ok(if store.data.snippets.len() < before { "Deleted snippet." } else { "Snippet not found." }.into())
+                    if let Some(pos) = store.data.snippets.iter().position(|s| s.id == id) {
+                        let removed = store.data.snippets.remove(pos);
+                        if let Ok(prev) = serde_json::to_string(&removed) {
+                            store.data.undo.insert(0, UndoEntry {
+                                id: uid("un"), kind: "snippet_delete".into(), label: format!("Delete snippet \"{}\"", removed.title), prev, at: now_ms(),
+                            });
+                            store.data.undo.truncate(25);
+                        }
+                        let _ = store.save();
+                        Ok("Deleted snippet.".into())
+                    } else {
+                        Err("Snippet not found.".into())
+                    }
                 }
                 "get" => {
                     let q = str_arg("id").to_lowercase();
@@ -356,18 +403,50 @@ pub fn execute_local(store: &mut Store, name: &str, args: &Value, version: &str)
                     let title = str_arg("title");
                     let body = str_arg("body");
                     if looks_secret(&body) { return Some(Err("Refused to store secrets in notes.".into())); }
-                    if let Some(n) = store.data.notes.iter_mut().find(|n| n.title.eq_ignore_ascii_case(&title)) {
+                    let id_arg = str_arg("id");
+                    let tags: Vec<String> = str_arg("tags").split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
+                    let found_pos = if !id_arg.is_empty() {
+                        store.data.notes.iter().position(|n| n.id == id_arg)
+                    } else {
+                        store.data.notes.iter().position(|n| n.title.eq_ignore_ascii_case(&title))
+                    };
+                    if let Some(pos) = found_pos {
+                        if let Ok(prev) = serde_json::to_string(&store.data.notes[pos]) {
+                            let lbl = format!("Edit note \"{}\"", store.data.notes[pos].title);
+                            store.data.undo.insert(0, UndoEntry { id: uid("un"), kind: "note_save".into(), label: lbl, prev, at: now_ms() });
+                            store.data.undo.truncate(25);
+                        }
+                        let n = &mut store.data.notes[pos];
+                        if !title.is_empty() { n.title = title.clone(); }
                         n.body = body;
+                        if !tags.is_empty() { n.tags = tags; }
                         n.updated_at = now_ms();
                         let id = n.id.clone();
+                        let out_t = n.title.clone();
                         let _ = store.save();
-                        Ok(format!("Updated note \"{title}\" [{id}]."))
+                        Ok(format!("Updated note \"{out_t}\" [{id}]."))
                     } else {
-                        let n = NoteItem { id: uid("nt"), title: title.clone(), body, tags: Vec::new(), updated_at: now_ms() };
+                        let n = NoteItem { id: uid("nt"), title: title.clone(), body, tags, updated_at: now_ms() };
                         let id = n.id.clone();
                         store.data.notes.insert(0, n);
                         let _ = store.save();
                         Ok(format!("Saved note \"{title}\" [{id}]."))
+                    }
+                }
+                "delete" => {
+                    let id = str_arg("id");
+                    if let Some(pos) = store.data.notes.iter().position(|n| n.id == id) {
+                        let removed = store.data.notes.remove(pos);
+                        if let Ok(prev) = serde_json::to_string(&removed) {
+                            store.data.undo.insert(0, UndoEntry {
+                                id: uid("un"), kind: "note_delete".into(), label: format!("Delete note \"{}\"", removed.title), prev, at: now_ms(),
+                            });
+                            store.data.undo.truncate(25);
+                        }
+                        let _ = store.save();
+                        Ok(format!("Deleted note \"{}\".", removed.title))
+                    } else {
+                        Err("Note not found.".into())
                     }
                 }
                 "read" => {
@@ -388,6 +467,42 @@ pub fn execute_local(store: &mut Store, name: &str, args: &Value, version: &str)
                     let list: Vec<String> = store.data.notes.iter().map(|n| format!("[{}] {}", n.id, n.title)).collect();
                     Ok(if list.is_empty() { "No notes yet.".into() } else { list.join("\n") })
                 }
+            }
+        }
+        "undo" => {
+            if store.data.undo.is_empty() {
+                Ok("Nothing to undo yet.".into())
+            } else {
+                let entry = store.data.undo.remove(0);
+                match entry.kind.as_str() {
+                    "flow_delete" => {
+                        if let Ok(item) = serde_json::from_str::<FlowItem>(&entry.prev) {
+                            store.data.flows.insert(0, item);
+                        }
+                    }
+                    "snippet_delete" => {
+                        if let Ok(item) = serde_json::from_str::<SnippetItem>(&entry.prev) {
+                            store.data.snippets.insert(0, item);
+                        }
+                    }
+                    "note_delete" => {
+                        if let Ok(item) = serde_json::from_str::<NoteItem>(&entry.prev) {
+                            store.data.notes.insert(0, item);
+                        }
+                    }
+                    "note_save" => {
+                        if let Ok(item) = serde_json::from_str::<NoteItem>(&entry.prev) {
+                            if let Some(pos) = store.data.notes.iter().position(|n| n.id == item.id) {
+                                store.data.notes[pos] = item;
+                            } else {
+                                store.data.notes.insert(0, item);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                let _ = store.save();
+                Ok(format!("Undid: {}.", entry.label))
             }
         }
         "self" => {

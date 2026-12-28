@@ -87,6 +87,9 @@ class JarvisAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
+        if (WorkflowRecorder.isRecording) {
+            WorkflowRecorder.onEvent(event, packageName)
+        }
         when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
                 val p = event.packageName?.toString().orEmpty()
@@ -441,7 +444,7 @@ class JarvisAccessibilityService : AccessibilityService() {
                 val label = if (clickable) hoistedLabel(n) else directLabel(n).orEmpty()
                 val hint = hintOf(n)
                 val viewId = n.viewIdResourceName.orEmpty()
-                val score = JarvisLogic.matchScore(query, label, hint, viewId, role, wantedRole)
+                val score = JarvisCoreBridge.matchScore(query, label, hint, viewId, role, wantedRole.orEmpty())
                 if (score > 0 && (!preferClickable || clickable || label.isNotEmpty())) {
                     val adjScore = score + if (preferClickable && clickable) 10 else 0
                     if (candidates.size < 24 || adjScore > (candidates.minOfOrNull { it.score } ?: 0)) {

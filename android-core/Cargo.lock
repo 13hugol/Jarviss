@@ -490,6 +490,7 @@ dependencies = [
  "futures-util",
  "jni",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",

@@ -56,6 +56,7 @@ class JarvisAudioEngine(
         private set
     @Volatile var hwAecActive: Boolean = false
         private set
+    @Volatile var micMuted: Boolean = false
 
     private var track: AudioTrack? = null
     private var trackRate = 0
@@ -251,7 +252,7 @@ class JarvisAudioEngine(
                         if (prev != headsetConnected) applySystemMode(true)
                     }
                     val speaking = !queue.isEmpty() || (SystemClock.uptimeMillis() - lastWriteAt) < 300L
-                    val muteFallback = speaking && !headsetConnected && !useComm
+                    val muteFallback = micMuted || (speaking && !headsetConnected && !useComm)
                     directMic.clear()
                     var sumSq = 0.0
                     for (i in 0 until FRAME_SAMPLES) {

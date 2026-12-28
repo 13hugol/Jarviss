@@ -2,6 +2,7 @@ package com.hugol.jarvisphone
 
 import android.app.ActivityManager
 import android.app.AppOpsManager
+import android.app.usage.UsageStatsManager
 import android.bluetooth.BluetoothManager
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -9,6 +10,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.hardware.Sensor
+import android.hardware.SensorManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
@@ -112,6 +115,10 @@ class DeviceHands(private val ctx: Context) {
         "overlay" -> overlayControl(a.optString("action", "status"))
         "current_app" -> needAcc().currentAppInfo().let { "${it["appLabel"]} (${it["packageName"]})" }
         "device_info" -> deviceInfo().toString()
+        "usage_stats" -> usageStats(a.optInt("hours", 24))
+        "sensors" -> sensorsSnapshot()
+        "press_enter" -> if (needAcc().pressEnter()) "Pressed Enter." else error("IME enter unavailable.")
+        "clear_text" -> needAcc().typeSmart("", a.optString("target").ifEmpty { null }, null, true, false).let { if (it.ok) "Cleared field." else error(it.detail) }
         "notify", "toast" -> {
             val txt = listOf(a.optString("title"), a.optString("message").ifEmpty { a.optString("text") }).filter { it.isNotBlank() }.joinToString(": ").ifEmpty { "Message from PC Jarvis" }
             JarvisOverlayService.update("listening", txt)
@@ -158,6 +165,8 @@ class DeviceHands(private val ctx: Context) {
             if (needAcc().swipeRelative(x1, y1, x2, y2, a.optLong("durationMs", 300L))) "Swiped." else error("Swipe failed.")
         }
         "key" -> if (needAcc().global(a.optString("key"))) "Executed." else error("Key failed.")
+        "press_enter" -> if (needAcc().pressEnter()) "Pressed Enter." else error("IME enter unavailable.")
+        "clear_text" -> needAcc().typeSmart("", a.optString("target").ifEmpty { null }, null, true, false).let { if (it.ok) "Cleared field." else error(it.detail) }
         "wait_for" -> if (needAcc().waitForText(a.optString("text"), a.optBoolean("gone", false), a.optLong("timeoutMs", 6000L))) "Verified." else error("Timed out.")
         "list_apps" -> listApps()
         "current_app" -> needAcc().currentAppInfo().let { "${it["appLabel"]} (${it["packageName"]})" }
@@ -175,6 +184,8 @@ class DeviceHands(private val ctx: Context) {
         "clipboard_set" -> { setClipboard(a.optString("text")); "Copied." }
         "notifications" -> notifications()
         "device_info" -> deviceInfo().toString()
+        "usage_stats" -> usageStats(a.optInt("hours", 24))
+        "sensors" -> sensorsSnapshot()
         "dumpsys" -> dumpsys(a.optString("service", "battery"))
         "routine" -> runRoutine(a.optString("name", "focus"))
         else -> error("Unknown phone_system action")
@@ -198,13 +209,40 @@ class DeviceHands(private val ctx: Context) {
     private fun execPcBridge(a: JSONObject): String {
         val base = JarvisCoreBridge.snapshot().optJSONObject("config")?.optString("pc_bridge_url", "").orEmpty().trim()
         val tok = SecretStore.get(ctx, "pc_bridge_token").trim()
-        if (base.isEmpty() || tok.isEmpty()) error("Set PC Bridge URL & token in Abilities first.")
-        return "Bridge configured ($base) — action ${a.optString("action")} queued."
+        if (base.isEmpty() || tok.isEmpty()) error("Set PC Bridge URL & token in Controls first.")
+        val res = when (a.optString("action").lowercase()) {
+            "status" -> JarvisCoreBridge.bridgeStatus(base, tok)
+            "ask" -> JarvisCoreBridge.bridgeAsk(base, tok, a.optString("text"), a.optBoolean("interrupt", false))
+            "messages" -> JarvisCoreBridge.bridgeMessages(base, tok, a.optInt("since", 0))
+            "stop" -> JarvisCoreBridge.bridgeStop(base, tok)
+            "sync_flows", "sync" -> JarvisCoreBridge.bridgeSync(base, tok)
+            else -> error("Unknown pc_bridge action")
+        }
+        val out = res.optString("output")
+        return if (res.optBoolean("ok")) out else error(out.ifEmpty { "PC bridge failed" })
     }
 
-    private fun runWorkflow(args: JSONObject): String {
+    fun runWorkflow(args: JSONObject): String {
         val s = needAcc()
-        val steps = args.optJSONArray("steps") ?: error("phone_workflow needs steps array")
+        val savedName = args.optString("saved").trim()
+        val steps: JSONArray = if (savedName.isNotEmpty() && !args.has("steps")) {
+            val flows = JarvisCoreBridge.snapshot().optJSONArray("flows") ?: JSONArray()
+            var hit: JSONArray? = null
+            for (i in 0 until flows.length()) {
+                val f = flows.optJSONObject(i) ?: continue
+                if (f.optString("title").contains(savedName, true) || f.optString("id") == savedName) {
+                    val ws = f.optJSONArray("workflow_steps")
+                    if (ws != null && ws.length() > 0) { hit = ws; break }
+                }
+            }
+            hit ?: error("No saved workflow matching \"$savedName\".")
+        } else {
+            args.optJSONArray("steps") ?: error("phone_workflow needs steps array")
+        }
+        val saveAs = args.optString("saveAs").trim()
+        if (saveAs.isNotEmpty() && steps.length() > 0) {
+            JarvisCoreBridge.saveWorkflow(saveAs, steps)
+        }
         val max = minOf(steps.length(), 25)
         val stopOnError = args.optBoolean("stopOnError", true)
         val log = StringBuilder()
@@ -291,7 +329,7 @@ class DeviceHands(private val ctx: Context) {
         return if (isTimer) "Timer set ($label)." else "Alarm set for %02d:%02d (%s).".format(a.optInt("hour", 8).coerceIn(0, 23), (if (a.has("minute")) a.optInt("minute") else a.optInt("minutes", 0)).coerceIn(0, 59), label)
     }
 
-    private fun setTorch(want: Boolean?): String {
+    fun setTorch(want: Boolean?): String {
         val cm = ctx.getSystemService(CameraManager::class.java) ?: error("No camera service")
         val id = cm.cameraIdList.firstOrNull { cm.getCameraCharacteristics(it).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true } ?: error("No flash")
         val next = want ?: !torchOn
@@ -307,7 +345,7 @@ class DeviceHands(private val ctx: Context) {
         return "Battery $pct%${if (chg) ", charging" else ""}."
     }
 
-    private fun volume(a: JSONObject): String {
+    fun volume(a: JSONObject): String {
         val am = ctx.getSystemService(AudioManager::class.java) ?: error("No AudioManager")
         val act = a.optString("subAction").ifEmpty { a.optString("action", "get") }.lowercase()
         val stream = when (a.optString("stream").lowercase()) {
@@ -329,7 +367,7 @@ class DeviceHands(private val ctx: Context) {
         return "Volume $pct%"
     }
 
-    private fun brightness(a: JSONObject): String {
+    fun brightness(a: JSONObject): String {
         if (a.optString("subAction").ifEmpty { a.optString("action", "get") } == "set") {
             if (!Settings.System.canWrite(ctx)) error("Grant Write Settings in Abilities first.")
             val raw = ((a.optInt("value", 50).coerceIn(1, 100) / 100.0) * 255).toInt().coerceIn(1, 255)
@@ -420,7 +458,9 @@ class DeviceHands(private val ctx: Context) {
         return "Opened Share sheet."
     }
 
-    private fun runRoutine(name: String): String = when (name.lowercase()) {
+    fun isTorchOn(): Boolean = torchOn
+
+    fun runRoutine(name: String): String = when (name.lowercase()) {
         "focus" -> { runCatching { volume(JSONObject().put("action", "ringer").put("mode", "vibrate")) }; runCatching { brightness(JSONObject().put("action", "set").put("value", 35)) }; "Focus routine applied." }
         "night" -> { runCatching { volume(JSONObject().put("action", "ringer").put("mode", "silent")) }; runCatching { brightness(JSONObject().put("action", "set").put("value", 12)) }; runCatching { setTorch(false) }; "Night routine applied." }
         "ready" -> { runCatching { volume(JSONObject().put("action", "ringer").put("mode", "normal")) }; runCatching { brightness(JSONObject().put("action", "set").put("value", 80)) }; runCatching { overlayControl("show") }; "Ready routine applied." }
@@ -428,7 +468,7 @@ class DeviceHands(private val ctx: Context) {
         else -> error("Unknown routine: $name")
     }
 
-    private fun overlayControl(action: String): String = when (action) {
+    fun overlayControl(action: String): String = when (action) {
         "show" -> {
             if (!Settings.canDrawOverlays(ctx)) error("Allow Display over other apps first.")
             ContextCompat.startForegroundService(ctx, Intent(ctx, JarvisOverlayService::class.java).setAction(JarvisOverlayService.ACTION_START))
@@ -438,23 +478,95 @@ class DeviceHands(private val ctx: Context) {
         else -> "Overlay active=${JarvisOverlayService.isRunning}, permitted=${Settings.canDrawOverlays(ctx)}"
     }
 
+    fun currentVolumeInfo(): Pair<Int, String> {
+        val am = ctx.getSystemService(AudioManager::class.java) ?: return 50 to "normal"
+        val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+        val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        val ringer = when (am.ringerMode) {
+            AudioManager.RINGER_MODE_SILENT -> "silent"
+            AudioManager.RINGER_MODE_VIBRATE -> "vibrate"
+            else -> "normal"
+        }
+        return ((cur * 100) / max) to ringer
+    }
+
+    fun currentBrightnessPct(): Int {
+        val cur = runCatching { Settings.System.getInt(ctx.contentResolver, Settings.System.SCREEN_BRIGHTNESS) }.getOrDefault(-1)
+        return if (cur >= 0) ((cur / 255.0) * 100).toInt() else -1
+    }
+
+    fun adbGrantCommands(): String = buildString {
+        appendLine("adb shell pm grant ${ctx.packageName} android.permission.WRITE_SECURE_SETTINGS")
+        appendLine("adb shell pm grant ${ctx.packageName} android.permission.DUMP")
+        append("adb shell appops set ${ctx.packageName} GET_USAGE_STATS allow")
+    }
+
+    private fun usageStats(hoursRaw: Int): String {
+        if (!hasUsageStats()) error("Usage Access is off. Grant it in Controls → Usage Access.")
+        val hours = hoursRaw.coerceIn(1, 168)
+        val usm = ctx.getSystemService(UsageStatsManager::class.java) ?: error("UsageStatsManager unavailable")
+        val end = System.currentTimeMillis()
+        val stats = usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, end - hours * 3_600_000L, end) ?: emptyList()
+        val pm = ctx.packageManager
+        val grouped = mutableMapOf<String, Long>()
+        for (u in stats) if (u.totalTimeInForeground > 0) grouped[u.packageName] = (grouped[u.packageName] ?: 0L) + u.totalTimeInForeground
+        if (grouped.isEmpty()) return "No app usage recorded in last ${hours}h."
+        return grouped.entries.sortedByDescending { it.value }.take(12).joinToString("\n") { (pkg, ms) ->
+            val lbl = runCatching { pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString() }.getOrDefault(pkg)
+            "$lbl: ${ms / 60_000L}m"
+        }
+    }
+
+    private fun sensorsSnapshot(): String {
+        val sm = ctx.getSystemService(SensorManager::class.java) ?: error("SensorManager unavailable")
+        val list = sm.getSensorList(Sensor.TYPE_ALL) ?: emptyList()
+        return "${list.size} sensors: " + list.take(15).joinToString(", ") { it.name }
+    }
+
     fun deviceInfo(): JSONObject {
         val am = ctx.getSystemService(ActivityManager::class.java)
         val mi = ActivityManager.MemoryInfo(); am?.getMemoryInfo(mi)
         val st = StatFs(Environment.getDataDirectory().path)
+        val totalGb = Math.round((st.totalBytes / 1_073_741_824.0) * 10) / 10.0
+        val freeGb = Math.round((st.availableBytes / 1_073_741_824.0) * 10) / 10.0
+        val usedGb = Math.round((totalGb - freeGb).coerceAtLeast(0.0) * 10) / 10.0
+        val dm = ctx.resources.displayMetrics
+        val devOpts = runCatching { Settings.Global.getInt(ctx.contentResolver, Settings.Global.DEVELOPMENT_SETTINGS_ENABLED, 0) == 1 }.getOrDefault(false)
+        val usbDebug = runCatching { Settings.Global.getInt(ctx.contentResolver, Settings.Global.ADB_ENABLED, 0) == 1 }.getOrDefault(false)
+        val wifiDebug = runCatching { Settings.Global.getInt(ctx.contentResolver, "adb_wifi_enabled", 0) == 1 }.getOrDefault(false)
+        val net = runCatching {
+            val cm = ctx.getSystemService(ConnectivityManager::class.java)
+            val caps = cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+            when { caps == null -> "none"; caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"; caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"; caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "vpn"; else -> "other" }
+        }.getOrDefault("unknown")
+        val bt = runCatching { ctx.getSystemService(BluetoothManager::class.java)?.adapter?.isEnabled == true }.getOrDefault(false)
         return JSONObject()
             .put("model", "${Build.MANUFACTURER} ${Build.MODEL}")
             .put("android", Build.VERSION.RELEASE)
+            .put("sdk", Build.VERSION.SDK_INT)
+            .put("securityPatch", Build.VERSION.SECURITY_PATCH)
+            .put("screen", "${dm.widthPixels}x${dm.heightPixels} @${dm.densityDpi}dpi")
+            .put("uptimeMin", (SystemClock.elapsedRealtime() / 60_000L).toInt())
+            .put("ramTotalMb", mi.totalMem / 1_048_576L)
             .put("ramAvailMb", mi.availMem / 1_048_576L)
-            .put("storageFreeGb", Math.round((st.availableBytes / 1_073_741_824.0) * 10) / 10.0)
+            .put("storageTotalGb", totalGb)
+            .put("storageUsedGb", usedGb)
+            .put("storageFreeGb", freeGb)
+            .put("net", net)
+            .put("bluetooth", bt)
+            .put("devOptions", devOpts)
+            .put("usbDebug", usbDebug)
+            .put("wifiDebug", wifiDebug)
             .put("accessibility", JarvisAccessibilityService.instance != null)
             .put("overlay", Settings.canDrawOverlays(ctx))
+            .put("overlayRunning", JarvisOverlayService.isRunning)
             .put("notifications", JarvisNotificationListener.instance != null)
             .put("writeSettings", Settings.System.canWrite(ctx))
             .put("writeSecure", ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED)
             .put("dump", ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.DUMP) == PackageManager.PERMISSION_GRANTED)
             .put("usageStats", hasUsageStats())
             .put("bridgeRunning", JarvisBridgeService.isRunning)
+            .put("adbCommands", adbGrantCommands())
     }
 
     private fun hasUsageStats(): Boolean {

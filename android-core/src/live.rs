@@ -8,10 +8,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 pub const IN_RATE: u32 = 16_000;
 pub const OUT_RATE: u32 = 24_000;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub enum LiveCmd {
     Audio(Vec<u8>),
@@ -27,10 +30,11 @@ pub enum LiveEvent {
     Connected { model: String },
     Audio { pcm: Vec<u8>, rate: u32 },
     Caption { who: String, text: String, seg_id: Option<String>, done: bool },
+    Thought { text: String },
     Interrupted,
     TurnDone { busy: bool },
     ToolCall { id: String, name: String, args: Value },
-    Error { reason: String, message: String, retry_ms: i64 },
+    Error { reason: String, message: String, model: String, retry_ms: i64 },
     Closed,
 }
 
@@ -86,7 +90,7 @@ pub fn parse_retry_after_ms(text: &str) -> i64 {
 
 fn classify_error(msg: &str) -> &'static str {
     let low = msg.to_lowercase();
-    if low.contains("api_key") || low.contains("api key") || low.contains("401") || low.contains("403") || low.contains("permission_denied") {
+    if low.contains("api_key") || low.contains("api key") || low.contains("401") || low.contains("403") || low.contains("permission_denied") || low.contains("unauthenticated") {
         "key"
     } else if low.contains("quota") || low.contains("resource_exhausted") || low.contains("rate limit") || low.contains("429") {
         "quota"
@@ -171,6 +175,15 @@ pub fn build_interactions_create(cfg: &Config, system_prompt: &str) -> Value {
     })
 }
 
+pub fn interactions_ws_url(auth_token: Option<&str>) -> String {
+    match auth_token {
+        Some(t) if t.starts_with("auth_tokens/") => {
+            format!("wss://generativelanguage.googleapis.com/v1beta/interactions/live?auth_token={t}")
+        }
+        _ => "wss://generativelanguage.googleapis.com/v1beta/interactions/live".to_string(),
+    }
+}
+
 pub async fn run_live_session(
     api_key: String,
     cfg: Config,
@@ -179,7 +192,7 @@ pub async fn run_live_session(
     emit: Arc<dyn Fn(LiveEvent) + Send + Sync>,
 ) {
     let model = cfg.live_model.clone();
-    emit(LiveEvent::Status { state: "thinking", text: "Connecting…".into() });
+    emit(LiveEvent::Status { state: "thinking", text: format!("Connecting ({model})…") });
     if is_interactions_model(&model) {
         run_interactions(api_key, cfg, system_prompt, &mut cmd_rx, emit).await;
     } else {
@@ -199,25 +212,41 @@ async fn run_bidi(
         "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key={}",
         api_key.trim()
     );
-    let (ws, _) = match connect_async(&url).await {
-        Ok(ok) => ok,
-        Err(e) => {
-            let msg = e.to_string();
-            emit(LiveEvent::Error { reason: classify_error(&msg).into(), message: msg.clone(), retry_ms: parse_retry_after_ms(&msg) });
+    let conn = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(&url)).await;
+    let (ws, _) = match conn {
+        Ok(Ok(ok)) => ok,
+        Ok(Err(e)) => {
+            let msg = format!("WebSocket connect failed: {e}");
+            emit(LiveEvent::Error { reason: classify_error(&msg).into(), message: msg.clone(), model, retry_ms: parse_retry_after_ms(&msg) });
+            return;
+        }
+        Err(_) => {
+            emit(LiveEvent::Error { reason: "network".into(), message: "Timed out connecting to Gemini Live (15s).".into(), model, retry_ms: 0 });
             return;
         }
     };
     let (mut sink, mut stream) = ws.split();
     let setup = build_bidi_setup(&cfg, &system_prompt);
     if let Err(e) = sink.send(Message::Text(setup.to_string().into())).await {
-        emit(LiveEvent::Error { reason: "network".into(), message: e.to_string(), retry_ms: 0 });
+        emit(LiveEvent::Error { reason: "network".into(), message: format!("Setup send failed: {e}"), model, retry_ms: 0 });
         return;
     }
-    emit(LiveEvent::Connected { model: model.clone() });
+
+    // Per @google/genai docs, wait for `setupComplete` BEFORE streaming realtimeInput PCM.
+    let mut setup_ready = false;
+    let setup_deadline = tokio::time::sleep(CONNECT_TIMEOUT);
+    tokio::pin!(setup_deadline);
+    let mut pending_texts: Vec<String> = Vec::new();
+    let mut cancelled_ids: HashSet<String> = HashSet::new();
     let sched_ok = supports_proactive_video(&model) && cfg.live_thinking == "minimal";
 
     loop {
         tokio::select! {
+            _ = &mut setup_deadline, if !setup_ready => {
+                let _ = sink.close().await;
+                emit(LiveEvent::Error { reason: "network".into(), message: "Gemini Live setup timed out (no setupComplete).".into(), model, retry_ms: 0 });
+                return;
+            }
             maybe_cmd = cmd_rx.recv() => {
                 match maybe_cmd {
                     None | Some(LiveCmd::HangUp) => {
@@ -226,6 +255,7 @@ async fn run_bidi(
                         return;
                     }
                     Some(LiveCmd::Audio(pcm)) => {
+                        if !setup_ready { continue; }
                         let msg = json!({
                             "realtimeInput": {
                                 "audio": { "data": B64.encode(&pcm), "mimeType": format!("audio/pcm;rate={IN_RATE}") }
@@ -237,12 +267,14 @@ async fn run_bidi(
                         }
                     }
                     Some(LiveCmd::VideoJpeg(jpg)) => {
+                        if !setup_ready { continue; }
                         let msg = json!({
                             "realtimeInput": { "video": { "data": B64.encode(&jpg), "mimeType": "image/jpeg" } }
                         });
                         let _ = sink.send(Message::Text(msg.to_string().into())).await;
                     }
                     Some(LiveCmd::Text(text)) => {
+                        if !setup_ready { pending_texts.push(text); continue; }
                         let msg = json!({
                             "clientContent": {
                                 "turns": [{ "role": "user", "parts": [{ "text": text }] }],
@@ -252,6 +284,7 @@ async fn run_bidi(
                         let _ = sink.send(Message::Text(msg.to_string().into())).await;
                     }
                     Some(LiveCmd::ToolResult { id, name, is_error: _, output }) => {
+                        if cancelled_ids.remove(&id) { continue; }
                         let mut fr = json!({ "id": id, "name": name, "response": { "output": output } });
                         if sched_ok {
                             fr["scheduling"] = json!(if crate::tools::is_urgent_tool(&name) { "INTERRUPT" } else { "WHEN_IDLE" });
@@ -265,23 +298,45 @@ async fn run_bidi(
                 match maybe_msg {
                     Some(Ok(Message::Text(txt))) => {
                         if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                            handle_bidi_json(&v, &emit);
+                            if !setup_ready && v.get("setupComplete").is_some() {
+                                setup_ready = true;
+                                emit(LiveEvent::Connected { model: model.clone() });
+                                for t in pending_texts.drain(..) {
+                                    let msg = json!({
+                                        "clientContent": { "turns": [{ "role": "user", "parts": [{ "text": t }] }], "turnComplete": true }
+                                    });
+                                    let _ = sink.send(Message::Text(msg.to_string().into())).await;
+                                }
+                                continue;
+                            }
+                            handle_bidi_json(&v, &mut cancelled_ids, &emit);
                         }
                     }
                     Some(Ok(Message::Binary(bin))) => {
                         if let Ok(v) = serde_json::from_slice::<Value>(&bin) {
-                            handle_bidi_json(&v, &emit);
+                            if !setup_ready && v.get("setupComplete").is_some() {
+                                setup_ready = true;
+                                emit(LiveEvent::Connected { model: model.clone() });
+                                for t in pending_texts.drain(..) {
+                                    let msg = json!({
+                                        "clientContent": { "turns": [{ "role": "user", "parts": [{ "text": t }] }], "turnComplete": true }
+                                    });
+                                    let _ = sink.send(Message::Text(msg.to_string().into())).await;
+                                }
+                                continue;
+                            }
+                            handle_bidi_json(&v, &mut cancelled_ids, &emit);
                         }
                     }
                     Some(Ok(Message::Close(frame))) => {
-                        let msg = frame.map(|f| f.reason.to_string()).unwrap_or_else(|| "Call ended.".into());
+                        let msg = frame.map(|f| format!("{} ({})", f.reason, f.code)).unwrap_or_else(|| "Call ended.".into());
                         let reason = classify_error(&msg);
-                        emit(LiveEvent::Error { reason: reason.into(), message: msg.clone(), retry_ms: parse_retry_after_ms(&msg) });
+                        emit(LiveEvent::Error { reason: reason.into(), message: msg.clone(), model, retry_ms: parse_retry_after_ms(&msg) });
                         return;
                     }
                     Some(Err(e)) => {
                         let msg = e.to_string();
-                        emit(LiveEvent::Error { reason: classify_error(&msg).into(), message: msg.clone(), retry_ms: parse_retry_after_ms(&msg) });
+                        emit(LiveEvent::Error { reason: classify_error(&msg).into(), message: msg.clone(), model, retry_ms: parse_retry_after_ms(&msg) });
                         return;
                     }
                     None => { emit(LiveEvent::Closed); return; }
@@ -292,7 +347,14 @@ async fn run_bidi(
     }
 }
 
-fn handle_bidi_json(v: &Value, emit: &Arc<dyn Fn(LiveEvent) + Send + Sync>) {
+fn handle_bidi_json(v: &Value, cancelled: &mut HashSet<String>, emit: &Arc<dyn Fn(LiveEvent) + Send + Sync>) {
+    if let Some(ids) = v.pointer("/toolCallCancellation/ids").and_then(Value::as_array) {
+        for id in ids {
+            if let Some(s) = id.as_str() {
+                cancelled.insert(s.to_string());
+            }
+        }
+    }
     if let Some(calls) = v.pointer("/toolCall/functionCalls").and_then(Value::as_array) {
         for fc in calls {
             let id = fc.get("id").and_then(Value::as_str).unwrap_or("call").to_string();
@@ -307,6 +369,9 @@ fn handle_bidi_json(v: &Value, emit: &Arc<dyn Fn(LiveEvent) + Send + Sync>) {
         if c.get("interrupted").and_then(Value::as_bool) == Some(true) {
             emit(LiveEvent::Interrupted);
         }
+        if let Some(t) = c.pointer("/interimInputTranscription/text").and_then(Value::as_str) {
+            emit(LiveEvent::Caption { who: "me".into(), text: t.to_string(), seg_id: None, done: false });
+        }
         if let Some(t) = c.pointer("/inputTranscription/text").and_then(Value::as_str) {
             emit(LiveEvent::Caption { who: "me".into(), text: t.to_string(), seg_id: None, done: false });
         }
@@ -315,6 +380,12 @@ fn handle_bidi_json(v: &Value, emit: &Arc<dyn Fn(LiveEvent) + Send + Sync>) {
         }
         if let Some(parts) = c.pointer("/modelTurn/parts").and_then(Value::as_array) {
             for p in parts {
+                if p.get("thought").and_then(Value::as_bool) == Some(true) {
+                    if let Some(th) = p.get("text").and_then(Value::as_str) {
+                        emit(LiveEvent::Thought { text: th.to_string() });
+                    }
+                    continue;
+                }
                 if let Some(data) = p.pointer("/inlineData/data").and_then(Value::as_str) {
                     if let Ok(pcm) = B64.decode(data) {
                         let mime = p.pointer("/inlineData/mimeType").and_then(Value::as_str).unwrap_or("");
@@ -328,6 +399,15 @@ fn handle_bidi_json(v: &Value, emit: &Arc<dyn Fn(LiveEvent) + Send + Sync>) {
             emit(LiveEvent::TurnDone { busy: false });
         }
     }
+}
+
+#[derive(Default)]
+struct PendingStep {
+    id: String,
+    name: String,
+    raw: Option<Value>,
+    text: String,
+    from_delta: bool,
 }
 
 async fn run_interactions(
@@ -354,45 +434,71 @@ async fn run_interactions(
     let created: Value = match resp {
         Ok(r) if r.status().is_success() => r.json().await.unwrap_or_else(|_| json!({})),
         Ok(r) => {
-            let msg = r.text().await.unwrap_or_else(|_| "Interactions create failed".into());
-            emit(LiveEvent::Error { reason: classify_error(&msg).into(), message: msg.clone(), retry_ms: parse_retry_after_ms(&msg) });
+            let status = r.status();
+            let msg = format!("HTTP {status}: {}", r.text().await.unwrap_or_else(|_| "Interactions create failed".into()));
+            emit(LiveEvent::Error { reason: classify_error(&msg).into(), message: msg.clone(), model, retry_ms: parse_retry_after_ms(&msg) });
             return;
         }
         Err(e) => {
-            let msg = e.to_string();
-            emit(LiveEvent::Error { reason: "network".into(), message: msg, retry_ms: 0 });
+            let msg = format!("Interactions create failed: {e}");
+            emit(LiveEvent::Error { reason: "network".into(), message: msg, model, retry_ms: 0 });
             return;
         }
     };
     let Some(interaction_id) = created.get("id").and_then(Value::as_str).map(String::from) else {
-        emit(LiveEvent::Error { reason: "network".into(), message: "No interaction id returned.".into(), retry_ms: 0 });
+        emit(LiveEvent::Error { reason: "network".into(), message: "No interaction id returned.".into(), model, retry_ms: 0 });
         return;
     };
-    let tok_url = format!("https://generativelanguage.googleapis.com/v1beta/interactions/{interaction_id}:authToken");
-    let tok_res = http.post(&tok_url).header("x-goog-api-key", api_key.trim()).json(&json!({})).send().await;
-    let auth_token = match tok_res {
+
+    // Per @google/genai@3.11.1/dist/web/index.mjs:16346: POST /v1beta/interactions/{id}/auth_tokens
+    let tok_url = format!("https://generativelanguage.googleapis.com/v1beta/interactions/{interaction_id}/auth_tokens");
+    let auth_token = match http.post(&tok_url).header("x-goog-api-key", api_key.trim()).json(&json!({})).send().await {
         Ok(r) if r.status().is_success() => r.json::<Value>().await.ok().and_then(|v| v.get("auth_token").and_then(Value::as_str).map(String::from)),
         _ => None,
-    }.unwrap_or_else(|| api_key.trim().to_string());
+    };
 
-    let ws_url = format!(
-        "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.InteractionsService.Connect?interaction_id={interaction_id}&key={auth_token}"
-    );
-    let (ws, _) = match connect_async(&ws_url).await {
-        Ok(ok) => ok,
+    // Per @google/genai@3.11.1/dist/web/index.mjs:452: wss://.../v1beta/interactions/live
+    let ws_url = interactions_ws_url(auth_token.as_deref());
+    let mut req = match ws_url.into_client_request() {
+        Ok(r) => r,
         Err(e) => {
-            let msg = e.to_string();
-            emit(LiveEvent::Error { reason: classify_error(&msg).into(), message: msg.clone(), retry_ms: parse_retry_after_ms(&msg) });
+            emit(LiveEvent::Error { reason: "network".into(), message: format!("Bad WS URL: {e}"), model, retry_ms: 0 });
+            return;
+        }
+    };
+    if auth_token.is_none() {
+        if let Ok(hv) = HeaderValue::from_str(api_key.trim()) {
+            req.headers_mut().insert("x-goog-api-key", hv);
+        }
+    }
+    let conn = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(req)).await;
+    let (ws, _) = match conn {
+        Ok(Ok(ok)) => ok,
+        Ok(Err(e)) => {
+            let msg = format!("Interactions WS upgrade failed: {e}");
+            emit(LiveEvent::Error { reason: classify_error(&msg).into(), message: msg.clone(), model, retry_ms: parse_retry_after_ms(&msg) });
+            return;
+        }
+        Err(_) => {
+            emit(LiveEvent::Error { reason: "network".into(), message: "Timed out upgrading Live Interactions WS (15s).".into(), model, retry_ms: 0 });
             return;
         }
     };
     let (mut sink, mut stream) = ws.split();
+
+    // Per @google/genai@3.11.1/dist/web/index.mjs:877: attach immediately with interaction.connect.
+    let attach = json!({ "event_type": "interaction.connect", "id": interaction_id });
+    if let Err(e) = sink.send(Message::Text(attach.to_string().into())).await {
+        emit(LiveEvent::Error { reason: "network".into(), message: format!("Attach failed: {e}"), model, retry_ms: 0 });
+        return;
+    }
     emit(LiveEvent::Connected { model: model.clone() });
 
     let silence_b64 = B64.encode(vec![0u8; (IN_RATE as usize * 2 * 200) / 1000]);
     let mut keepalive = tokio::time::interval(Duration::from_millis(200));
     let mut last_audio_at = Instant::now();
     let mut transcripts: HashMap<String, (String, String)> = HashMap::new();
+    let mut pending_steps: HashMap<i64, PendingStep> = HashMap::new();
     let mut emitted_calls: HashSet<String> = HashSet::new();
 
     loop {
@@ -406,6 +512,7 @@ async fn run_interactions(
             maybe_cmd = cmd_rx.recv() => {
                 match maybe_cmd {
                     None | Some(LiveCmd::HangUp) => {
+                        let _ = sink.send(Message::Text(json!({ "event_type": "interaction.disconnect" }).to_string().into())).await;
                         let _ = sink.close().await;
                         emit(LiveEvent::Closed);
                         return;
@@ -438,17 +545,17 @@ async fn run_interactions(
                 match maybe_msg {
                     Some(Ok(Message::Text(txt))) => {
                         if let Ok(ev) = serde_json::from_str::<Value>(&txt) {
-                            handle_interaction_event(&ev, &mut transcripts, &mut emitted_calls, &emit);
+                            handle_interaction_event(&ev, &model, &mut transcripts, &mut pending_steps, &mut emitted_calls, &emit);
                         }
                     }
                     Some(Ok(Message::Close(f))) => {
-                        let msg = f.map(|x| x.reason.to_string()).unwrap_or_else(|| "Call ended.".into());
-                        emit(LiveEvent::Error { reason: classify_error(&msg).into(), message: msg.clone(), retry_ms: parse_retry_after_ms(&msg) });
+                        let msg = f.map(|x| format!("{} ({})", x.reason, x.code)).unwrap_or_else(|| "Call ended.".into());
+                        emit(LiveEvent::Error { reason: classify_error(&msg).into(), message: msg.clone(), model, retry_ms: parse_retry_after_ms(&msg) });
                         return;
                     }
                     Some(Err(e)) => {
                         let msg = e.to_string();
-                        emit(LiveEvent::Error { reason: classify_error(&msg).into(), message: msg.clone(), retry_ms: parse_retry_after_ms(&msg) });
+                        emit(LiveEvent::Error { reason: classify_error(&msg).into(), message: msg.clone(), model, retry_ms: parse_retry_after_ms(&msg) });
                         return;
                     }
                     None => { emit(LiveEvent::Closed); return; }
@@ -459,9 +566,31 @@ async fn run_interactions(
     }
 }
 
+fn emit_ix_call(id: String, name: String, raw_args: Option<Value>, text_args: &str, emitted: &mut HashSet<String>, emit: &Arc<dyn Fn(LiveEvent) + Send + Sync>) {
+    if name.is_empty() {
+        return;
+    }
+    let cid = if id.is_empty() { format!("ix-{}", crate::store::now_ms()) } else { id };
+    if !emitted.insert(cid.clone()) {
+        return;
+    }
+    let args = if !text_args.trim().is_empty() {
+        serde_json::from_str::<Value>(text_args).unwrap_or_else(|_| json!({}))
+    } else {
+        match raw_args {
+            Some(Value::String(s)) => serde_json::from_str(&s).unwrap_or_else(|_| json!({})),
+            Some(v) => v,
+            None => json!({}),
+        }
+    };
+    emit(LiveEvent::ToolCall { id: cid, name, args });
+}
+
 fn handle_interaction_event(
     ev: &Value,
+    model: &str,
     transcripts: &mut HashMap<String, (String, String)>,
+    pending_steps: &mut HashMap<i64, PendingStep>,
     emitted: &mut HashSet<String>,
     emit: &Arc<dyn Fn(LiveEvent) + Send + Sync>,
 ) {
@@ -505,19 +634,58 @@ fn handle_interaction_event(
         "function_call" => {
             let id = ev.get("call_id").or_else(|| ev.get("id")).and_then(Value::as_str).unwrap_or("").to_string();
             let name = ev.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-            if !name.is_empty() && emitted.insert(id.clone()) {
-                let raw = ev.get("arguments").or_else(|| ev.get("args"));
-                let args = match raw {
-                    Some(Value::String(s)) => serde_json::from_str(s).unwrap_or_else(|_| json!({})),
-                    Some(v) => v.clone(),
-                    None => json!({}),
-                };
-                emit(LiveEvent::ToolCall { id, name, args });
+            let raw = ev.get("arguments").or_else(|| ev.get("args")).cloned();
+            emit_ix_call(id, name, raw, "", emitted, emit);
+        }
+        "step.start" => {
+            if let Some(st) = ev.get("step") {
+                if st.get("type").and_then(Value::as_str) == Some("function_call") {
+                    let idx = ev.get("index").and_then(Value::as_i64).unwrap_or(0);
+                    let init_arg = st.get("arguments").or_else(|| st.get("args"));
+                    let (raw, text) = match init_arg {
+                        Some(Value::String(s)) => (None, s.clone()),
+                        Some(v) => (Some(v.clone()), String::new()),
+                        None => (None, String::new()),
+                    };
+                    pending_steps.insert(idx, PendingStep {
+                        id: st.get("id").or_else(|| st.get("call_id")).and_then(Value::as_str).unwrap_or("").to_string(),
+                        name: st.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+                        raw,
+                        text,
+                        from_delta: false,
+                    });
+                }
+            }
+        }
+        "step.delta" => {
+            if ev.pointer("/delta/type").and_then(Value::as_str) == Some("arguments_delta") {
+                let idx = ev.get("index").and_then(Value::as_i64).unwrap_or(0);
+                if let Some(p) = pending_steps.get_mut(&idx) {
+                    if let Some(chunk) = ev.pointer("/delta/arguments").and_then(Value::as_str) {
+                        p.from_delta = true;
+                        p.text.push_str(chunk);
+                    }
+                }
+            }
+        }
+        "step.stop" => {
+            let idx = ev.get("index").and_then(Value::as_i64).unwrap_or(0);
+            if let Some(p) = pending_steps.remove(&idx) {
+                emit_ix_call(p.id, p.name, if p.from_delta { None } else { p.raw }, if p.from_delta { &p.text } else { "" }, emitted, emit);
             }
         }
         "output.interrupted" => emit(LiveEvent::Interrupted),
         "interaction.status_update" => {
             match ev.get("status").and_then(Value::as_str).unwrap_or("").to_lowercase().as_str() {
+                "requires_action" => {
+                    let keys: Vec<i64> = pending_steps.keys().copied().collect();
+                    for k in keys {
+                        if let Some(p) = pending_steps.remove(&k) {
+                            emit_ix_call(p.id, p.name, if p.from_delta { None } else { p.raw }, if p.from_delta { &p.text } else { "" }, emitted, emit);
+                        }
+                    }
+                    emit(LiveEvent::Status { state: "thinking", text: "Working…".into() });
+                }
                 "idle" | "completed" => emit(LiveEvent::TurnDone { busy: false }),
                 "in_progress" => emit(LiveEvent::Status { state: "thinking", text: "Thinking…".into() }),
                 _ => {}
@@ -525,7 +693,7 @@ fn handle_interaction_event(
         }
         "error" => {
             let msg = ev.pointer("/error/message").or_else(|| ev.get("message")).and_then(Value::as_str).unwrap_or("Live error").to_string();
-            emit(LiveEvent::Error { reason: classify_error(&msg).into(), message: msg.clone(), retry_ms: parse_retry_after_ms(&msg) });
+            emit(LiveEvent::Error { reason: classify_error(&msg).into(), message: msg.clone(), model: model.to_string(), retry_ms: parse_retry_after_ms(&msg) });
         }
         _ => {}
     }
@@ -547,7 +715,32 @@ mod tests {
         cfg.live_model = "gemini-live-duplex-1".into();
         let ix = build_interactions_create(&cfg, "sys");
         assert_eq!(ix.pointer("/generation_config/thinking_level").and_then(Value::as_str), Some("medium"));
+        assert_eq!(interactions_ws_url(None), "wss://generativelanguage.googleapis.com/v1beta/interactions/live");
+        assert_eq!(interactions_ws_url(Some("auth_tokens/abc")), "wss://generativelanguage.googleapis.com/v1beta/interactions/live?auth_token=auth_tokens/abc");
         assert_eq!(parse_retry_after_ms("{\"retryDelay\":\"42s\"}"), 42_000);
         assert_eq!(parse_retry_after_ms("daily limit exceeded"), 3_600_000);
+    }
+
+    #[test]
+    fn assembles_streamed_step_tool_calls() {
+        let mut tr = HashMap::new();
+        let mut pending = HashMap::new();
+        let mut emitted = HashSet::new();
+        let events = Arc::new(std::sync::Mutex::new(Vec::<LiveEvent>::new()));
+        let ev_clone = events.clone();
+        let emit: Arc<dyn Fn(LiveEvent) + Send + Sync> = Arc::new(move |e| ev_clone.lock().unwrap().push(e));
+        handle_interaction_event(&json!({"event_type":"step.start","index":1,"step":{"type":"function_call","id":"c1","name":"phone_alarm"}}), "gemini-live-1", &mut tr, &mut pending, &mut emitted, &emit);
+        handle_interaction_event(&json!({"event_type":"step.delta","index":1,"delta":{"type":"arguments_delta","arguments":"{\"type\":\"alarm\",\"hour\":6}"}}), "gemini-live-1", &mut tr, &mut pending, &mut emitted, &emit);
+        handle_interaction_event(&json!({"event_type":"step.stop","index":1}), "gemini-live-1", &mut tr, &mut pending, &mut emitted, &emit);
+        let got = events.lock().unwrap();
+        assert_eq!(got.len(), 1);
+        match &got[0] {
+            LiveEvent::ToolCall { id, name, args } => {
+                assert_eq!(id, "c1");
+                assert_eq!(name, "phone_alarm");
+                assert_eq!(args.get("hour").and_then(Value::as_i64), Some(6));
+            }
+            _ => panic!("expected ToolCall"),
+        }
     }
 }
