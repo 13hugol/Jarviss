@@ -227,9 +227,8 @@ fn windows_main(cmd: &str, args: &[String]) -> ! {
             if arg(3) == Some("scroll") && !all.iter().any(whole) && wins.iter().take(12).any(|w| scroll_to_text(w, q)) {
                 all = search();
             }
-            // Exact text in any window beats a partial match in the front one.
-            let ql = logic::text_fold(q.trim());
-            let (exact, rest): (Vec<Value>, Vec<Value>) = all.into_iter().partition(|m| logic::text_fold(m["text"].as_str().unwrap_or("").trim()) == ql);
+            // Exact text in any window beats a partial match in the front one (including folded exact matches like wifi/Wi-Fi).
+            let (exact, rest): (Vec<Value>, Vec<Value>) = all.into_iter().partition(|m| m["match"].as_str() == Some("exact"));
             out(json!({ "ok": true, "matches": exact.into_iter().chain(rest).take(8).collect::<Vec<_>>() }))
         }
         "act" => {

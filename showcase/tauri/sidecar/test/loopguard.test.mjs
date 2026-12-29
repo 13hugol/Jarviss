@@ -363,4 +363,38 @@ assert.equal(LOOP_LIMIT, 3);
   assert.deepEqual(got, ['failed', 'failed', 'failed', 'failed', 'failed', 'stuck'], 'three free, then two count toward the click_at goal');
 }
 
+// General analyze-and-recover loop attaches [RECOVERY 1/2] with prior trace on recoverable errors, skips safety stops.
+{
+  let fail = null;
+  const tools = guardTools([
+    { name: 'open', execute: async () => 'Opened Facebook.' },
+    { name: 'act_in_app', execute: async () => { if (fail) throw new Error(fail); return 'In Chrome: scrolled.\nNow showing: Feed'; } },
+  ], { request: () => 1, goals: true });
+  await tools[0].execute({ target: 'https://facebook.com' }, {});
+  await tools[1].execute({ steps: [{ do: 'scroll', direction: 'down' }] }, {});
+  fail = 'Step 1: no text field called "Search" here.';
+  await assert.rejects(tools[1].execute({ steps: [{ do: 'fill', field: 'Search', text: 'x' }] }, {}), /\[RECOVERY 1\/2 · reason=no_field · trace=open\(ok\) -> act_in_app\(ok\) -> act_in_app\(FAIL:no_field\)\]/);
+  fail = 'Step 1: no visible text "Search" in Chrome.';
+  await assert.rejects(tools[1].execute({ steps: [{ do: 'click_text', text: 'Search' }] }, {}), /\[RECOVERY 2\/2 · reason=no_visible_text/);
+  fail = 'Blocked for safety: 1Password is hands-off.';
+  const blockedErr = await tools[1].execute({ steps: [{ do: 'click_text', text: 'x' }] }, {}).then(() => '', (e) => e.message);
+  assert.ok(!blockedErr.includes('[RECOVERY'), 'safety blocks never get retry guidance');
+}
+
+// 12-strategy Live agentic goal loop: soft-miss detection (e.g. empty adb devices), web_search nudge at fail 2+, GOAL_STOP after 12.
+{
+  const nudges = [];
+  const tools = guardTools([
+    { name: 'run_command', execute: async ({ command }) => (command === 'adb devices' ? 'List of devices attached\n' : `no matching device for ${command}`) },
+  ], { request: () => 1, goals: true, failLimit: 12, strategyLimit: 12, onGoalLoop: (e) => nudges.push(e) });
+  const r1 = await tools[0].execute({ command: 'adb devices' }, {});
+  assert.match(r1, /\[GOAL_LOOP 1\/12 · reason=not_found/);
+  const r2 = await tools[0].execute({ command: 'adb connect 192.168.1.2:5555' }, {});
+  assert.match(r2, /\[GOAL_LOOP 2\/12.*web_search/);
+  for (let i = 3; i <= 12; i++) await tools[0].execute({ command: `scan-${i}` }, {});
+  const r13 = await tools[0].execute({ command: 'scan-13' }, {});
+  assert.match(r13, /\[GOAL_STOP 12\/12/);
+  assert.equal(nudges.length, 12);
+}
+
 console.log('loop guard tests: passed');

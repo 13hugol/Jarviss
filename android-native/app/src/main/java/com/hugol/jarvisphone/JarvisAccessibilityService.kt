@@ -69,6 +69,34 @@ class JarvisAccessibilityService : AccessibilityService() {
     @Volatile private var lastClass: String = ""
     @Volatile private var lastUiChangeAt: Long = SystemClock.uptimeMillis()
     @Volatile private var indexedNodes: Map<Int, IndexedTarget> = emptyMap()
+    private val recentActions = ArrayDeque<String>()
+
+    private fun recordAction(entry: String) {
+        synchronized(recentActions) {
+            recentActions.addLast(entry.take(40))
+            while (recentActions.size > 6) recentActions.removeFirst()
+        }
+    }
+
+    /** General failure snapshot for ANY failed tap/type: current app, recent action sequence, closest candidates, visible controls. */
+    private fun diagnoseFailure(query: String, wantedRole: String? = null): String {
+        val info = currentAppInfo()
+        val prior = synchronized(recentActions) { recentActions.toList() }
+        val closest = if (query.isNotBlank()) {
+            val raw = findScoredNodes(query, wantedRole = wantedRole, includeIme = true, preferClickable = false)
+            try { raw.take(4).map { "${it.role}:\"${it.label.take(28)}\"" } } finally { releaseCandidates(raw) }
+        } else emptyList()
+        val visible = indexedNodes.values.mapNotNull { t ->
+            t.label.trim().takeIf { it.isNotEmpty() }?.let { "${t.role}:\"${it.take(24)}\"" }
+        }.distinct().take(10)
+        return JarvisLogic.formatFailureContext(
+            info["appLabel"].orEmpty(),
+            info["packageName"].orEmpty(),
+            prior,
+            closest,
+            visible,
+        )
+    }
 
     override fun onServiceConnected() {
         instance = this
@@ -540,9 +568,24 @@ class JarvisAccessibilityService : AccessibilityService() {
         return dispatchGestureVerified(p, if (longPress) durationMs.coerceIn(550L, 1800L) else 65L)
     }
 
+    /** Hard Android HANDS_OFF + payment/checkout safety guard (never bypassed by LLM or remote PC). */
+    fun safetyBlockReason(targetText: String? = null): String? {
+        val info = currentAppInfo()
+        val pkg = info["packageName"].orEmpty()
+        val label = info["appLabel"].orEmpty()
+        if (JarvisLogic.isHandsOffApp(pkg, label)) {
+            return "Blocked by Jarvis Safety Guard: ${label.ifBlank { pkg }} is a banking/UPI/wallet/credential app — complete this manually."
+        }
+        if (!targetText.isNullOrBlank() && JarvisLogic.isRiskyPaymentAction(targetText)) {
+            return "Blocked by Jarvis Safety Guard: \"$targetText\" looks like a final payment/checkout/transfer button — confirm and tap manually."
+        }
+        return null
+    }
+
     /** Smart tap by index: re-resolves live node first (semantic ACTION_CLICK), falls back to refreshed center gesture. */
     fun tapByIndexSmart(index: Int): ActionResult {
         val target = indexedNodes[index] ?: return ActionResult(false, "No control #$index — call phone_read_screen first.")
+        safetyBlockReason(target.label.ifEmpty { target.hint })?.let { return ActionResult(false, it) }
         val beforeAt = lastUiChangeAt
         val beforeSig = currentSignature()
 
@@ -585,6 +628,7 @@ class JarvisAccessibilityService : AccessibilityService() {
     ): ActionResult {
         val q = query.trim()
         if (q.isEmpty()) return ActionResult(false, "tapSmart needs text")
+        safetyBlockReason(q)?.let { return ActionResult(false, it) }
         val occ = occurrence.coerceIn(1, 10)
         val maxS = if (scrollToFind) maxScrolls.coerceIn(1, 10) else 0
 
@@ -597,12 +641,14 @@ class JarvisAccessibilityService : AccessibilityService() {
                     val tier = matches.filter { it.score >= topScore - 10 }
                         .sortedWith(compareBy({ it.rect.top / 40 }, { it.rect.left }))
                     val pick = tier.getOrNull(occ - 1) ?: matches.first()
+                    safetyBlockReason(pick.label)?.let { return ActionResult(false, it) }
                     val beforeAt = lastUiChangeAt
                     val beforeSig = currentSignature()
 
                     val semantic = performClickWithAncestor(pick.node)
                     val gestured = if (!semantic) tapRectCenter(pick.rect) else false
                     if (semantic || gestured) {
+                        recordAction("tap(${pick.label.take(20)})")
                         val settled = waitForUiSettled(beforeAt)
                         val changed = settled || currentSignature() != beforeSig
                         val way = if (semantic) "semantic" else "gesture"
@@ -610,7 +656,7 @@ class JarvisAccessibilityService : AccessibilityService() {
                         return ActionResult(true, "Tapped \"${pick.label.take(45)}\" ($way$suffix)", changed)
                     }
                     // Last-ditch: if node wasn't clickable and semantic failed, still try direct gesture once.
-                    return ActionResult(false, "Matched \"${pick.label.take(40)}\" but click & gesture both failed.")
+                    return ActionResult(false, "Matched \"${pick.label.take(40)}\" but click & gesture both failed.${diagnoseFailure(q, role)}")
                 }
             } finally {
                 releaseCandidates(matches)
@@ -623,7 +669,7 @@ class JarvisAccessibilityService : AccessibilityService() {
                 if (currentSignature() == prevSig) break // Reached bottom of list
             }
         }
-        return ActionResult(false, "No control matching \"$q\" on screen${if (scrollToFind) " after scrolling" else ""}.")
+        return ActionResult(false, "No control matching \"$q\" on screen${if (scrollToFind) " after scrolling" else ""}.${diagnoseFailure(q, role)}")
     }
 
     fun hasText(query: String): Boolean {
@@ -664,6 +710,7 @@ class JarvisAccessibilityService : AccessibilityService() {
         clearFirst: Boolean = false,
         pressEnterAfter: Boolean = false
     ): ActionResult {
+        safetyBlockReason()?.let { return ActionResult(false, it) }
         var field: AccessibilityNodeInfo? = null
         val roots = activeRoots(includeIme = false)
         try {
@@ -709,7 +756,7 @@ class JarvisAccessibilityService : AccessibilityService() {
                     releaseRoots(freshRoots)
                 }
             }
-            val f = field ?: return ActionResult(false, "No editable field found on screen.")
+            val f = field ?: return ActionResult(false, "No editable field found on screen.${diagnoseFailure(target.orEmpty(), "field")}")
             val isPw = f.isPassword
             try { f.performAction(AccessibilityNodeInfo.ACTION_FOCUS) } catch (_: Exception) {}
             if (!f.isFocused) {
@@ -817,6 +864,7 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     fun pressEnter(): Boolean {
+        if (safetyBlockReason() != null) return false
         val roots = activeRoots(includeIme = false)
         var target: AccessibilityNodeInfo? = null
         return try {
@@ -840,8 +888,10 @@ class JarvisAccessibilityService : AccessibilityService() {
 
     /** Native container scroll (ACTION_SCROLL_FORWARD/BACKWARD) with verified gesture swipe fallback. */
     fun scroll(direction: String): Boolean {
+        if (safetyBlockReason() != null) return false
         val dir = direction.trim().lowercase()
         if (dir !in setOf("down", "up", "left", "right")) return false
+        recordAction("scroll($dir)")
         val beforeSig = currentSignature()
 
         if (dir == "down" || dir == "up") {
@@ -915,6 +965,7 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     fun tapRelative(x01: Float, y01: Float): Boolean {
+        if (safetyBlockReason() != null) return false
         if (!x01.isFinite() || !y01.isFinite()) return false
         val (w, h) = realScreenSize()
         val p = Path().apply { moveTo(x01.coerceIn(0f, 1f) * w, y01.coerceIn(0f, 1f) * h) }
@@ -922,6 +973,7 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     fun longPressRelative(x01: Float, y01: Float, durationMs: Long = 650L): Boolean {
+        if (safetyBlockReason() != null) return false
         if (!x01.isFinite() || !y01.isFinite()) return false
         val (w, h) = realScreenSize()
         val p = Path().apply { moveTo(x01.coerceIn(0f, 1f) * w, y01.coerceIn(0f, 1f) * h) }

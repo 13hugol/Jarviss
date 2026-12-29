@@ -522,6 +522,7 @@ class MainActivity : AppCompatActivity(), JarvisCoreBridge.Listener {
                 onToggleOverlay = { toggleOverlay() },
                 onStartBridge = { ensureBridgeServiceIfPaired() },
                 onReplayWorkflow = { steps -> replayWorkflow(steps) },
+                onRunPrompt = { prompt -> showTab("home"); sendTextToLive(prompt) },
                 onRefresh = { showTab("abilities") },
             )
             "memory" -> MemoryScreen.build(

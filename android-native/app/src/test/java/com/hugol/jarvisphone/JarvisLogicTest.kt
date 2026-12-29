@@ -98,6 +98,29 @@ class JarvisLogicTest {
     }
 
     @Test
+    fun parseAlarmDaysHandlesNamesAliasesAndDeduplicates() {
+        assertEquals(listOf(2, 4, 6), JarvisLogic.parseAlarmDays("mon, wednesday, Fri, monday"))
+        assertEquals(listOf(2, 3, 4, 5, 6), JarvisLogic.parseAlarmDays("weekdays"))
+        assertEquals(listOf(1, 7), JarvisLogic.parseAlarmDays("weekend"))
+        assertEquals(listOf(1, 2, 3, 4, 5, 6, 7), JarvisLogic.parseAlarmDays("daily"))
+        assertTrue(JarvisLogic.parseAlarmDays("  ").isEmpty())
+    }
+
+    @Test
+    fun formatFailureContextIncludesStatePriorAndCandidates() {
+        val out = JarvisLogic.formatFailureContext(
+            "Facebook", "com.facebook.katana",
+            listOf("open(Facebook)", "scroll(down)"),
+            listOf("button:\"Find\""),
+            listOf("Like", "Comment", "Share"),
+        )
+        assertTrue(out.contains("Facebook (com.facebook.katana)"))
+        assertTrue(out.contains("prior: open(Facebook) -> scroll(down)"))
+        assertTrue(out.contains("closest: button:\"Find\""))
+        assertTrue(out.contains("visible: Like, Comment, Share"))
+    }
+
+    @Test
     fun pickNotificationTextPrefersLongerBody() {
         assertEquals("Full expanded message", JarvisLogic.pickNotificationText("Short", "Full expanded message"))
         assertEquals("Regular text", JarvisLogic.pickNotificationText("Regular text", " "))
@@ -117,5 +140,34 @@ class JarvisLogicTest {
         assertEquals(0f, out[0], 0.1f)
         assertTrue(out.last() > 8000f)
         assertEquals(0, JarvisLogic.resamplePcm16To16kFloats(ByteArray(0), 0, 0, 24_000).size)
+    }
+
+    @Test
+    fun handsOffAndPaymentGuardCatchSensitiveAppsAndFinalButtons() {
+        assertTrue(JarvisLogic.isHandsOffApp("com.esewa.app", "eSewa"))
+        assertTrue(JarvisLogic.isHandsOffApp("com.google.android.apps.nbu.paisa.user", "GPay"))
+        assertTrue(JarvisLogic.isHandsOffApp("com.x8bit.bitwarden", "Bitwarden"))
+        assertFalse(JarvisLogic.isHandsOffApp("com.whatsapp", "WhatsApp"))
+        assertTrue(JarvisLogic.isRiskyPaymentAction("Pay Now"))
+        assertTrue(JarvisLogic.isRiskyPaymentAction("Place Order"))
+        assertTrue(JarvisLogic.isRiskyPaymentAction("Pay ₹499"))
+        assertFalse(JarvisLogic.isRiskyPaymentAction("Add to cart"))
+        assertFalse(JarvisLogic.isRiskyPaymentAction("View cart"))
+    }
+
+    @Test
+    fun extractOtpRequiresContextAndSkipsRandomNumbers() {
+        assertEquals("482913", JarvisLogic.extractOtp("Messages", "Your OTP is 482913 for login."))
+        assertEquals("7392", JarvisLogic.extractOtp("Verify", "Use verification code 7392 (expires in 2026)"))
+        assertNull(JarvisLogic.extractOtp("Store", "Order #482913 shipped for Rs 1200"))
+        assertNull(JarvisLogic.extractOtp("Chat", "Meet me at 1430"))
+    }
+
+    @Test
+    fun matchesAutoReplyRuleUsesAllowlistAndBlocksOtpAndBanks() {
+        assertTrue(JarvisLogic.matchesAutoReplyRule("Mom", "WhatsApp", "Mom", "WhatsApp", "com.whatsapp", "On my way"))
+        assertFalse(JarvisLogic.matchesAutoReplyRule("Mom", "WhatsApp", "Boss", "WhatsApp", "com.whatsapp", "Hi"))
+        assertFalse(JarvisLogic.matchesAutoReplyRule("Mom", "", "Mom", "WhatsApp", "com.whatsapp", "Your OTP is 123456"))
+        assertFalse(JarvisLogic.matchesAutoReplyRule("Mom", "", "Mom", "eSewa", "com.esewa.app", "Sent"))
     }
 }

@@ -36,7 +36,7 @@ pub fn uia() -> &'static Uia {
     })
 }
 
-const PROPS: [UIA_PROPERTY_ID; 16] = [
+const PROPS: [UIA_PROPERTY_ID; 17] = [
     UIA_ControlTypePropertyId,
     UIA_NamePropertyId,
     UIA_BoundingRectanglePropertyId,
@@ -45,6 +45,7 @@ const PROPS: [UIA_PROPERTY_ID; 16] = [
     UIA_IsKeyboardFocusablePropertyId,
     UIA_IsPasswordPropertyId,
     UIA_HelpTextPropertyId,
+    UIA_AutomationIdPropertyId,
     UIA_ValueValuePropertyId,
     UIA_IsValuePatternAvailablePropertyId,
     UIA_ValueIsReadOnlyPropertyId,
@@ -108,6 +109,7 @@ pub struct Node {
     pub ct: i32,
     pub name: String,
     pub help: String,
+    pub auto_id: String,
     pub value: String,
     pub r: Option<Rect>,
     pub enabled: bool,
@@ -141,6 +143,7 @@ impl Node {
             ct,
             name: s(UIA_NamePropertyId),
             help: s(UIA_HelpTextPropertyId),
+            auto_id: s(UIA_AutomationIdPropertyId),
             value: s(UIA_ValueValuePropertyId),
             r,
             enabled: b(UIA_IsEnabledPropertyId),
@@ -274,6 +277,43 @@ impl Tree {
         None
     }
 
+    /// Label for an interactive control whose own name & help are blank: hoists visible descendant text
+    /// (common in Chromium/Electron/WinUI/React wrappers), else falls back to a cleaned AutomationId.
+    fn hoisted_label(&self, i: usize) -> String {
+        let n = &self.nodes[i];
+        if n.password {
+            return String::new();
+        }
+        let own = n.label();
+        if !own.trim().is_empty() {
+            return own;
+        }
+        let mut parts: Vec<String> = vec![];
+        let mut seen = 0usize;
+        let mut stack: Vec<(usize, usize)> = n.kids.iter().rev().map(|&k| (k, 1)).collect();
+        while let Some((idx, depth)) = stack.pop() {
+            if seen >= 20 || parts.len() >= 4 {
+                break;
+            }
+            seen += 1;
+            let c = &self.nodes[idx];
+            if !c.password {
+                let t = c.label();
+                let tt = t.trim();
+                if !tt.is_empty() && !parts.iter().any(|p| p.eq_ignore_ascii_case(tt)) {
+                    parts.push(tt.chars().take(40).collect());
+                }
+            }
+            if depth < 3 {
+                stack.extend(c.kids.iter().rev().map(|&k| (k, depth + 1)));
+            }
+        }
+        if !parts.is_empty() {
+            return parts.join(" · ").chars().take(100).collect();
+        }
+        clean_auto_id(&n.auto_id).unwrap_or_default()
+    }
+
     /// Every control, numbered. Ones scrolled out of view come after the visible ones (marked offscreen).
     pub fn walk(&self, view: Rect, limit: usize) -> Vec<(Node, Value)> {
         let (mut found, mut hidden): (Vec<(Node, Value)>, Vec<(Node, Value)>) = (vec![], vec![]);
@@ -285,7 +325,7 @@ impl Tree {
             if f.w <= 1.0 || f.h <= 1.0 || !n.enabled {
                 continue;
             }
-            let mut label = n.label();
+            let mut label = self.hoisted_label(i);
             if label.trim().is_empty() && n.is_field() {
                 label = self.nearby_label(i).unwrap_or_default();
             }
@@ -317,25 +357,42 @@ impl Tree {
         }).collect()
     }
 
-    /// Any element whose text matches `query`, best first: exact, then whole words, then contains; words on the page
-    /// before the browser's own tabs and toolbar; smallest first.
+    /// Any element whose text matches `query`, best first: exact, then whole words, then contains (with hyphen/underscore
+    /// folding, hoisted labels on interactive containers, and AutomationId fallback); interactive controls beat static
+    /// labels on score ties; words on the page before browser chrome; smallest first.
     pub fn find_text(&self, win: Rect, query: &str, hidden: bool, limit: usize) -> Vec<(Node, Value)> {
-        let q = text_fold(query.trim());
-        if q.is_empty() {
+        if query.trim().is_empty() {
             return vec![];
         }
-        let mut hits: Vec<(usize, bool, f64, &Node, Value)> = vec![];
-        for n in &self.nodes {
-            let Some(t) = [&n.value, &n.name, &n.help].into_iter().find(|t| text_fold(t).contains(&q)) else { continue };
+        let mut hits: Vec<(usize, bool, bool, f64, &Node, Value)> = vec![];
+        for (i, n) in self.nodes.iter().enumerate() {
             let Some(f) = n.r.filter(|f| f.w > 1.0 && f.h > 1.0) else { continue };
             if !hidden && !win.intersects(&f) {
                 continue;
             }
-            let score = match_score(text_fold(t.trim()).as_str(), &q);
-            hits.push((score, n.web, f.area(), n, json!({ "text": t.chars().take(80).collect::<String>(), "match": MATCH_NAMES[score], "role": n.kind(), "bounds": f.ints() })));
+            let is_interactive = n.role().is_some();
+            let hoisted = if is_interactive && n.name.trim().is_empty() && n.help.trim().is_empty() {
+                self.hoisted_label(i)
+            } else {
+                String::new()
+            };
+            let auto_label = if is_interactive { clean_auto_id(&n.auto_id).unwrap_or_default() } else { String::new() };
+            let mut best: Option<(usize, &str)> = None;
+            for cand in [n.value.as_str(), n.name.as_str(), n.help.as_str(), hoisted.as_str(), auto_label.as_str()] {
+                if cand.trim().is_empty() {
+                    continue;
+                }
+                if let Some(sc) = smart_match_score(cand, query) {
+                    if best.is_none_or(|b| sc < b.0) {
+                        best = Some((sc, cand));
+                    }
+                }
+            }
+            let Some((score, t)) = best else { continue };
+            hits.push((score, is_interactive, n.web, f.area(), n, json!({ "text": t.chars().take(80).collect::<String>(), "match": MATCH_NAMES[score], "role": n.kind(), "bounds": f.ints() })));
         }
-        hits.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(a.2.total_cmp(&b.2)));
-        hits.into_iter().take(limit).map(|h| (h.3.clone(), h.4)).collect()
+        hits.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)).then(a.3.total_cmp(&b.3)));
+        hits.into_iter().take(limit).map(|h| (h.4.clone(), h.5)).collect()
     }
 
     /// The text in the window: on screen as (y, x, text), and scrolled out of view as (y, text).

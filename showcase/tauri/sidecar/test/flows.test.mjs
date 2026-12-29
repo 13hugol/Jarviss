@@ -55,6 +55,22 @@ const updated = await byTool('update_flow', { id, status: 'done', note: 'Publish
 assert.match(updated, /\(done\)/);
 await assert.rejects(() => byTool('update_flow', { id: 'flnope', status: 'done' }), /No flow with id/);
 
+// ---- persistent multi-turn plans (manage_plan)
+assert.ok(names.has('manage_plan'), 'tool manage_plan is registered');
+const pCreate = await byTool('manage_plan', { action: 'create', title: 'Test plan', steps: ['Step A', 'Step B', 'Step C'] });
+assert.match(pCreate, /Created plan fl.*0\/3.*Step A/);
+const pid = searchFlows('Test plan')[0].id;
+assert.match(await byTool('manage_plan', { action: 'status' }), /active 0\/3.*Test plan/);
+assert.match(await byTool('manage_plan', { action: 'pause', id: pid }), /Paused plan/);
+assert.match(await byTool('manage_plan', { action: 'resume', id: pid }), /\[active 0\/3\].*Step A/);
+assert.match(await byTool('manage_plan', { action: 'next', id: pid, note: 'done A' }), /\[active 1\/3\].*Step B/);
+assert.match(await byTool('manage_plan', { action: 'skip', id: pid, note: 'n/a' }), /\[active 2\/3\].*Step C/);
+assert.match(await byTool('manage_plan', { action: 'next', id: pid }), /completed — all 3 steps done/);
+const p2Create = await byTool('manage_plan', { action: 'create', title: 'Abort plan', steps: ['X', 'Y'] });
+assert.match(p2Create, /Created plan/);
+const p2Id = searchFlows('Abort plan')[0].id;
+assert.match(await byTool('manage_plan', { action: 'cancel', id: p2Id }), /Cancelled plan/);
+
 // ---- CLI for OpenCode: JSON output and search
 const cli = fileURLToPath(new URL('../flows-cli.mjs', import.meta.url));
 const cliSearch = spawnSync(process.execPath, [cli, 'search', 'portfolio site', '--json'], { encoding: 'utf8' });

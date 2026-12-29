@@ -107,12 +107,14 @@ object HomeScreen {
             }, 2))
             addView(q1)
 
-            // Torch + Routines
+            // Torch + Draw + Routines
             val q2 = JarvisTheme.row(ctx, 2)
             q2.addView(JarvisTheme.equalWeight(ctx, JarvisTheme.pillButton(ctx, if (torchOn) "TORCH ON" else "TORCH", torchOn, accent, onToggleTorch), 2))
+            q2.addView(JarvisTheme.equalWeight(ctx, JarvisTheme.pillButton(ctx, "DRAW", false, accent) {
+                runCatching { com.hugol.jarvisphone.JarvisCanvasOverlay.openPen(ctx) }
+            }, 2))
             q2.addView(JarvisTheme.equalWeight(ctx, JarvisTheme.pillButton(ctx, "FOCUS", false, accent) { onRunRoutine("focus") }, 2))
             q2.addView(JarvisTheme.equalWeight(ctx, JarvisTheme.pillButton(ctx, "NIGHT", false, accent) { onRunRoutine("night") }, 2))
-            q2.addView(JarvisTheme.equalWeight(ctx, JarvisTheme.pillButton(ctx, "READY", false, accent) { onRunRoutine("ready") }, 2))
             addView(q2)
         })
 

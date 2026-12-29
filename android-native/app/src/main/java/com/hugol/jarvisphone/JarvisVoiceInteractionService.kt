@@ -119,15 +119,19 @@ class JarvisVoiceInteractionSession(private val ctx: Context) : VoiceInteraction
         topRow.addView(closeBtn)
         card.addView(topRow)
 
-        // Live caption area
+        // Full caption area (scrollable so long answers never truncate; orb vanishes while caption is showing)
+        val capScroll = android.widget.ScrollView(ctx).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        }
         captionTv = TextView(ctx).apply {
             text = ""
             setTextColor(JarvisTheme.INK)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
             setPadding(0, dp(10), 0, dp(10))
-            maxLines = 5
+            maxLines = 36
         }
-        card.addView(captionTv)
+        capScroll.addView(captionTv)
+        card.addView(capScroll)
 
         // Action chips row
         val chips = JarvisTheme.row(ctx, 8)
@@ -187,6 +191,11 @@ class JarvisVoiceInteractionSession(private val ctx: Context) : VoiceInteraction
         assistBlocked = false
         screenBtn?.visibility = View.GONE
         captionTv?.text = ""
+        orb?.visibility = View.VISIBLE
+        orb?.setState("listening")
+        statusTv?.text = "Listening…"
+        muteBtn?.text = "MUTE"
+        JarvisCoreBridge.audioEngine?.micMuted = false
 
         // Gemini-like summon haptic + gentle chime (respects silent/vibrate ringer)
         runCatching {
@@ -320,8 +329,12 @@ class JarvisVoiceInteractionSession(private val ctx: Context) : VoiceInteraction
                 lastScreenJpeg?.let { JarvisCoreBridge.pushFrame(it) }
             }
             "caption" -> {
+                val txt = payload.optString("text")
                 val prefix = if (payload.optString("who") == "me") "You: " else ""
-                captionTv?.text = prefix + payload.optString("text")
+                captionTv?.text = prefix + txt
+                if (payload.optString("who") == "jarvis" && txt.isNotBlank()) {
+                    orb?.visibility = View.GONE
+                }
             }
             "error" -> {
                 statusTv?.text = payload.optString("message")

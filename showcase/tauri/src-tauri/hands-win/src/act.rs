@@ -336,11 +336,54 @@ impl Ctx {
         row.or(under).map(|r| r.1.clone())
     }
 
+    /// Compact, general failure snapshot so the brain can diagnose WHY any step failed instead of guessing:
+    /// app/title/browser URL, actions done earlier in this run, whether the target exists offscreen (above/below),
+    /// and a short list of visible interactive controls.
+    fn failure_context(&self, query: &str) -> String {
+        let mut parts: Vec<String> = vec![];
+        let url = if is_browser(&self.w.exe) { browser_address(&self.w) } else { None };
+        let where_s = match url {
+            Some(u) => format!("{} ({u})", self.w.app),
+            None if !self.w.title.is_empty() => format!("{} — {}", self.w.app, prefix(&self.w.title, 60)),
+            None => self.w.app.clone(),
+        };
+        parts.push(format!("where: {where_s}"));
+        if !self.done.is_empty() {
+            let tail: Vec<&str> = self.done.iter().rev().take(3).rev().map(String::as_str).collect();
+            parts.push(format!("prior: {}", tail.join(" → ")));
+        }
+        if !query.trim().is_empty() {
+            let tree = self.tree();
+            if let Some((n, info)) = tree.find_text(self.w.r, query, true, 4).into_iter().find(|m| !m.0.r.is_some_and(|f| self.w.r.intersects(&f))) {
+                let dir = match n.r {
+                    Some(f) if f.max_y() <= self.w.r.y + 4.0 => "above viewport (scroll up)",
+                    Some(f) if f.y >= self.w.r.max_y() - 4.0 => "below viewport (scroll down)",
+                    Some(f) if f.max_x() <= self.w.r.x + 4.0 => "left of viewport (scroll left)",
+                    Some(_) => "offscreen (scroll or reveal container)",
+                    None => "offscreen",
+                };
+                parts.push(format!("offscreen_match: \"{}\" ({}) {dir}", prefix(info["text"].as_str().unwrap_or(query), 40), info["role"].as_str().unwrap_or("element")));
+            }
+        }
+        let vis: Vec<String> = self.controls.iter()
+            .filter(|c| c.1["offscreen"].as_bool() != Some(true))
+            .filter_map(|c| {
+                let lbl = label_of(&c.1);
+                (!lbl.is_empty()).then(|| format!("{}\"{}\"", c.1["role"].as_str().unwrap_or(""), prefix(&lbl, 28)))
+            })
+            .take(12)
+            .collect();
+        if !vis.is_empty() {
+            parts.push(format!("visible: {}", vis.join(", ")));
+        }
+        format!(" [{}]", parts.join(" | "))
+    }
+
     fn anchor(&self, tree: &Tree, near: &str) -> Option<Rect> {
         tree.find_text(self.w.r, near, true, 8).first().and_then(|m| m.0.r)
     }
 
-    /// Visible text isn't there, but it may be further down the page: scroll the best match into view.
+        // Visible text isn't there, but it may be further down the page: scroll the best match into view.
     fn scroll_to_text(&self, tree: &Tree, q: &str) -> bool {
         let Some((e, _)) = tree.find_text(self.w.r, q, true, 8).into_iter().find(|m| {
             whole_match(m.1["match"].as_str().unwrap_or(""), m.1["text"].as_str().unwrap_or(""), q) && !m.0.r.is_some_and(|f| self.w.r.intersects(&f))
@@ -598,7 +641,7 @@ impl Ctx {
                     }
                 }
                 let (Some((e, text)), false) = (hit, q.is_empty()) else {
-                    return Err(format!("Step {n}: no visible text \"{q}\" in {}. Check the exact words with a screenshot or read_window.", self.w.app));
+                    return Err(format!("Step {n}: no visible text \"{q}\" in {}. Check the exact words with a screenshot or read_window.{}", self.w.app, self.failure_context(&q)));
                 };
                 let text = if text.is_empty() { q.clone() } else { text };
                 if risky(&text) && !confirmed {
@@ -672,7 +715,7 @@ impl Ctx {
                     near_field = nearest_after(&a, &rects).map(|k| fields[k].clone());
                 }
                 let Some((e, info)) = near_field.or_else(|| self.el(&s)).or_else(|| self.field_for(&name, &FIELD_CTS)) else {
-                    return Err(format!("Step {n}: no text field called \"{name}\" here. Check its label with read_window."));
+                    return Err(format!("Step {n}: no text field called \"{name}\" here. Check its label with read_window.{}", self.failure_context(&name)));
                 };
                 let label = Some(label_of(&info)).filter(|l| !l.is_empty()).unwrap_or(name.clone());
                 self.emit_step("fill", Some(&e), None, &label, Some(text));
@@ -886,6 +929,7 @@ fn empty_node(el: windows::Win32::UI::Accessibility::IUIAutomationElement, passw
         ct: 0,
         name: String::new(),
         help: String::new(),
+        auto_id: String::new(),
         value: String::new(),
         r: None,
         enabled: true,

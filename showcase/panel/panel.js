@@ -791,7 +791,12 @@
     const tabs = [['look', 'Look'], ['size', 'Size']], t = pageTab('appearance', tabs);
     const head = el('div', { className: 'mhead' }, tabRow('Appearance', 'look-panel', tabs, t, (id) => { ui.tabs.appearance = id; }));
     return [head, tabPanel('look-panel', t, t === 'look'
-      ? group(null, 'Each look has its own name and voice.', null, lookTiles())
+      ? [
+          group(null, 'Each look has its own name and voice.', null, lookTiles()),
+          group('Personality tone', 'Optional attitude override across Classic and Live. Blunt talks rough, super rude, sarcastic and slurred with occasional mild swearing (no hate speech or slurs).', null,
+            picks('Tone', state.tones ?? [['default', 'Default'], ['blunt', 'Blunt']], state.tone ?? 'default', (x) => act(`tone:${x}`), 'tone',
+              { default: 'Uses the selected look\'s own voice and style.', blunt: 'Blunt, super rude, sarcastic, rough/slurred casual drawl with occasional mild cursing.' })),
+        ]
       : group(null, 'How big I am on your screen.', null, picks('Size', state.sizes, state.size, (x) => act(`size:${x}`), 'size', SIZE_TIPS)))];
   }
   // The looks as live tiles: each one's character, playing, at the size picked below. Kept between renders (a state update mustn't restart
@@ -974,7 +979,7 @@
               { low: 'Fastest Duplex tool and search turnaround; recommended for quick calls.', medium: 'Balanced reasoning depth; tool and search results may take longer.', high: 'Deepest background reasoning; slowest.' })
             : picks('Gemini Live reasoning depth', [['minimal', 'Minimal · fast'], ['low', 'Low'], ['medium', 'Medium'], ['high', 'High']], state.liveThinking ?? 'minimal', (x) => act(`livethinking:${x}`), 'livethinking',
               { minimal: 'Free-tier setting for tool calls. Say your wake word first; this is the recommended level for free API keys.', low: 'Background reasoning with thought summaries; tool calls may stall on free API keys.', medium: 'More background reasoning; free API keys may not emit tool calls at this level.', high: 'Deepest background reasoning; free API keys may not emit tool calls at this level.' }),
-          toggle('Continuous proactive screen feed', 'Stream screen frames to Gemini at up to 1 per second during an active Live call. With this opt-in, Gemini may speak without the wake word when a meaningful screen change needs attention. Starts next call and uses extra tokens.', !!state.liveProactiveVideo, () => act('liveproactivevideo'), 'liveproactivevideo'),
+          toggle('Continuous proactive screen feed', 'Stream screen frames to Gemini at up to 1 per second during an active Live call. Proactive observations and UI action confirmations wait until 2 frames confirm the change/result. Starts next call and uses extra tokens.', !!state.liveProactiveVideo, () => act('liveproactivevideo'), 'liveproactivevideo'),
           toggle('Parent agent (OpenCode)', 'Hand big, long-running coding jobs to OpenCode as a background parent. Jarvis only calls it for large multi-step tasks, never routine questions, and the result comes back as news. Needs "Allow File Edits and Commands" on. Changes apply after restart.', !!state.opencodeParent, () => act('opencodeparent'), 'opencodeparent'),
           toggle('Stealth mode', 'Hides every visual and sound: Jarvis works invisibly (the pointer spins while working, animates differently while listening for your typing, and finishes with a brief animation). Typing still works (sent to Jarvis Live as silent text, no audio); the mic stays off. Press the shortcut again and everything comes straight back.', !!state.stealthMode, () => act('stealthmode'), 'stealthmode'),
           toggle('Self-improving harness', 'Hermes-style learning loop: every few turns a background review distils lessons from recent work into your skills and memory (capped, safety-checked, traced in the log). Uses extra model calls when on.', !!state.hermesHarness, () => act('hermesself'), 'hermesself'),
@@ -1607,7 +1612,7 @@
         { name: 'notion', remote: true, where: 'https://mcp.notion.com/mcp', enabled: true, state: 'needs-login', toolCount: 0, error: 'Requires login.' },
         { name: 'everything', remote: false, where: 'npx -y @modelcontextprotocol/server-everything', enabled: true, state: 'error', toolCount: 0, error: 'spawn npx ENOENT' },
         { name: 'files', remote: false, where: 'npx -y @modelcontextprotocol/server-filesystem ~/Desktop', enabled: false, state: 'off', toolCount: 0, error: null }],
-      name: 'JARVIS', look: 'jarvis', looks: [['jarvis', 'JARVIS'], ['glayos', 'GlayOS'], ['ultren', 'Ultren'], ['sarah', 'Sarah'], ['adrian', 'Adrian'], ['rita', 'Rita X']],
+      name: 'JARVIS', look: 'jarvis', looks: [['jarvis', 'JARVIS'], ['glayos', 'GlayOS'], ['ultren', 'Ultren'], ['sarah', 'Sarah'], ['adrian', 'Adrian'], ['rita', 'Rita X']], tone: 'default', tones: [['default', 'Default'], ['blunt', 'Blunt']],
       size: 'default', sizes: [['default', 'Default'], ['small', 'Small'], ['cursor', 'Cursor']],
       replies: 'voice', fishKey: true, fishModel: 'drama-3', fishFree: false,
       // ?tts=gemini: Gemini as the voice, its key saved.
@@ -1713,6 +1718,7 @@
         }
       }
       if (id.startsWith('look:')) { s.look = id.slice(5); s.name = s.looks.find(([v]) => v === s.look)?.[1] ?? s.name; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
+    if (id.startsWith('tone:')) { s.tone = id.slice(5); setTimeout(() => window.__panel({ kind: 'state', state: s }), 60); }
       return null;
     };
   }

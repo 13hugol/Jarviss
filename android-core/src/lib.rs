@@ -402,10 +402,13 @@ pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeStartLi
                 let q = args.get("query").and_then(Value::as_str).unwrap_or("").to_string();
                 let u = args.get("url").and_then(Value::as_str).unwrap_or("").to_string();
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(5) as usize;
+                let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let max_chars = args.get("maxChars").and_then(Value::as_u64).unwrap_or(8000) as usize;
+                let include_links = args.get("includeLinks").and_then(Value::as_bool).unwrap_or(true);
                 core_ref.rt.spawn(async move {
                     let t0 = std::time::Instant::now();
                     let res = if !u.trim().is_empty() {
-                        web::web_fetch(&u).await
+                        web::web_fetch_paged(&u, offset, max_chars, include_links).await
                     } else {
                         web::web_search(&q, limit).await
                     };
@@ -710,7 +713,8 @@ pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeBridgeS
             .take(25)
             .map(|f| json!({
                 "title": f.title, "text": f.text.chars().take(400).collect::<String>(),
-                "status": f.status, "steps": f.steps,
+                "status": f.status, "mode": f.mode, "kind": if f.mode == "plan" { "plan" } else { "flow" },
+                "steps": f.steps, "updatedAt": f.updated_at,
                 "workflowSteps": f.workflow_steps,
             }))
             .collect();
@@ -747,30 +751,48 @@ pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeBridgeS
             let mut added_rems = 0usize;
             let mut added_snips = 0usize;
             let mut added_moms = 0usize;
+            let mut added_timers = 0usize;
             let mut routines_cnt = 0usize;
             {
                 let mut st = state.store.lock().unwrap();
                 if let Some(flows) = res.get("flows").and_then(Value::as_array) {
                     for f in flows.iter().take(60) {
                         let text = f.get("text").and_then(Value::as_str).unwrap_or("").trim();
-                        if text.is_empty() || store::looks_secret(text) || st.data.flows.iter().any(|x| x.text == text) {
+                        if text.is_empty() || store::looks_secret(text) {
                             continue;
                         }
                         let title = f.get("title").and_then(Value::as_str).unwrap_or("").trim();
+                        let is_plan = f.get("kind").and_then(Value::as_str) == Some("plan")
+                            || f.get("mode").and_then(Value::as_str) == Some("plan");
+                        let raw_status = f.get("status").and_then(Value::as_str).unwrap_or("open");
+                        let mapped_status = if raw_status == "dropped" { "cancelled" } else { raw_status };
                         let steps: Vec<String> = f.get("steps").and_then(Value::as_array)
                             .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
                             .unwrap_or_default();
+                        let pc_updated = f.get("updatedAt").and_then(Value::as_i64).unwrap_or(0);
+                        if is_plan && !title.is_empty() {
+                            if let Some(existing) = st.data.flows.iter_mut().find(|x| x.mode == "plan" && x.title.eq_ignore_ascii_case(title)) {
+                                if pc_updated > existing.updated_at {
+                                    existing.status = mapped_status.to_string();
+                                    if !steps.is_empty() { existing.steps = steps; }
+                                    existing.updated_at = pc_updated;
+                                }
+                                continue;
+                            }
+                        } else if st.data.flows.iter().any(|x| x.text == text) {
+                            continue;
+                        }
                         let wf = f.get("workflowSteps").cloned().filter(|v| v.is_array());
                         st.data.flows.insert(0, store::FlowItem {
-                            id: store::uid("fl"),
+                            id: store::uid(if is_plan { "pl" } else { "fl" }),
                             title: if title.is_empty() { text.chars().take(48).collect() } else { title.to_string() },
                             text: text.to_string(),
-                            status: f.get("status").and_then(Value::as_str).unwrap_or("open").to_string(),
+                            status: mapped_status.to_string(),
                             steps,
                             workflow_steps: wf,
-                            mode: "pc-sync".into(),
+                            mode: if is_plan { "plan".into() } else { "pc-sync".into() },
                             created_at: store::now_ms(),
-                            updated_at: store::now_ms(),
+                            updated_at: if pc_updated > 0 { pc_updated } else { store::now_ms() },
                         });
                         added_flows += 1;
                     }
@@ -826,6 +848,40 @@ pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeBridgeS
                         added_moms += 1;
                     }
                 }
+                if let Some(timers) = res.get("timers").and_then(Value::as_array) {
+                    let now = store::now_ms();
+                    for t in timers.iter().take(20) {
+                        let id = t.get("id").and_then(Value::as_str).unwrap_or("").trim();
+                        let label = t.get("label").and_then(Value::as_str).unwrap_or("Timer").trim();
+                        let status = t.get("status").and_then(Value::as_str).unwrap_or("running");
+                        if id.is_empty() || (status != "running" && status != "paused") {
+                            continue;
+                        }
+                        let rem = t.get("remainingMs").and_then(Value::as_i64).unwrap_or(0).max(0);
+                        let ends_at = t.get("endsAt").and_then(Value::as_i64).unwrap_or(now + rem);
+                        if status == "running" && ends_at <= now {
+                            continue;
+                        }
+                        let dur = t.get("totalMs").and_then(Value::as_i64).unwrap_or(rem).max(rem);
+                        if let Some(existing) = st.data.timers.iter_mut().find(|x| x.id == id) {
+                            existing.label = label.to_string();
+                            existing.remaining_ms = rem;
+                            existing.ends_at = ends_at;
+                            existing.status = status.to_string();
+                        } else if !st.data.timers.iter().any(|x| x.status != "done" && x.label.eq_ignore_ascii_case(label)) {
+                            st.data.timers.push(store::TimerItem {
+                                id: id.to_string(),
+                                label: label.to_string(),
+                                duration_ms: dur,
+                                remaining_ms: rem,
+                                ends_at,
+                                status: status.to_string(),
+                                created_at: now,
+                            });
+                            added_timers += 1;
+                        }
+                    }
+                }
                 if let Some(routines) = res.get("routines").and_then(Value::as_array) {
                     st.data.routines = routines.iter().take(30).map(|r| store::RoutineItem {
                         id: r.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
@@ -844,7 +900,7 @@ pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeBridgeS
                 }
                 let _ = st.save();
             }
-            json!({"ok":true,"output":format!("Synced two-way: pushed {pushed} -> PC; added {added_flows} flows, {added_facts} facts, {added_rems} reminders, {added_snips} snippets, {added_moms} moments; {routines_cnt} shared routines.")})
+            json!({"ok":true,"output":format!("Synced two-way: pushed {pushed} -> PC; added {added_flows} flows, {added_facts} facts, {added_rems} reminders, {added_snips} snippets, {added_moms} moments, {added_timers} timers; {routines_cnt} shared routines.")})
         }
         Err(e) => json!({"ok":false,"output":e}),
     };

@@ -45,6 +45,7 @@ object JarvisCoreBridge {
             if (!isLiveActive || !screenPollRunning) return
             val cfg = snapshot().optJSONObject("config")
             val eco = cfg?.optBoolean("battery_saver", true) != false
+            val proactive = cfg?.optBoolean("proactive_video", false) == true
             if (CaptureService.isRunning) {
                 val jpg = CaptureService.latestJpeg
                 if (jpg != null && jpg.isNotEmpty()) {
@@ -52,15 +53,20 @@ object JarvisCoreBridge {
                     val info = acc?.currentAppInfo()
                     val blocked = if (info != null) isSensitive(info["appLabel"].orEmpty(), info["packageName"].orEmpty()) else false
                     if (!blocked) {
-                        val sig = "${jpg.size}:${jpg.firstOrNull()}:${jpg[jpg.size / 2]}:${jpg.lastOrNull()}"
-                        if (sig != lastScreenSig) {
-                            lastScreenSig = sig
+                        if (proactive) {
+                            // Rust's 2-frame ProactiveFrameGate needs consecutive ticks to verify changes and actions.
                             pushFrame(jpg)
+                        } else {
+                            val sig = "${jpg.size}:${jpg.firstOrNull()}:${jpg[jpg.size / 2]}:${jpg.lastOrNull()}"
+                            if (sig != lastScreenSig) {
+                                lastScreenSig = sig
+                                pushFrame(jpg)
+                            }
                         }
                     }
                 }
             }
-            main.postDelayed(this, if (eco) 1800L else 1000L)
+            main.postDelayed(this, if (proactive) 900L else if (eco) 1800L else 1000L)
         }
     }
 

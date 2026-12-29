@@ -1,4 +1,4 @@
-use crate::config::{LIVE_MODELS, LOOKS};
+use crate::config::{LIVE_MODELS, LOOKS, TONES};
 use crate::store::{
     looks_secret, now_ms, uid, CommitmentItem, FactItem, FlowItem, MomentItem, NoteItem,
     SnippetItem, Store, TimerItem, UndoEntry,
@@ -17,17 +17,19 @@ pub fn tool_specs() -> Vec<(&'static str, &'static str, Value, bool)> {
         ("phone_act", "UI actions: tap_index, tap_pos, long_press, scroll, swipe, key, wait_for, list_apps, current_app.", json!({"type":"object","properties":{"action":{"type":"string","enum":["tap_index","tap_pos","long_press","scroll","swipe","key","wait_for","list_apps","current_app"]},"index":n(),"text":s(),"x":n(),"y":n(),"x1":n(),"y1":n(),"x2":n(),"y2":n(),"durationMs":n(),"direction":{"type":"string","enum":["up","down","left","right"]},"key":s(),"gone":b(),"timeoutMs":n()},"required":["action"]}), true),
         ("phone_workflow", "Run up to 25 steps atomically in ONE call (or replay/save via saved/saveAs).", json!({"type":"object","properties":{"steps":{"type":"array","items":{"type":"object"}},"saved":s(),"saveAs":s(),"stopOnError":b(),"readAfter":b()}}), true),
         ("phone_screenshot", "Capture current screen image to inspect visually.", json!({"type":"object","properties":{}}), true),
-        ("phone_alarm", "Set Android Clock alarm or timer (skipUi defaults true).", json!({"type":"object","properties":{"type":{"type":"string","enum":["alarm","timer"]},"hour":n(),"minute":n(),"minutes":n(),"seconds":n(),"label":s(),"skipUi":b()},"required":["type"]}), true),
-        ("phone_system", "Hardware/telemetry: battery, volume, brightness, torch, network, overlay, clipboard_get, clipboard_set, notifications, device_info, usage_stats, sensors, dumpsys, routine.", json!({"type":"object","properties":{"action":{"type":"string","enum":["battery","volume","brightness","torch","network","overlay","clipboard_get","clipboard_set","notifications","device_info","usage_stats","sensors","dumpsys","routine"]},"subAction":s(),"mode":s(),"stream":s(),"value":n(),"command":s(),"on":b(),"text":s(),"name":s(),"service":s(),"hours":n()},"required":["action"]}), true),
-        ("phone_intent", "Intents: open_url, open_settings, sms_draft, dial, calendar_add, share, web_search.", json!({"type":"object","properties":{"action":{"type":"string","enum":["open_url","open_settings","sms_draft","dial","calendar_add","share","web_search"]},"url":s(),"panel":s(),"to":s(),"body":s(),"number":s(),"title":s(),"description":s(),"location":s(),"text":s(),"query":s()},"required":["action"]}), true),
+        ("phone_draw", "Draw interactive overlays on screen over any app (0..1000 coords): action=annotate (shapes array: rect/circle/spotlight/arrow/label with x,y,w,h,x2,y2,r,label,color), pen (open user freehand annotation pen), or clear. Great for pointing at buttons, highlighting text, or explaining UI.", json!({"type":"object","properties":{"action":{"type":"string","enum":["annotate","pen","clear"]},"shapes":{"type":"array","items":{"type":"object"}},"clearFirst":b(),"durationSec":n(),"color":s()},"required":["action"]}), true),
+        ("phone_show_card", "Show PC-style interactive LED visual cards floating over any app: kind=answer|note|code|table|bars|flow|checklist|quiz|timeline|sources|clear. Pass title + text/headers+rows/items/steps/question+options+answerIndex+explanation.", json!({"type":"object","properties":{"kind":{"type":"string","enum":["answer","note","code","table","bars","chart","flow","checklist","list","quiz","timeline","sources","clear"]},"title":s(),"text":s(),"color":s(),"headers":{"type":"array","items":s()},"rows":{"type":"array","items":{"type":"array","items":s()}},"items":{"type":"array","items":{"type":"object"}},"steps":{"type":"array","items":s()},"question":s(),"options":{"type":"array","items":s()},"answerIndex":n(),"explanation":s()},"required":["kind"]}), true),
+        ("phone_alarm", "Android Clock alarms/timers: set (with optional repeat days mon..sun & vibrate), show_alarms, show_timers, dismiss, snooze.", json!({"type":"object","properties":{"action":{"type":"string","enum":["set","show_alarms","show_timers","dismiss","snooze"]},"type":{"type":"string","enum":["alarm","timer"]},"hour":n(),"minute":n(),"minutes":n(),"seconds":n(),"label":s(),"days":s(),"vibrate":b(),"skipUi":b()}}), true),
+        ("phone_system", "Hardware/telemetry/comms/gallery: battery, volume (set/ringer/dnd/media), brightness, torch, network, overlay, clipboard_get, clipboard_set, notifications, reply_notification (target/app/text via RemoteInput), auto_reply (subAction=add|list|remove|clear|pause|resume, target, app, text, maxReplies), read_otp (last 10m OTP — never save), media (subAction=recent|search|folders|share|open, kind=image|video|all, query, limit, uri), device_info, usage_stats, sensors, dumpsys, routine.", json!({"type":"object","properties":{"action":{"type":"string","enum":["battery","volume","brightness","torch","network","overlay","clipboard_get","clipboard_set","notifications","reply_notification","auto_reply","read_otp","media","device_info","usage_stats","sensors","dumpsys","routine"]},"subAction":s(),"mode":s(),"stream":s(),"value":n(),"command":s(),"on":b(),"text":s(),"target":s(),"app":s(),"query":s(),"kind":s(),"uri":s(),"limit":n(),"maxReplies":n(),"name":s(),"service":s(),"hours":n()},"required":["action"]}), true),
+        ("phone_intent", "Assistant intents: open_url, open_settings (wifi/bt/dnd/alarms/location/nfc/airplane/apps/data/date_time/...), sms_draft, email_draft, dial, calendar_add (supports startMs/endMs/allDay), play_media, navigate (driving/walking/biking), take_photo (photo/video), share, web_search.", json!({"type":"object","properties":{"action":{"type":"string","enum":["open_url","open_settings","sms_draft","email_draft","dial","calendar_add","play_media","navigate","take_photo","share","web_search"]},"url":s(),"panel":s(),"to":s(),"cc":s(),"subject":s(),"body":s(),"number":s(),"title":s(),"description":s(),"location":s(),"destination":s(),"mode":s(),"package":s(),"startMs":n(),"endMs":n(),"allDay":b(),"text":s(),"query":s()},"required":["action"]}), true),
         ("phone_setting", "Read or update allowlisted system/secure/global setting.", json!({"type":"object","properties":{"action":{"type":"string","enum":["get","set"]},"namespace":{"type":"string","enum":["system","secure","global"]},"key":s(),"value":s()},"required":["action","namespace","key"]}), false),
         ("pc_bridge", "Full paired PC Jarvis access: status, ask, messages, stop, sync_all (two-way memory & routines), list_tools, call_tool (run ANY PC tool), agent (start/tell/answer/list/report/stop background PC agent), routine (list/add/run/pause/resume/remove shared routine).", json!({"type":"object","properties":{"action":{"type":"string","enum":["status","ask","messages","stop","sync_flows","sync_all","list_tools","call_tool","agent","routine"]},"subAction":s(),"toolName":s(),"toolArgs":{"type":"object"},"text":s(),"brief":s(),"title":s(),"id":s(),"type":s(),"returns":s(),"due":s(),"repeat":s(),"interrupt":b(),"since":n()},"required":["action"]}), true),
-        ("web_search", "Native keyless web search (DuckDuckGo + Wikipedia fallback) returning live titles/snippets/URLs without opening a browser; pass url instead to fetch a public webpage as clean text.", json!({"type":"object","properties":{"query":s(),"url":s(),"limit":n()}}), true),
+        ("web_search", "Native keyless web search (DuckDuckGo + Wikipedia fallback), OR pass url to read a FULL webpage as Markdown with headings, [text](url) links, a Links list, and offset/maxChars pagination to read long pages completely.", json!({"type":"object","properties":{"query":s(),"url":s(),"limit":n(),"offset":n(),"maxChars":n(),"includeLinks":b()}}), true),
         ("timer", "Countdown timers: set, list, pause, resume, extend, cancel.", json!({"type":"object","properties":{"action":{"type":"string","enum":["set","list","pause","resume","extend","cancel"]},"id":s(),"duration":s(),"label":s()},"required":["action"]}), true),
         ("snippet", "Snippets vault: save, list, search, get, copy, delete.", json!({"type":"object","properties":{"action":{"type":"string","enum":["save","list","search","get","copy","delete"]},"id":s(),"title":s(),"text":s(),"query":s(),"tags":s()},"required":["action"]}), true),
         ("undo", "Undo last saved note, snippet, flow deletion, or clipboard change.", json!({"type":"object","properties":{}}), true),
         ("privacy_guard", "Privacy Guard: status, enable, disable, add, remove.", json!({"type":"object","properties":{"action":{"type":"string","enum":["status","enable","disable","add","remove"]},"entry":s()},"required":["action"]}), true),
-        ("flows", "Flows memory & multi-turn plans: add, search, list, update, remove, plan (create numbered multi-turn plan), plan_next (mark current step done and continue automatically).", json!({"type":"object","properties":{"action":{"type":"string","enum":["add","search","list","update","remove","plan","plan_next"]},"id":s(),"title":s(),"text":s(),"query":s(),"status":s(),"steps":s(),"note":s(),"addStep":s()},"required":["action"]}), true),
+        ("flows", "Flows memory & long-duration multi-turn plans: add, search, list, update, remove, plan (create numbered plan), plan_next (mark current step done & continue), plan_skip (skip step & continue), plan_pause, plan_resume (continue where stopped), plan_cancel, plan_status.", json!({"type":"object","properties":{"action":{"type":"string","enum":["add","search","list","update","remove","plan","plan_next","plan_skip","plan_pause","plan_resume","plan_cancel","plan_status"]},"id":s(),"title":s(),"text":s(),"query":s(),"status":s(),"steps":s(),"note":s(),"addStep":s()},"required":["action"]}), true),
         ("memory", "Facts & reminders: remember_fact, forget_fact, add_reminder, list_reminders, update_reminder, snooze.", json!({"type":"object","properties":{"action":{"type":"string","enum":["remember_fact","forget_fact","add_reminder","list_reminders","update_reminder","snooze"]},"id":s(),"text":s(),"query":s(),"due":s(),"repeat":s(),"status":s(),"minutes":n()},"required":["action"]}), true),
         ("moments", "Saved moments: save, search, list, forget.", json!({"type":"object","properties":{"action":{"type":"string","enum":["save","search","list","forget"]},"id":s(),"title":s(),"note":s(),"tags":s(),"query":s()},"required":["action"]}), true),
         ("notes", "Second brain notes: read, write, search, list.", json!({"type":"object","properties":{"action":{"type":"string","enum":["read","write","search","list"]},"query":s(),"title":s(),"body":s(),"tags":s()},"required":["action"]}), true),
@@ -72,7 +74,8 @@ pub fn is_parallel_read(name: &str, args: &Value) -> bool {
     match name {
         "phone_read_screen" => true,
         "phone_act" => matches!(args.get("action").and_then(Value::as_str), Some("list_apps" | "current_app")),
-        "phone_system" => matches!(args.get("action").and_then(Value::as_str), Some("battery" | "network" | "device_info" | "notifications" | "usage_stats" | "sensors" | "dumpsys")),
+        "phone_system" => matches!(args.get("action").and_then(Value::as_str), Some("battery" | "network" | "device_info" | "notifications" | "read_otp" | "usage_stats" | "sensors" | "dumpsys"))
+            || (args.get("action").and_then(Value::as_str) == Some("media") && matches!(args.get("subAction").and_then(Value::as_str), None | Some("recent" | "search" | "folders"))),
         "flows" | "moments" | "notes" => matches!(args.get("action").and_then(Value::as_str), Some("search" | "list" | "read")),
         "memory" => args.get("action").and_then(Value::as_str) == Some("list_reminders"),
         "timer" => args.get("action").and_then(Value::as_str) == Some("list"),
@@ -85,6 +88,82 @@ pub fn is_parallel_read(name: &str, args: &Value) -> bool {
 
 pub fn is_urgent_tool(name: &str) -> bool {
     matches!(name, "phone_screenshot" | "phone_read_screen" | "phone_workflow" | "pc_bridge")
+}
+
+pub const PROACTIVE_CONFIRM_FRAMES: usize = 2;
+
+/// Phone UI/device actions whose spoken confirmation waits for 2 post-action proactive video frames when proactive video is ON.
+pub fn is_visual_confirm_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "phone_open_app"
+            | "phone_tap_text"
+            | "phone_type"
+            | "phone_act"
+            | "phone_workflow"
+            | "phone_alarm"
+            | "phone_intent"
+            | "phone_setting"
+            | "phone_system"
+    )
+}
+
+pub const MAX_GOAL_STRATEGIES: u32 = 12;
+
+/// True when an investigation/action tool succeeded without throwing but returned an empty / not-found miss.
+pub fn is_soft_miss(name: &str, output: &str) -> bool {
+    if !matches!(
+        name,
+        "phone_open_app" | "phone_tap_text" | "phone_type" | "phone_read_screen" | "phone_act" | "phone_workflow" | "pc_bridge"
+    ) {
+        return false;
+    }
+    let t = output.trim();
+    if t.is_empty() || t.len() > 600 {
+        return false;
+    }
+    let low = t.to_lowercase();
+    [
+        "no devices", "not found", "no matching", "0 results", "no matches",
+        "unable to connect", "cannot connect", "failed to connect", "connection refused",
+        "offline", "unreachable", "timed out", "no control matching", "no editable field",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+        || (low.contains("list of devices attached") && low.lines().count() <= 1)
+}
+
+/// Autonomous 12-strategy Live goal-loop directive appended to failed or soft-miss tool outputs.
+/// Skips safety/permission/user-cancel errors so policy boundaries are never retried.
+pub fn analyze_tool_failure(trace: &[String], name: &str, is_error: bool, output: &str, attempt: u32) -> Option<String> {
+    let looks_err = is_error || output.starts_with("Error:") || is_soft_miss(name, output);
+    if !looks_err {
+        return None;
+    }
+    let low = output.to_lowercase();
+    if low.contains("blocked by privacy guard")
+        || low.contains("refused")
+        || low.contains("cancelled")
+        || low.contains("accessibility is off")
+        || low.contains("not allowlisted")
+        || low.contains("permission")
+    {
+        return None;
+    }
+    let seq = if trace.is_empty() { String::new() } else { format!(" · trace={}", trace.iter().rev().take(5).rev().cloned().collect::<Vec<_>>().join(" -> ")) };
+    if attempt > MAX_GOAL_STRATEGIES {
+        return Some(format!(
+            "\n[GOAL_STOP {MAX_GOAL_STRATEGIES}/{MAX_GOAL_STRATEGIES}{seq}] {name} hit the strategy budget — stop retrying and honestly summarize every distinct angle checked and what blocked it."
+        ));
+    }
+    let web_hint = if attempt >= 2 {
+        " After 2+ failed strategies, call web_search once (or switch tool class) to discover alternate ways before trying the next angle."
+    } else {
+        ""
+    };
+    Some(format!(
+        "\n[GOAL_LOOP {attempt}/{MAX_GOAL_STRATEGIES}{seq}] Keep working silently on this goal — do NOT explain failure yet: (1) verify current state; (2) check how prior steps affected the target; (3) try a genuinely different strategy (different tool, query, command, path, or UI step — never repeat the same call).{web_hint}"
+    ))
 }
 
 /// Runs pure Rust store tools locally; returns None when the tool must be dispatched to Android OS / PC bridge.
@@ -174,45 +253,6 @@ pub fn execute_local(store: &mut Store, name: &str, args: &Value, version: &str)
                         Ok(format!("Added \"{entry}\" to Privacy Guard."))
                     }
                 }
-                "plan" => {
-                    let title = { let t = str_arg("title"); if t.is_empty() { "Execution plan".into() } else { t } };
-                    let steps: Vec<String> = str_arg("steps").split('|').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
-                    if steps.is_empty() { return Some(Err("plan needs pipe-separated steps.".into())); }
-                    let first = steps[0].clone();
-                    let f = FlowItem {
-                        id: uid("pl"), title: title.clone(), text: format!("Multi-turn plan ({} steps)", steps.len()),
-                        status: "active".into(), steps, workflow_steps: None, mode: "plan".into(), created_at: now_ms(), updated_at: now_ms(),
-                    };
-                    let id = f.id.clone();
-                    store.data.flows.insert(0, f);
-                    let _ = store.save();
-                    Ok(format!("[PLAN_CONTINUE] Created plan [{id}] \"{title}\". Execute step 1 now: {first}"))
-                }
-                "plan_next" => {
-                    let id = str_arg("id");
-                    let note = str_arg("note");
-                    let pos = store.data.flows.iter().position(|f| if id.is_empty() { f.mode == "plan" && f.status == "active" } else { f.id == id });
-                    let Some(idx) = pos else { return Some(Err("No active plan found.".into())); };
-                    let f = &mut store.data.flows[idx];
-                    let done_step = f.steps.iter_mut().find(|s| !s.starts_with("✓ "));
-                    let finished = if let Some(s) = done_step {
-                        *s = format!("✓ {s}{}", if note.is_empty() { String::new() } else { format!(" ({note})") });
-                        f.steps.iter().find(|x| !x.starts_with("✓ ")).cloned()
-                    } else { None };
-                    f.updated_at = now_ms();
-                    let pid = f.id.clone();
-                    let ptitle = f.title.clone();
-                    if let Some(next_step) = finished {
-                        let done_cnt = f.steps.iter().filter(|x| x.starts_with("✓ ")).count();
-                        let total = f.steps.len();
-                        let _ = store.save();
-                        Ok(format!("[PLAN_CONTINUE] Plan [{pid}] \"{ptitle}\" ({done_cnt}/{total}). Next step: {next_step}"))
-                    } else {
-                        f.status = "done".into();
-                        let _ = store.save();
-                        Ok(format!("Plan [{pid}] \"{ptitle}\" completed — all steps done."))
-                    }
-                }
                 "remove" => {
                     let entry = str_arg("entry").to_lowercase();
                     let before = store.data.config.privacy_extra.len();
@@ -277,23 +317,27 @@ pub fn execute_local(store: &mut Store, name: &str, args: &Value, version: &str)
                     let _ = store.save();
                     Ok(format!("[PLAN_CONTINUE] Created plan [{id}] \"{title}\". Execute step 1 now: {first}"))
                 }
-                "plan_next" => {
+                "plan_next" | "plan_skip" => {
+                    let skip = str_arg("action") == "plan_skip";
                     let id = str_arg("id");
                     let note = str_arg("note");
+                    let is_done = |s: &str| s.starts_with("✓ ") || s.starts_with("⊘ ");
                     let pos = store.data.flows.iter().position(|f| if id.is_empty() { f.mode == "plan" && f.status == "active" } else { f.id == id });
                     let Some(idx) = pos else { return Some(Err("No active plan found.".into())); };
                     let f = &mut store.data.flows[idx];
-                    let done_step = f.steps.iter_mut().find(|s| !s.starts_with("✓ "));
+                    let mark = if skip { "⊘" } else { "✓" };
+                    let done_step = f.steps.iter_mut().find(|s| !is_done(s));
                     let finished = if let Some(s) = done_step {
-                        *s = format!("✓ {s}{}", if note.is_empty() { String::new() } else { format!(" ({note})") });
-                        f.steps.iter().find(|x| !x.starts_with("✓ ")).cloned()
+                        *s = format!("{mark} {s}{}", if note.is_empty() { String::new() } else { format!(" ({note})") });
+                        f.steps.iter().find(|x| !is_done(x)).cloned()
                     } else { None };
                     f.updated_at = now_ms();
                     let pid = f.id.clone();
                     let ptitle = f.title.clone();
                     if let Some(next_step) = finished {
-                        let done_cnt = f.steps.iter().filter(|x| x.starts_with("✓ ")).count();
+                        let done_cnt = f.steps.iter().filter(|x| is_done(x)).count();
                         let total = f.steps.len();
+                        f.status = "active".into();
                         let _ = store.save();
                         Ok(format!("[PLAN_CONTINUE] Plan [{pid}] \"{ptitle}\" ({done_cnt}/{total}). Next step: {next_step}"))
                     } else {
@@ -301,6 +345,64 @@ pub fn execute_local(store: &mut Store, name: &str, args: &Value, version: &str)
                         let _ = store.save();
                         Ok(format!("Plan [{pid}] \"{ptitle}\" completed — all steps done."))
                     }
+                }
+                "plan_pause" => {
+                    let id = str_arg("id");
+                    let pos = store.data.flows.iter().position(|f| if id.is_empty() { f.mode == "plan" && f.status == "active" } else { f.id == id });
+                    let Some(idx) = pos else { return Some(Err("No active plan to pause.".into())); };
+                    let f = &mut store.data.flows[idx];
+                    f.status = "paused".into();
+                    f.updated_at = now_ms();
+                    let pid = f.id.clone();
+                    let ptitle = f.title.clone();
+                    let _ = store.save();
+                    Ok(format!("Paused plan [{pid}] \"{ptitle}\"."))
+                }
+                "plan_resume" => {
+                    let id = str_arg("id");
+                    let pos = store.data.flows.iter().position(|f| if id.is_empty() { f.mode == "plan" && (f.status == "paused" || f.status == "active") } else { f.id == id });
+                    let Some(idx) = pos else { return Some(Err("No paused or active plan to resume.".into())); };
+                    let is_done = |s: &str| s.starts_with("✓ ") || s.starts_with("⊘ ");
+                    let f = &mut store.data.flows[idx];
+                    let Some(next_step) = f.steps.iter().find(|x| !is_done(x)).cloned() else {
+                        f.status = "done".into();
+                        let pid = f.id.clone();
+                        let _ = store.save();
+                        return Some(Ok(format!("Plan [{pid}] already has all steps complete.")));
+                    };
+                    f.status = "active".into();
+                    f.updated_at = now_ms();
+                    let done_cnt = f.steps.iter().filter(|x| is_done(x)).count();
+                    let total = f.steps.len();
+                    let pid = f.id.clone();
+                    let ptitle = f.title.clone();
+                    let _ = store.save();
+                    Ok(format!("[PLAN_CONTINUE] Resumed plan [{pid}] \"{ptitle}\" ({done_cnt}/{total}). Execute next step now: {next_step}"))
+                }
+                "plan_cancel" => {
+                    let id = str_arg("id");
+                    let pos = store.data.flows.iter().position(|f| if id.is_empty() { f.mode == "plan" && (f.status == "active" || f.status == "paused") } else { f.id == id });
+                    let Some(idx) = pos else { return Some(Err("No plan found to cancel.".into())); };
+                    let f = &mut store.data.flows[idx];
+                    f.status = "cancelled".into();
+                    f.updated_at = now_ms();
+                    let pid = f.id.clone();
+                    let ptitle = f.title.clone();
+                    let _ = store.save();
+                    Ok(format!("Cancelled plan [{pid}] \"{ptitle}\"."))
+                }
+                "plan_status" => {
+                    let is_done = |s: &str| s.starts_with("✓ ") || s.starts_with("⊘ ");
+                    let plans: Vec<String> = store.data.flows.iter()
+                        .filter(|f| f.mode == "plan" && matches!(f.status.as_str(), "active" | "paused"))
+                        .take(5)
+                        .map(|f| {
+                            let done_cnt = f.steps.iter().filter(|x| is_done(x)).count();
+                            let next = f.steps.iter().find(|x| !is_done(x)).map(String::as_str).unwrap_or("none");
+                            format!("[{}] ({} {}/{}) {} — next: {}", f.id, f.status, done_cnt, f.steps.len(), f.title, next)
+                        })
+                        .collect();
+                    Ok(if plans.is_empty() { "No active or paused plans.".into() } else { plans.join("\n") })
                 }
                 "remove" => {
                     let id = str_arg("id");
@@ -595,6 +697,7 @@ pub fn execute_local(store: &mut Store, name: &str, args: &Value, version: &str)
                     match k.as_str() {
                         "liveModel" if LIVE_MODELS.contains(&v.as_str()) => c.live_model = v.clone(),
                         "look" if LOOKS.contains(&v.as_str()) => c.look = v.clone(),
+                        "tone" if TONES.contains(&v.as_str()) => c.tone = v.clone(),
                         "audioMode" => c.audio_mode = if v == "assistant" { "assistant".into() } else { "comm".into() },
                         "bargeIn" => c.barge_in = v.eq_ignore_ascii_case("true"),
                         "proactiveVideo" => c.proactive_video = v.eq_ignore_ascii_case("true"),
@@ -638,18 +741,37 @@ mod tests {
 
     #[test]
     fn lean_tool_count_and_local_execution() {
-        assert_eq!(tool_specs().len(), 22);
+        assert_eq!(tool_specs().len(), 24);
         let dir = std::env::temp_dir().join(format!("jarvis-tools-{}", uid("tl")));
         let mut st = Store::open(&dir);
         let out = execute_local(&mut st, "timer", &json!({"action":"set","duration":"5m","label":"Tea"}), "0.3.0").unwrap().unwrap();
         assert!(out.contains("Tea"));
-        let p1 = execute_local(&mut st, "flows", &json!({"action":"plan","title":"Setup","steps":"Check battery | Sync PC"}), "0.3.0").unwrap().unwrap();
+        let p1 = execute_local(&mut st, "flows", &json!({"action":"plan","title":"Setup","steps":"Check battery | Sync PC | Verify"}), "0.3.0").unwrap().unwrap();
         assert!(p1.starts_with("[PLAN_CONTINUE]"));
+        let ps = execute_local(&mut st, "flows", &json!({"action":"plan_status"}), "0.3.0").unwrap().unwrap();
+        assert!(ps.contains("0/3") && ps.contains("Check battery"));
+        let pp = execute_local(&mut st, "flows", &json!({"action":"plan_pause"}), "0.3.0").unwrap().unwrap();
+        assert!(pp.contains("Paused"));
+        let pr = execute_local(&mut st, "flows", &json!({"action":"plan_resume"}), "0.3.0").unwrap().unwrap();
+        assert!(pr.starts_with("[PLAN_CONTINUE]") && pr.contains("Check battery"));
         let p2 = execute_local(&mut st, "flows", &json!({"action":"plan_next","note":"ok"}), "0.3.0").unwrap().unwrap();
         assert!(p2.starts_with("[PLAN_CONTINUE]") && p2.contains("Sync PC"));
-        let p3 = execute_local(&mut st, "flows", &json!({"action":"plan_next"}), "0.3.0").unwrap().unwrap();
-        assert!(p3.contains("completed"));
+        let p3 = execute_local(&mut st, "flows", &json!({"action":"plan_skip","note":"offline"}), "0.3.0").unwrap().unwrap();
+        assert!(p3.starts_with("[PLAN_CONTINUE]") && p3.contains("Verify"));
+        let p4 = execute_local(&mut st, "flows", &json!({"action":"plan_next"}), "0.3.0").unwrap().unwrap();
+        assert!(p4.contains("completed"));
+        let pc = execute_local(&mut st, "flows", &json!({"action":"plan","title":"AbortMe","steps":"A | B"}), "0.3.0").unwrap().unwrap();
+        assert!(pc.starts_with("[PLAN_CONTINUE]"));
+        let pcan = execute_local(&mut st, "flows", &json!({"action":"plan_cancel"}), "0.3.0").unwrap().unwrap();
+        assert!(pcan.contains("Cancelled"));
         assert!(execute_local(&mut st, "phone_open_app", &json!({"name":"Settings"}), "0.3.0").is_none());
+        let trace = vec!["phone_open_app(ok)".to_string(), "phone_act(ok)".to_string(), "phone_tap_text(FAIL)".to_string()];
+        let r1 = analyze_tool_failure(&trace, "phone_tap_text", true, "No control matching \"X\"", 1).unwrap();
+        assert!(r1.contains("[GOAL_LOOP 1/12") && r1.contains("phone_open_app(ok)"));
+        let r2 = analyze_tool_failure(&trace, "pc_bridge", false, "List of devices attached\n", 2).unwrap();
+        assert!(r2.contains("[GOAL_LOOP 2/12") && r2.contains("web_search"));
+        assert!(analyze_tool_failure(&trace, "phone_tap_text", true, "Blocked by Privacy Guard (bank).", 1).is_none());
+        assert!(analyze_tool_failure(&trace, "phone_tap_text", true, "No control matching \"X\"", 13).unwrap().contains("[GOAL_STOP 12/12"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

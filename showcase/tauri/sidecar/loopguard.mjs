@@ -15,6 +15,7 @@ export const LOOP_MESSAGE = `nothing changed after ${LOOP_LIMIT} tries: stop, ta
 // Eric's Live call tried one goal (tick Public, then Save) 12 ways in one turn; raise these if real work gets cut off.
 export const GOAL_LIMIT = 2;
 export const FAIL_LIMIT = 3;
+export const STRATEGY_LIMIT = 12;
 // ponytail: checks that ran nothing (a stale screenshot) that are free per request before they count as failures, so
 // take_screenshot then a stale click_at can't alternate forever. Eric's v0.2.9 Live call needed 2 in one turn.
 export const RAN_NOTHING_FREE = 3;
@@ -97,9 +98,37 @@ const harmless = (args) => Array.isArray(args?.steps) && args.steps.length > 0 &
  *  current request's number (a Classic message or a Live turn); the repeat count starts over with each new one.
  *  goals: also stop failing act_in_app by goal and count (GOAL_LIMIT, FAIL_LIMIT); off for the operator agent, whose
  *  whole job is one request. */
-export function guardTools(tools, { log = () => {}, request = () => 0, goals = false, stealth = () => false } = {}) {
+const NON_RECOVERABLE = new Set(['blocked', 'needs_yes', 'actions_off', 'declined', 'aborted', 'loop_guard', 'permission', 'needs_look']);
+const SOFT_MISS_TOOLS = new Set(['run_command', 'search_files', 'list_files', 'list_windows', 'read_window', 'act_in_app', 'open', 'phone_action', 'phone_status']);
+const SOFT_MISS_RE = /\b(no devices|list of devices attached\s*$|not found|no matching|0 results|no matches|unable to connect|cannot connect|failed to connect|connection refused|offline|unreachable)\b/i;
+
+/** True when an investigation/action tool succeeded at exit-code level but returned an empty / not-found miss. */
+export function isSoftMiss(name, raw) {
+  if (!SOFT_MISS_TOOLS.has(name) || typeof raw !== 'string') return false;
+  const t = raw.trim();
+  if (!t || t.length > 600) return false;
+  return SOFT_MISS_RE.test(t);
+}
+
+/** General analyze-and-recover / agentic goal-loop guidance attached to failed or soft-miss tool results. */
+export function recoveryNote(reason, attempt, trace = [], maxStrategies = 2) {
+  if (NON_RECOVERABLE.has(reason)) return '';
+  const path = trace.length ? ` · trace=${trace.slice(-5).join(' -> ')}` : '';
+  if (attempt > maxStrategies) {
+    return `\n[GOAL_STOP ${maxStrategies}/${maxStrategies} · reason=${reason}${path}] Strategy budget reached — stop retrying and honestly summarize every distinct angle checked and what blocked it.`;
+  }
+  const webHint = attempt >= 2
+    ? ' After 2+ failed strategies, call web_search once (or switch tool class) to discover alternate ways before trying the next angle.'
+    : '';
+  if (maxStrategies <= 2) {
+    return `\n[RECOVERY ${attempt}/${maxStrategies} · reason=${reason}${path}] Analyze before retrying: (1) verify current state (it may have succeeded after a delay, opened a dialog, or changed view); (2) check how the prior step affected the target (scrolled it away, hid it, changed tabs, or covered it); (3) if unsure how this app, website, or command actually works, run one quick web_search to learn its mechanism (shortcuts, hidden UI, direct URL, or CLI flags); (4) retry with a genuinely different approach — never repeat the identical failing call.`;
+  }
+  return `\n[GOAL_LOOP ${attempt}/${maxStrategies} · reason=${reason}${path}] Keep working silently on this goal — do NOT explain failure yet: (1) verify current state; (2) check how prior steps affected the target; (3) try a genuinely different strategy (different command, flag, tool, path, UI action, or check — never repeat the same call).${webHint}`;
+}
+
+export function guardTools(tools, { log = () => {}, request = () => 0, goals = false, failLimit = FAIL_LIMIT, strategyLimit = 2, onGoalLoop = null, stealth = () => false } = {}) {
   let last = null; // the latest call that ran in this request: { key, sig, same, req }
-  let fails = { req: null, n: 0, by: new Map(), free: 0 }; // failed act_in_app calls this request, in all and by goal
+  let fails = { req: null, n: 0, by: new Map(), pixels: 0, free: 0, trace: [], strategies: 0 }; // failed act_in_app + agentic goal-loop trace
   const lastSig = new Map(); // tool name → its latest result's digest
   for (const t of tools) {
     const run = t.execute;
@@ -114,12 +143,12 @@ export function guardTools(tools, { log = () => {}, request = () => 0, goals = f
         throw new Error(LOOP_MESSAGE);
       }
       const goal = goals ? goalOf(t.name, args) : null;
-      if (fails.req !== req) fails = { req, n: 0, by: new Map(), pixels: 0, free: 0 };
+      if (fails.req !== req) fails = { req, n: 0, by: new Map(), pixels: 0, free: 0, trace: [], strategies: 0 };
       const mine = fails; // counted into the request this call started in, even if it ends in a later one
-      // FAIL_LIMIT spent on words or ids still leaves clicking by pixels GOAL_LIMIT tries in all (worked or not: a
+      // failLimit spent on words or ids still leaves clicking by pixels GOAL_LIMIT tries in all (worked or not: a
       // click_at rarely fails): a canvas page (Google Docs) has no words for click_text to find, and a click_at from a
       // fresh screenshot is a different way in. Never one that selects all or deletes: stuck is no time to wipe a page.
-      const stuck = fails.n >= FAIL_LIMIT;
+      const stuck = fails.n >= failLimit;
       if (goals && t.name === 'act_in_app' && !harmless(args) && ((stuck && (goal !== AT || fails.pixels >= GOAL_LIMIT || wipes(args))) || (goal && (fails.by.get(goal) ?? 0) >= GOAL_LIMIT))) {
         log('tool_outcome', { id, name: t.name, ok: false, reason: 'loop_guard', fails: fails.n });
         trace({ name: t.name, ok: false, reason: 'stuck' });
@@ -142,6 +171,27 @@ export function guardTools(tools, { log = () => {}, request = () => 0, goals = f
       }
       // A goal that worked starts over (every page of a wizard ends in "Next": one goal, many pages). A check that
       // stopped the call before anything ran (ranNothing: the screenshot was out of date) isn't a try at it, for the first RAN_NOTHING_FREE in a request.
+      if (!ctx?.signal?.aborted) {
+        const rawMsg = err ? String(err?.message ?? err) : '';
+        const soft = !err && strategyLimit > 2 && isSoftMiss(t.name, raw);
+        const code = err ? reasonOf(rawMsg) : soft ? 'not_found' : 'ok';
+        mine.trace.push(`${t.name}(${err || soft ? `FAIL:${code}` : 'ok'})`);
+        if (mine.trace.length > 8) mine.trace.shift();
+        if ((err && !err?.ranNothing && !NON_RECOVERABLE.has(code)) || soft) {
+          mine.strategies++;
+          const note = recoveryNote(code, mine.strategies, mine.trace, strategyLimit);
+          if (note) {
+            if (err && !rawMsg.includes('[RECOVERY ') && !rawMsg.includes('[GOAL_')) {
+              err = Object.assign(new Error(`${rawMsg}${note}`), err);
+            } else if (soft) {
+              raw = `${raw}${note}`;
+            }
+          }
+          if (onGoalLoop && mine.strategies <= strategyLimit) {
+            try { onGoalLoop({ name: t.name, code, strategy: mine.strategies, maxStrategies: strategyLimit, req }); } catch {}
+          }
+        }
+      }
       if (goals && t.name === 'act_in_app' && !ctx?.signal?.aborted && !(err?.ranNothing && mine.free++ < RAN_NOTHING_FREE)) { if (err) { mine.n++; if (goal) mine.by.set(goal, (mine.by.get(goal) ?? 0) + 1); } else if (goal) mine.by.delete(goal); }
       if (err) throw err;
       return raw;

@@ -2,8 +2,11 @@ package com.hugol.jarvisphone
 
 import android.app.ActivityManager
 import android.app.AppOpsManager
+import android.app.NotificationManager
+import android.app.SearchManager
 import android.app.usage.UsageStatsManager
 import android.bluetooth.BluetoothManager
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -28,6 +31,7 @@ import android.os.StatFs
 import android.os.SystemClock
 import android.provider.AlarmClock
 import android.provider.CalendarContract
+import android.provider.MediaStore
 import android.provider.Settings
 import android.view.KeyEvent
 import androidx.core.content.ContextCompat
@@ -43,6 +47,10 @@ import java.util.concurrent.atomic.AtomicReference
 class DeviceHands(private val ctx: Context) {
     private val main = Handler(Looper.getMainLooper())
     private var torchOn = false
+    @Volatile var cancelWorkflow = false
+    @Volatile var activeWorkflowTitle: String? = null
+
+    fun cancelActiveWorkflow() { cancelWorkflow = true }
 
     private val safeSystem = setOf("screen_off_timeout", "screen_brightness", "screen_brightness_mode", "accelerometer_rotation", "font_scale", "haptic_feedback_enabled", "sound_effects_enabled", "vibrate_when_ringing")
     private val safeGlobal = setOf("animator_duration_scale", "transition_animation_scale", "window_animation_scale", "stay_on_while_plugged_in", "private_dns_mode", "private_dns_specifier")
@@ -73,6 +81,8 @@ class DeviceHands(private val ctx: Context) {
             JarvisCoreBridge.pushFrame(jpg)
             "Screen frame sent (${CaptureService.latestW}x${CaptureService.latestH})."
         }
+        "phone_draw" -> execDraw(args)
+        "phone_show_card" -> JarvisCanvasOverlay.showCard(ctx, args)
         "phone_alarm" -> setAlarm(args)
         "phone_system" -> execSystem(args)
         "phone_intent" -> execIntent(args)
@@ -87,32 +97,69 @@ class DeviceHands(private val ctx: Context) {
 
     fun executePcAction(action: String, a: JSONObject): String = when (action) {
         "alarm" -> setAlarm(a)
+        "timer" -> {
+            val r = JarvisCoreBridge.runLocalTool("timer", a)
+            val out = r.optString("output")
+            if (r.optBoolean("ok")) out else error(out.ifEmpty { "Timer failed" })
+        }
+        "reminder" -> {
+            val mapped = JSONObject(a.toString())
+            val sub = a.optString("action", "list").lowercase()
+            mapped.put("action", when (sub) {
+                "add" -> "add_reminder"
+                "done", "update" -> "update_reminder"
+                "remove", "delete" -> "remove_reminder"
+                "snooze" -> "snooze"
+                else -> "list_reminders"
+            })
+            if (sub == "done") mapped.put("status", "done")
+            val r = JarvisCoreBridge.runLocalTool("memory", mapped)
+            val out = r.optString("output")
+            if (r.optBoolean("ok")) out else error(out.ifEmpty { "Reminder failed" })
+        }
         "open_app" -> openApp(a.optString("name"), a.optString("package"))
         "list_apps" -> listApps()
         "read_screen" -> needAcc().let { if (a.optBoolean("structured", true)) it.readScreenStructured() else it.readScreenText() }
         "tap_text" -> needAcc().tapSmart(a.optString("text"), a.optString("role").ifEmpty { null }, a.optInt("occurrence", 1), a.optBoolean("scrollToFind", false)).let { if (it.ok) it.detail else error(it.detail) }
         "tap_index" -> needAcc().tapByIndexSmart(a.optInt("index")).let { if (it.ok) it.detail else error(it.detail) }
-        "type" -> needAcc().typeSmart(a.optString("text"), a.optString("target").ifEmpty { null }, null, a.optBoolean("clear", false), a.optBoolean("enter", false)).let { if (it.ok) it.detail else error(it.detail) }
+        "long_press" -> execAct(JSONObject(a.toString()).put("action", "long_press"))
+        "swipe" -> execAct(JSONObject(a.toString()).put("action", "swipe"))
+        "wait_for" -> execAct(JSONObject(a.toString()).put("action", "wait_for"))
+        "type" -> {
+            val idx = if (a.has("index") && !a.isNull("index")) a.optInt("index") else null
+            needAcc().typeSmart(a.optString("text"), a.optString("target").ifEmpty { null }, idx, a.optBoolean("clear", false), a.optBoolean("enter", false)).let { if (it.ok) it.detail else error(it.detail) }
+        }
         "scroll" -> if (needAcc().scroll(a.optString("direction", "down"))) "Scrolled." else error("Scroll failed.")
         "key" -> if (needAcc().global(a.optString("key"))) "Key sent." else error("Key failed.")
         "workflow" -> runWorkflow(a)
         "torch" -> setTorch(if (a.has("on")) a.optBoolean("on") else null)
         "battery" -> batteryInfo()
         "volume" -> volume(a)
+        "dnd" -> setDnd(a.optString("mode", "priority"))
         "brightness" -> brightness(a)
         "network" -> networkInfo()
         "notifications" -> notifications()
+        "reply_notification" -> replyNotification(a)
+        "auto_reply" -> autoReply(a)
+        "read_otp" -> readOtp(a)
+        "media" -> mediaTool(a)
         "clipboard_get" -> getClipboard()
         "clipboard_set" -> { setClipboard(a.optString("text")); "Copied to clipboard." }
         "open_url" -> openUrl(a.optString("url"))
         "open_settings" -> openSettings(a.optString("panel"))
         "sms_draft" -> draftSms(a.optString("to"), a.optString("body"))
+        "email_draft" -> draftEmail(a.optString("to"), a.optString("subject").ifEmpty { a.optString("title") }, a.optString("body"), a.optString("cc"))
         "dial" -> openDialer(a.optString("number"))
         "calendar_add" -> addCalendar(a)
+        "play_media" -> playMedia(a.optString("query"), a.optString("package"))
+        "navigate" -> navigate(a.optString("destination").ifEmpty { a.optString("query").ifEmpty { a.optString("location") } }, a.optString("mode"))
+        "take_photo" -> takePhoto(a.optString("mode"))
         "share" -> shareText(a.optString("text"))
         "web_search" -> openUrl("https://www.google.com/search?q=" + Uri.encode(a.optString("query")))
         "routine" -> runRoutine(a.optString("name", "focus"))
         "overlay" -> overlayControl(a.optString("action", "status"))
+        "draw" -> execDraw(a)
+        "show_card" -> JarvisCanvasOverlay.showCard(ctx, a)
         "current_app" -> needAcc().currentAppInfo().let { "${it["appLabel"]} (${it["packageName"]})" }
         "device_info" -> deviceInfo().toString()
         "usage_stats" -> usageStats(a.optInt("hours", 24))
@@ -140,6 +187,41 @@ class DeviceHands(private val ctx: Context) {
     private fun needAcc(): JarvisAccessibilityService =
         JarvisAccessibilityService.instance ?: error("Accessibility is off. Enable Jarvis control in Abilities.")
 
+    private fun execDraw(a: JSONObject): String = when (a.optString("action", "annotate").lowercase()) {
+        "pen", "open_pen" -> JarvisCanvasOverlay.openPen(ctx, a.optString("color", "#78ffe2"))
+        "clear", "hide" -> { JarvisCanvasOverlay.clearAnnotations(); JarvisCanvasOverlay.closePen(); "Cleared screen drawings." }
+        else -> {
+            val arr = a.optJSONArray("shapes") ?: JSONArray()
+            val list = mutableListOf<JarvisCanvasOverlay.Shape>()
+            for (i in 0 until minOf(arr.length(), 20)) {
+                val o = arr.optJSONObject(i) ?: continue
+                val t = o.optString("type", "rect").lowercase()
+                val nx = JarvisLogic.normalizeCoord(o.optDouble("x"), 500.0) ?: 0.5f
+                val ny = JarvisLogic.normalizeCoord(o.optDouble("y"), 500.0) ?: 0.5f
+                val nw = if (o.has("w")) (JarvisLogic.normalizeCoord(o.optDouble("w"), 200.0) ?: 0.2f) else 0f
+                val nh = if (o.has("h")) (JarvisLogic.normalizeCoord(o.optDouble("h"), 80.0) ?: 0.08f) else 0f
+                val x2 = JarvisLogic.normalizeCoord(o.optDouble("x2"), 600.0) ?: 0.6f
+                val y2 = JarvisLogic.normalizeCoord(o.optDouble("y2"), 600.0) ?: 0.6f
+                val nr = if (o.has("r")) (JarvisLogic.normalizeCoord(o.optDouble("r"), 90.0) ?: 0.09f) else 0.09f
+                val colHex = when (o.optString("color", a.optString("color")).lowercase()) {
+                    "amber", "warn", "yellow" -> "#ffc46b"
+                    "coral", "red", "error" -> "#ff7b6b"
+                    "green", "ok" -> "#5cf2a5"
+                    "white" -> "#eefcfa"
+                    else -> "#78ffe2"
+                }
+                list.add(
+                    JarvisCanvasOverlay.Shape(
+                        type = t, x = nx, y = ny, w = nw, h = nh, x2 = x2, y2 = y2, r = nr,
+                        label = o.optString("label"), color = android.graphics.Color.parseColor(colHex),
+                    )
+                )
+            }
+            if (list.isEmpty()) error("phone_draw annotate needs a non-empty shapes array.")
+            JarvisCanvasOverlay.drawShapes(ctx, list, a.optBoolean("clearFirst", true), a.optInt("durationSec", 10))
+        }
+    }
+
     private fun execAct(a: JSONObject): String = when (a.optString("action")) {
         "tap_index" -> needAcc().tapByIndexSmart(a.optInt("index")).let { if (it.ok) it.detail else error(it.detail) }
         "tap_pos" -> {
@@ -158,6 +240,7 @@ class DeviceHands(private val ctx: Context) {
         }
         "scroll" -> if (needAcc().scroll(a.optString("direction", "down"))) "Scrolled." else error("Scroll failed.")
         "swipe" -> {
+            needAcc().safetyBlockReason()?.let { error(it) }
             val x1 = JarvisLogic.normalizeCoord(a.optDouble("x1"), 500.0) ?: error("Invalid x1")
             val y1 = JarvisLogic.normalizeCoord(a.optDouble("y1"), 700.0) ?: error("Invalid y1")
             val x2 = JarvisLogic.normalizeCoord(a.optDouble("x2"), 500.0) ?: error("Invalid x2")
@@ -183,6 +266,10 @@ class DeviceHands(private val ctx: Context) {
         "clipboard_get" -> getClipboard()
         "clipboard_set" -> { setClipboard(a.optString("text")); "Copied." }
         "notifications" -> notifications()
+        "reply_notification" -> replyNotification(a)
+        "auto_reply" -> autoReply(a)
+        "read_otp" -> readOtp(a)
+        "media" -> mediaTool(a)
         "device_info" -> deviceInfo().toString()
         "usage_stats" -> usageStats(a.optInt("hours", 24))
         "sensors" -> sensorsSnapshot()
@@ -195,8 +282,12 @@ class DeviceHands(private val ctx: Context) {
         "open_url" -> openUrl(a.optString("url"))
         "open_settings" -> openSettings(a.optString("panel"))
         "sms_draft" -> draftSms(a.optString("to"), a.optString("body"))
+        "email_draft" -> draftEmail(a.optString("to"), a.optString("subject").ifEmpty { a.optString("title") }, a.optString("body"), a.optString("cc"))
         "dial" -> openDialer(a.optString("number"))
         "calendar_add" -> addCalendar(a)
+        "play_media" -> playMedia(a.optString("query"), a.optString("package"))
+        "navigate" -> navigate(a.optString("destination").ifEmpty { a.optString("query").ifEmpty { a.optString("location") } }, a.optString("mode"))
+        "take_photo" -> takePhoto(a.optString("mode"))
         "share" -> shareText(a.optString("text"))
         "web_search" -> openUrl("https://www.google.com/search?q=" + Uri.encode(a.optString("query")))
         else -> error("Unknown phone_intent action")
@@ -243,6 +334,9 @@ class DeviceHands(private val ctx: Context) {
             else -> error("Unknown pc_bridge action")
         }
         val out = res.optString("output")
+        if (res.optBoolean("ok") && a.optString("action").equals("agent", true) && a.optString("subAction").lowercase() in setOf("start", "send")) {
+            Regex("""\[([^\]]+)]""").find(out)?.groupValues?.getOrNull(1)?.let { JarvisBridgeService.watchAgent(it) }
+        }
         return if (res.optBoolean("ok")) out else error(out.ifEmpty { "PC bridge failed" })
     }
 
@@ -267,37 +361,45 @@ class DeviceHands(private val ctx: Context) {
         if (saveAs.isNotEmpty() && steps.length() > 0) {
             JarvisCoreBridge.saveWorkflow(saveAs, steps)
         }
-        val max = minOf(steps.length(), 25)
+        val max = minOf(steps.length(), 40)
         val stopOnError = args.optBoolean("stopOnError", true)
         val log = StringBuilder()
-        val deadline = SystemClock.uptimeMillis() + 45_000L
+        val deadline = SystemClock.uptimeMillis() + 120_000L
+        cancelWorkflow = false
+        activeWorkflowTitle = saveAs.ifEmpty { savedName.ifEmpty { "Workflow" } }
         var done = 0
-        for (i in 0 until max) {
-            if (SystemClock.uptimeMillis() > deadline) { log.append("${i + 1}. timeout\n"); break }
-            val st = steps.optJSONObject(i) ?: continue
-            val act = st.optString("action").trim().lowercase()
-            val opt = st.optBoolean("optional", false)
-            val res = runCatching {
-                when (act) {
-                    "open_app" -> openApp(st.optString("name"), st.optString("package")).also { Thread.sleep(600L) }
-                    "tap" -> {
-                        val idx = if (st.has("index")) st.optInt("index") else -1
-                        val r = if (idx > 0) s.tapByIndexSmart(idx) else s.tapSmart(st.optString("text"), st.optString("role").ifEmpty { null }, st.optInt("occurrence", 1), st.optBoolean("scrollToFind", false))
-                        if (r.ok) r.detail else error(r.detail)
+        try {
+            for (i in 0 until max) {
+                if (cancelWorkflow) { log.append("${i + 1}. cancelled by user\n"); break }
+                if (SystemClock.uptimeMillis() > deadline) { log.append("${i + 1}. timeout\n"); break }
+                val st = steps.optJSONObject(i) ?: continue
+                val act = st.optString("action").trim().lowercase()
+                val opt = st.optBoolean("optional", false)
+                val res = runCatching {
+                    when (act) {
+                        "open_app" -> openApp(st.optString("name"), st.optString("package")).also { Thread.sleep(600L) }
+                        "tap" -> {
+                            val idx = if (st.has("index")) st.optInt("index") else -1
+                            val r = if (idx > 0) s.tapByIndexSmart(idx) else s.tapSmart(st.optString("text"), st.optString("role").ifEmpty { null }, st.optInt("occurrence", 1), st.optBoolean("scrollToFind", false))
+                            if (r.ok) r.detail else error(r.detail)
+                        }
+                        "type" -> s.typeSmart(st.optString("text"), st.optString("target").ifEmpty { null }, null, st.optBoolean("clear", false), st.optBoolean("enter", false)).let { if (it.ok) it.detail else error(it.detail) }
+                        "scroll" -> { if (s.scroll(st.optString("direction", "down"))) "Scrolled" else error("Scroll failed") }
+                        "key" -> { if (s.global(st.optString("key"))) "Key" else error("Key failed") }
+                        "wait" -> { Thread.sleep(st.optLong("ms", 500L).coerceIn(50L, 15_000L)); "Waited" }
+                        "wait_for" -> { if (s.waitForText(st.optString("text"), st.optBoolean("gone", false), st.optLong("timeoutMs", 8000L))) "Found" else error("Timed out") }
+                        "open_url" -> openUrl(st.optString("url")).also { Thread.sleep(500L) }
+                        "open_settings" -> openSettings(st.optString("panel")).also { Thread.sleep(450L) }
+                        "read" -> s.readScreenStructured().take(800)
+                        else -> error("Unknown step action: $act")
                     }
-                    "type" -> s.typeSmart(st.optString("text"), st.optString("target").ifEmpty { null }, null, st.optBoolean("clear", false), st.optBoolean("enter", false)).let { if (it.ok) it.detail else error(it.detail) }
-                    "scroll" -> { if (s.scroll(st.optString("direction", "down"))) "Scrolled" else error("Scroll failed") }
-                    "key" -> { if (s.global(st.optString("key"))) "Key" else error("Key failed") }
-                    "wait" -> { Thread.sleep(st.optLong("ms", 500L).coerceIn(50L, 10_000L)); "Waited" }
-                    "wait_for" -> { if (s.waitForText(st.optString("text"), st.optBoolean("gone", false), st.optLong("timeoutMs", 6000L))) "Found" else error("Timed out") }
-                    "open_url" -> openUrl(st.optString("url")).also { Thread.sleep(500L) }
-                    "open_settings" -> openSettings(st.optString("panel")).also { Thread.sleep(450L) }
-                    "read" -> s.readScreenStructured().take(800)
-                    else -> error("Unknown step action: $act")
                 }
+                if (res.isSuccess || opt) { done++; log.append("${i + 1}. $act: ok\n") }
+                else { log.append("${i + 1}. $act: FAIL (${res.exceptionOrNull()?.message})\n"); if (stopOnError) break }
             }
-            if (res.isSuccess || opt) { done++; log.append("${i + 1}. $act: ok\n") }
-            else { log.append("${i + 1}. $act: FAIL (${res.exceptionOrNull()?.message})\n"); if (stopOnError) break }
+        } finally {
+            activeWorkflowTitle = null
+            cancelWorkflow = false
         }
         val screen = if (args.optBoolean("readAfter", true)) "\n\nScreen now:\n" + s.readScreenStructured().take(3000) else ""
         return "Workflow $done/$max\n$log$screen"
@@ -338,19 +440,76 @@ class DeviceHands(private val ctx: Context) {
     }
 
     private fun setAlarm(a: JSONObject): String {
+        val op = a.optString("action", "set").lowercase()
         val isTimer = a.optString("type") == "timer"
         val label = a.optString("label").ifBlank { "Jarvis" }
         val skipUi = a.optBoolean("skipUi", true)
-        val intent = if (isTimer) {
-            val secs = (if (a.has("seconds")) a.optInt("seconds") else a.optInt("minutes", 1) * 60).coerceIn(1, 86400)
-            Intent(AlarmClock.ACTION_SET_TIMER).putExtra(AlarmClock.EXTRA_LENGTH, secs).putExtra(AlarmClock.EXTRA_MESSAGE, label).putExtra(AlarmClock.EXTRA_SKIP_UI, skipUi)
-        } else {
-            val h = a.optInt("hour", 8).coerceIn(0, 23)
-            val m = (if (a.has("minute")) a.optInt("minute") else a.optInt("minutes", 0)).coerceIn(0, 59)
-            Intent(AlarmClock.ACTION_SET_ALARM).putExtra(AlarmClock.EXTRA_HOUR, h).putExtra(AlarmClock.EXTRA_MINUTES, m).putExtra(AlarmClock.EXTRA_MESSAGE, label).putExtra(AlarmClock.EXTRA_SKIP_UI, skipUi)
+
+        fun launch(intent: Intent, okMsg: String, fallbackMsg: String? = null): String = try {
+            ctx.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            okMsg
+        } catch (_: ActivityNotFoundException) {
+            if (fallbackMsg != null) error(fallbackMsg)
+            else error("Clock app does not support this action.")
         }
-        ctx.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        return if (isTimer) "Timer set ($label)." else "Alarm set for %02d:%02d (%s).".format(a.optInt("hour", 8).coerceIn(0, 23), (if (a.has("minute")) a.optInt("minute") else a.optInt("minutes", 0)).coerceIn(0, 59), label)
+
+        return when (op) {
+            "show_alarms", "list" -> launch(Intent(AlarmClock.ACTION_SHOW_ALARMS), "Opened Alarms.")
+            "show_timers" -> launch(
+                Intent(AlarmClock.ACTION_SHOW_TIMERS),
+                "Opened Timers.",
+                "Clock app doesn't expose show_timers directly; try show_alarms."
+            )
+            "dismiss" -> {
+                val intent = if (isTimer) {
+                    Intent(AlarmClock.ACTION_DISMISS_TIMER)
+                } else {
+                    Intent(AlarmClock.ACTION_DISMISS_ALARM).apply {
+                        val lbl = a.optString("label").trim()
+                        if (lbl.isNotEmpty()) {
+                            putExtra(AlarmClock.EXTRA_ALARM_SEARCH_MODE, AlarmClock.ALARM_SEARCH_MODE_LABEL)
+                            putExtra(AlarmClock.EXTRA_MESSAGE, lbl)
+                        } else {
+                            putExtra(AlarmClock.EXTRA_ALARM_SEARCH_MODE, AlarmClock.ALARM_SEARCH_MODE_NEXT)
+                        }
+                    }
+                }
+                launch(intent, if (isTimer) "Dismissed timer." else "Dismissed alarm.", "Clock app didn't accept dismiss; use show_alarms.")
+            }
+            "snooze" -> launch(
+                Intent(AlarmClock.ACTION_SNOOZE_ALARM).apply {
+                    if (a.has("minutes")) putExtra(AlarmClock.EXTRA_ALARM_SNOOZE_DURATION, a.optInt("minutes", 10).coerceIn(1, 60))
+                },
+                "Snoozed alarm.",
+                "Clock app didn't accept snooze; use show_alarms."
+            )
+            else -> if (isTimer) {
+                val secs = (if (a.has("seconds")) a.optInt("seconds") else a.optInt("minutes", 1) * 60).coerceIn(1, 86400)
+                val intent = Intent(AlarmClock.ACTION_SET_TIMER)
+                    .putExtra(AlarmClock.EXTRA_LENGTH, secs)
+                    .putExtra(AlarmClock.EXTRA_MESSAGE, label)
+                    .putExtra(AlarmClock.EXTRA_SKIP_UI, skipUi)
+                launch(intent, "Timer set ($label, ${secs}s).")
+            } else {
+                val h = a.optInt("hour", 8).coerceIn(0, 23)
+                val m = (if (a.has("minute")) a.optInt("minute") else a.optInt("minutes", 0)).coerceIn(0, 59)
+                val daysRaw = when (val d = a.opt("days")) {
+                    is JSONArray -> (0 until d.length()).joinToString(",") { d.optString(it) }
+                    is String -> d
+                    else -> ""
+                }
+                val days = JarvisLogic.parseAlarmDays(daysRaw)
+                val intent = Intent(AlarmClock.ACTION_SET_ALARM)
+                    .putExtra(AlarmClock.EXTRA_HOUR, h)
+                    .putExtra(AlarmClock.EXTRA_MINUTES, m)
+                    .putExtra(AlarmClock.EXTRA_MESSAGE, label)
+                    .putExtra(AlarmClock.EXTRA_SKIP_UI, skipUi)
+                if (days.isNotEmpty()) intent.putIntegerArrayListExtra(AlarmClock.EXTRA_DAYS, ArrayList(days))
+                if (a.has("vibrate")) intent.putExtra(AlarmClock.EXTRA_VIBRATE, a.optBoolean("vibrate"))
+                val repeatNote = if (days.isNotEmpty()) " [repeats: $daysRaw]" else ""
+                launch(intent, "Alarm set for %02d:%02d (%s)%s.".format(h, m, label, repeatNote))
+            }
+        }
     }
 
     fun setTorch(want: Boolean?): String {
@@ -382,6 +541,7 @@ class DeviceHands(private val ctx: Context) {
         when (act) {
             "set" -> am.setStreamVolume(stream, ((a.optInt("value", 50).coerceIn(0, 100) / 100.0) * am.getStreamMaxVolume(stream)).toInt(), 0)
             "ringer" -> am.ringerMode = when (a.optString("mode").lowercase()) { "silent" -> AudioManager.RINGER_MODE_SILENT; "vibrate" -> AudioManager.RINGER_MODE_VIBRATE; else -> AudioManager.RINGER_MODE_NORMAL }
+            "dnd" -> return setDnd(a.optString("mode", "priority"))
             "media" -> {
                 val code = when (a.optString("command").lowercase()) { "next" -> KeyEvent.KEYCODE_MEDIA_NEXT; "previous", "prev" -> KeyEvent.KEYCODE_MEDIA_PREVIOUS; "stop" -> KeyEvent.KEYCODE_MEDIA_STOP; "play" -> KeyEvent.KEYCODE_MEDIA_PLAY; "pause" -> KeyEvent.KEYCODE_MEDIA_PAUSE; else -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE }
                 am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code)); am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
@@ -413,7 +573,135 @@ class DeviceHands(private val ctx: Context) {
     private fun notifications(): String {
         val nl = JarvisNotificationListener.instance ?: return "Notification access is off."
         val list = nl.snapshot()
-        return if (list.isEmpty()) "No notifications." else list.take(20).joinToString("\n") { "[${it["app"]}] ${it["title"]}: ${it["text"]}" }
+        return if (list.isEmpty()) "No notifications." else list.take(20).joinToString("\n") {
+            val rep = if (it["canReply"] == true) " [replyable]" else ""
+            "[${it["app"]}$rep] ${it["title"]}: ${it["text"]}"
+        }
+    }
+
+    private fun replyNotification(a: JSONObject): String {
+        val nl = JarvisNotificationListener.instance ?: error("Notification access is off. Enable Jarvis notifications in Abilities.")
+        return nl.replyToNotification(
+            a.optString("target").ifEmpty { a.optString("query") },
+            a.optString("app"),
+            a.optString("text"),
+        )
+    }
+
+    private fun autoReply(a: JSONObject): String {
+        val nl = JarvisNotificationListener.instance ?: error("Notification access is off. Enable Jarvis notifications in Abilities.")
+        return when (a.optString("subAction", "list").lowercase()) {
+            "add", "set" -> nl.addAutoReplyRule(a.optString("target").ifEmpty { a.optString("query") }, a.optString("app"), a.optString("text"), a.optInt("maxReplies", 5))
+            "remove", "delete" -> nl.removeAutoReplyRule(a.optString("target").ifEmpty { a.optString("query") })
+            "clear", "stop" -> nl.clearAutoReplyRules()
+            "pause" -> nl.setAutoReplyPaused(true)
+            "resume" -> nl.setAutoReplyPaused(false)
+            else -> nl.listAutoReplyRules()
+        }
+    }
+
+    private fun readOtp(a: JSONObject): String {
+        val nl = JarvisNotificationListener.instance ?: error("Notification access is off. Enable Jarvis notifications in Abilities.")
+        return nl.readRecentOtp(a.optString("query").ifEmpty { a.optString("app") })
+    }
+
+    private fun hasMediaPermission(kind: String): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val imgOk = ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
+            val vidOk = ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED
+            when (kind) {
+                "image", "photo" -> imgOk
+                "video" -> vidOk
+                else -> imgOk || vidOk
+            }
+        } else {
+            ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    private fun mediaTool(a: JSONObject): String {
+        val sub = a.optString("subAction", "recent").lowercase()
+        val kind = a.optString("kind", "all").lowercase()
+        val rawUri = a.optString("uri").trim()
+        if (sub == "share" || sub == "open") {
+            if (rawUri.isEmpty() || !rawUri.startsWith("content://media/")) {
+                error("Pass a content://media/... uri returned by media recent/search.")
+            }
+            val uri = Uri.parse(rawUri)
+            val mime = if (kind == "video" || rawUri.contains("/video/")) "video/*" else "image/*"
+            val intent = if (sub == "share") {
+                Intent.createChooser(
+                    Intent(Intent.ACTION_SEND).setType(mime).putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION),
+                    "Share media"
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            } else {
+                Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            ctx.startActivity(intent)
+            return if (sub == "share") "Opened share sheet for $rawUri." else "Opened $rawUri."
+        }
+        if (!hasMediaPermission(kind)) {
+            return "Photos/Media permission is off. Allow Photos and videos in Settings -> Apps -> Jarvis -> Permissions to browse gallery."
+        }
+        val query = a.optString("query").trim().lowercase()
+        val limit = a.optInt("limit", 15).coerceIn(1, 30)
+        val col = MediaStore.Files.getContentUri("external")
+        val proj = arrayOf(
+            MediaStore.Files.FileColumns._ID,
+            MediaStore.Files.FileColumns.DISPLAY_NAME,
+            MediaStore.Files.FileColumns.MEDIA_TYPE,
+            MediaStore.Files.FileColumns.SIZE,
+            MediaStore.Files.FileColumns.DATE_ADDED,
+            MediaStore.MediaColumns.BUCKET_DISPLAY_NAME,
+        )
+        val sel = when (kind) {
+            "image", "photo" -> "${MediaStore.Files.FileColumns.MEDIA_TYPE}=${MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE}"
+            "video" -> "${MediaStore.Files.FileColumns.MEDIA_TYPE}=${MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO}"
+            else -> "${MediaStore.Files.FileColumns.MEDIA_TYPE} IN (${MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE},${MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO})"
+        }
+        val items = mutableListOf<JSONObject>()
+        val folders = linkedMapOf<String, Int>()
+        ctx.contentResolver.query(col, proj, sel, null, "${MediaStore.Files.FileColumns.DATE_ADDED} DESC")?.use { c ->
+            val idCol = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
+            val nameCol = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DISPLAY_NAME)
+            val typeCol = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.MEDIA_TYPE)
+            val sizeCol = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.SIZE)
+            val dateCol = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DATE_ADDED)
+            val bucketCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
+            var scanned = 0
+            while (c.moveToNext() && scanned < 250) {
+                scanned++
+                val name = c.getString(nameCol).orEmpty()
+                val folder = c.getString(bucketCol).orEmpty().ifEmpty { "Unknown" }
+                val mType = c.getInt(typeCol)
+                val isVid = mType == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
+                if (sub == "folders") {
+                    folders[folder] = (folders[folder] ?: 0) + 1
+                    continue
+                }
+                if (query.isNotEmpty() && !name.lowercase().contains(query) && !folder.lowercase().contains(query)) continue
+                val id = c.getLong(idCol)
+                val baseUri = if (isVid) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                val uri = Uri.withAppendedPath(baseUri, id.toString()).toString()
+                items.add(
+                    JSONObject()
+                        .put("name", name)
+                        .put("folder", folder)
+                        .put("kind", if (isVid) "video" else "image")
+                        .put("sizeKB", (c.getLong(sizeCol) / 1024L))
+                        .put("dateEpochSec", c.getLong(dateCol))
+                        .put("uri", uri)
+                )
+                if (items.size >= limit) break
+            }
+        }
+        return if (sub == "folders") {
+            if (folders.isEmpty()) "No media folders found."
+            else folders.entries.sortedByDescending { it.value }.take(20).joinToString("\n") { "${it.key}: ${it.value}" }
+        } else {
+            if (items.isEmpty()) "No matching gallery media found."
+            else JSONArray(items).toString()
+        }
     }
 
     private fun getClipboard(): String {
@@ -439,12 +727,36 @@ class DeviceHands(private val ctx: Context) {
         return "Opened $raw."
     }
 
+    private fun setDnd(mode: String): String {
+        val nm = ctx.getSystemService(NotificationManager::class.java) ?: error("NotificationManager unavailable")
+        if (!nm.isNotificationPolicyAccessGranted) {
+            runCatching { ctx.startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+            return "Opened Do Not Disturb access settings — allow Jarvis once to toggle DND directly."
+        }
+        val filter = when (mode.lowercase()) {
+            "off", "all", "normal" -> NotificationManager.INTERRUPTION_FILTER_ALL
+            "none", "total", "silent" -> NotificationManager.INTERRUPTION_FILTER_NONE
+            "alarms" -> NotificationManager.INTERRUPTION_FILTER_ALARMS
+            else -> NotificationManager.INTERRUPTION_FILTER_PRIORITY
+        }
+        nm.setInterruptionFilter(filter)
+        return "Do Not Disturb set to $mode."
+    }
+
     fun openSettings(panel: String): String {
         val action = when (panel.lowercase()) {
             "wifi" -> Settings.ACTION_WIFI_SETTINGS
             "bluetooth" -> Settings.ACTION_BLUETOOTH_SETTINGS
             "display" -> Settings.ACTION_DISPLAY_SETTINGS
             "sound" -> Settings.ACTION_SOUND_SETTINGS
+            "dnd" -> Settings.ACTION_ZEN_MODE_PRIORITY_SETTINGS
+            "alarms", "clock" -> AlarmClock.ACTION_SHOW_ALARMS
+            "location" -> Settings.ACTION_LOCATION_SOURCE_SETTINGS
+            "nfc" -> Settings.ACTION_NFC_SETTINGS
+            "airplane" -> Settings.ACTION_AIRPLANE_MODE_SETTINGS
+            "apps" -> Settings.ACTION_APPLICATION_SETTINGS
+            "data" -> Settings.ACTION_DATA_USAGE_SETTINGS
+            "date_time", "time", "date" -> Settings.ACTION_DATE_SETTINGS
             "battery" -> Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS
             "storage" -> Settings.ACTION_INTERNAL_STORAGE_SETTINGS
             "developer", "wireless_debug" -> Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS
@@ -458,7 +770,11 @@ class DeviceHands(private val ctx: Context) {
         }
         val i = Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         if (action == Settings.ACTION_MANAGE_OVERLAY_PERMISSION || action == Settings.ACTION_MANAGE_WRITE_SETTINGS) i.data = Uri.parse("package:${ctx.packageName}")
-        ctx.startActivity(i)
+        try {
+            ctx.startActivity(i)
+        } catch (_: ActivityNotFoundException) {
+            ctx.startActivity(Intent(if (panel.lowercase() == "dnd") Settings.ACTION_SOUND_SETTINGS else Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }
         return "Opened $panel settings."
     }
 
@@ -467,13 +783,91 @@ class DeviceHands(private val ctx: Context) {
         return "Opened SMS draft."
     }
 
+    private fun draftEmail(to: String, subject: String, body: String, cc: String): String {
+        val intent = Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:${Uri.encode(to.trim())}"))
+            .putExtra(Intent.EXTRA_SUBJECT, subject)
+            .putExtra(Intent.EXTRA_TEXT, body)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val ccList = cc.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toTypedArray()
+        if (ccList.isNotEmpty()) intent.putExtra(Intent.EXTRA_CC, ccList)
+        return try {
+            ctx.startActivity(intent)
+            "Opened email draft."
+        } catch (_: ActivityNotFoundException) {
+            error("No email app installed.")
+        }
+    }
+
+    private fun playMedia(query: String, pkg: String): String {
+        val q = query.trim()
+        if (q.isEmpty()) error("play_media needs a query.")
+        val intent = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH)
+            .putExtra(SearchManager.QUERY, q)
+            .putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*")
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (pkg.isNotBlank()) intent.`package` = pkg.trim()
+        return try {
+            ctx.startActivity(intent)
+            "Playing \"$q\"${if (pkg.isNotBlank()) " in $pkg" else ""}."
+        } catch (_: ActivityNotFoundException) {
+            openUrl("https://www.youtube.com/results?search_query=" + Uri.encode(q))
+            "No media player handled search; opened YouTube results for \"$q\"."
+        }
+    }
+
+    private fun navigate(destination: String, mode: String): String {
+        val dest = destination.trim()
+        if (dest.isEmpty()) error("navigate needs a destination.")
+        val m = when (mode.lowercase()) {
+            "walk", "walking", "w" -> "w"
+            "bike", "biking", "cycling", "b" -> "b"
+            "two_wheeler", "motorcycle", "l" -> "l"
+            else -> "d"
+        }
+        val navIntent = Intent(Intent.ACTION_VIEW, Uri.parse("google.navigation:q=${Uri.encode(dest)}&mode=$m"))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return try {
+            ctx.startActivity(navIntent)
+            "Starting navigation to $dest."
+        } catch (_: ActivityNotFoundException) {
+            val geoIntent = Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=${Uri.encode(dest)}"))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            ctx.startActivity(geoIntent)
+            "Opened maps for $dest."
+        }
+    }
+
+    private fun takePhoto(mode: String): String {
+        val action = if (mode.equals("video", true)) MediaStore.INTENT_ACTION_VIDEO_CAMERA else MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA
+        return try {
+            ctx.startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            "Opened ${if (mode.equals("video", true)) "video camera" else "camera"}."
+        } catch (_: ActivityNotFoundException) {
+            error("Camera app unavailable.")
+        }
+    }
+
     private fun openDialer(number: String): String {
         ctx.startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:${Uri.encode(number)}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         return "Opened dialer."
     }
 
     private fun addCalendar(a: JSONObject): String {
-        ctx.startActivity(Intent(Intent.ACTION_INSERT, CalendarContract.Events.CONTENT_URI).putExtra(CalendarContract.Events.TITLE, a.optString("title")).putExtra(CalendarContract.Events.DESCRIPTION, a.optString("description")).putExtra(CalendarContract.Events.EVENT_LOCATION, a.optString("location")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        val intent = Intent(Intent.ACTION_INSERT, CalendarContract.Events.CONTENT_URI)
+            .putExtra(CalendarContract.Events.TITLE, a.optString("title"))
+            .putExtra(CalendarContract.Events.DESCRIPTION, a.optString("description"))
+            .putExtra(CalendarContract.Events.EVENT_LOCATION, a.optString("location"))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (a.has("startMs") && a.optLong("startMs") > 0L) {
+            val start = a.optLong("startMs")
+            intent.putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, start)
+            val end = a.optLong("endMs", start + 3_600_000L)
+            intent.putExtra(CalendarContract.EXTRA_EVENT_END_TIME, end.coerceAtLeast(start))
+        }
+        if (a.optBoolean("allDay", false)) {
+            intent.putExtra(CalendarContract.EXTRA_EVENT_ALL_DAY, true)
+        }
+        ctx.startActivity(intent)
         return "Opened Calendar event."
     }
 

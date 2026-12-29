@@ -57,7 +57,7 @@ class JarvisOverlayService : Service() {
 
         fun update(state: String?, caption: String?) {
             if (!state.isNullOrBlank()) orbState = state.lowercase()
-            if (caption != null) captionText = caption.take(160)
+            if (caption != null) captionText = caption.take(2000)
             activeInstance?.refreshUi()
         }
     }
@@ -147,8 +147,8 @@ class JarvisOverlayService : Service() {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle("Jarvis is on screen")
-            .setContentText("Tap orb for controls · tap Hide to dismiss")
+            .setContentTitle("Jarvis overlay ready")
+            .setContentText("Orb hidden during captions · tap edge pill for Draw/HUD")
             .setContentIntent(openPi)
             .addAction(0, "Hide", stopPi)
             .setOngoing(true)
@@ -215,23 +215,25 @@ class JarvisOverlayService : Service() {
         }
 
         val orb = JarvisOrbView(this)
-        val orbLp = LinearLayout.LayoutParams(dp(58), dp(58))
+        val orbLp = LinearLayout.LayoutParams(dp(44), dp(44))
         orbView = orb
         topRow.addView(orb, orbLp)
 
         val cap = TextView(this).apply {
             setTextColor(Color.parseColor("#e8fffa"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             typeface = Typeface.MONOSPACE
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-            maxWidth = dp(210)
-            maxLines = 2
-            background = chipBg("#78ffe2", "#E6071a1c")
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            maxWidth = (resources.displayMetrics.widthPixels - dp(28)).coerceAtLeast(dp(240))
+            maxLines = 20
+            background = chipBg("#78ffe2", "#F2061518")
             visibility = View.GONE
+            setOnClickListener {
+                captionText = ""
+                refreshUi()
+            }
         }
-        val capLp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-            marginStart = dp(6)
-        }
+        val capLp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         captionView = cap
         topRow.addView(cap, capLp)
 
@@ -259,11 +261,16 @@ class JarvisOverlayService : Service() {
                 .putExtra("jarvis_action", "live")
             try { startActivity(i) } catch (_: Exception) {}
         }
+        addBtn("DRAW") {
+            hudOpen = false
+            refreshUi()
+            runCatching { JarvisCanvasOverlay.openPen(this) }
+        }
         addBtn("OPEN") { hudOpen = false; refreshUi(); openApp() }
         addBtn("READ") {
             val svc = JarvisAccessibilityService.instance
             captionText = if (svc == null) "Enable Accessibility" else svc.currentAppInfo()["appLabel"].orEmpty().ifBlank { "Screen read" } +
-                ": " + svc.readScreenText().replace('\n', ' ').take(90)
+                ": " + svc.readScreenText().replace('\n', ' ').take(400)
             refreshUi()
         }
         addBtn("SHOT") {
@@ -272,8 +279,11 @@ class JarvisOverlayService : Service() {
             captionText = if (ok) "Screenshot saved." else if (svc == null) "Enable Accessibility" else "Shot needs Android 9+"
             refreshUi()
         }
-        addBtn("QS") {
-            JarvisAccessibilityService.instance?.global("quick_settings")
+        addBtn("CLR") {
+            JarvisCanvasOverlay.clearAll()
+            captionText = ""
+            hudOpen = false
+            refreshUi()
         }
         addBtn("HIDE") {
             removeOverlay()
@@ -367,21 +377,26 @@ class JarvisOverlayService : Service() {
 
     private fun refreshUi() {
         main.post {
+            val hasCaption = captionText.isNotBlank()
             hudBar?.visibility = if (hudOpen) View.VISIBLE else View.GONE
+            // Orb vanishes whenever a full caption is visible (or when idle with HUD closed, leaving a compact translucent dot).
+            orbView?.visibility = if (hasCaption) View.GONE else View.VISIBLE
+            orbView?.alpha = if (hudOpen || orbState == "listening" || orbState == "thinking") 1f else 0.42f
             val cap = captionView ?: return@post
             hideCapTick?.let { main.removeCallbacks(it) }
             hideCapTick = null
-            if (captionText.isNotBlank()) {
+            if (hasCaption) {
                 cap.text = captionText
                 cap.visibility = View.VISIBLE
-                // Auto-hide caption bubble after 3.5s (PC Jarvis bubble behavior), keeping listening orb ready.
+                // Reading-time auto-dismiss (4.5s..14s), then cleanly clears caption.
+                val delayMs = (2800L + captionText.length * 45L).coerceIn(4500L, 14_000L)
                 val hide = Runnable {
                     if (root == null) return@Runnable
                     captionText = ""
-                    captionView?.visibility = View.GONE
+                    refreshUi()
                 }
                 hideCapTick = hide
-                main.postDelayed(hide, 3500L)
+                main.postDelayed(hide, delayMs)
             } else {
                 cap.visibility = View.GONE
             }
@@ -390,6 +405,7 @@ class JarvisOverlayService : Service() {
     }
 
     private fun removeOverlay() {
+        JarvisCanvasOverlay.clearAll()
         animTick?.let { main.removeCallbacks(it) }
         animTick = null
         hideCapTick?.let { main.removeCallbacks(it) }

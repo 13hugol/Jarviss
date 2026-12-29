@@ -141,6 +141,19 @@ object SettingsScreen {
                 }
                 addView(r)
             }
+            addView(JarvisTheme.monoText(ctx, "Personality tone", JarvisTheme.DIM, 11f).apply { setPadding(0, JarvisTheme.dp(ctx, 8), 0, JarvisTheme.dp(ctx, 2)) })
+            addView(JarvisTheme.monoText(ctx, "Blunt: rude, sarcastic, rough/slurred slang & occasional mild swearing (no slurs/hate speech).", JarvisTheme.DIM, 9.5f).apply { setPadding(0, 0, 0, JarvisTheme.dp(ctx, 4)) })
+            val curTone = cfg.optString("tone", "default")
+            val toneRow = JarvisTheme.row(ctx, 0)
+            toneRow.addView(JarvisTheme.equalWeight(ctx, JarvisTheme.pillButton(ctx, "DEFAULT", curTone != "blunt", accent) {
+                JarvisCoreBridge.updateConfig(JSONObject().put("tone", "default"))
+                onRefresh()
+            }, 2))
+            toneRow.addView(JarvisTheme.equalWeight(ctx, JarvisTheme.pillButton(ctx, "BLUNT", curTone == "blunt", accent) {
+                JarvisCoreBridge.updateConfig(JSONObject().put("tone", "blunt"))
+                onRefresh()
+            }, 2))
+            addView(toneRow)
             addView(JarvisTheme.toggleRow(ctx, "Eco battery saver", "12/20 FPS LED avatars & 0.5 FPS deduped camera.", eco) { on ->
                 JarvisCoreBridge.updateConfig(JSONObject().put("battery_saver", on))
                 onRefresh()
@@ -188,7 +201,7 @@ object SettingsScreen {
             addView(JarvisTheme.toggleRow(ctx, "Screen vision", "Share screen frames via MediaProjection (Privacy Guard checked).", CaptureService.isRunning) { _ ->
                 onToggleScreen()
             })
-            addView(JarvisTheme.toggleRow(ctx, "Proactive video", "Speak briefly on meaningful visual changes (best on Gemini 4 Live).", cfg.optBoolean("proactive_video")) { on ->
+            addView(JarvisTheme.toggleRow(ctx, "Proactive video", "Speak or confirm actions only after 2 frames confirm the change (best on Gemini 4 Live).", cfg.optBoolean("proactive_video")) { on ->
                 JarvisCoreBridge.updateConfig(JSONObject().put("proactive_video", on))
             })
             addView(JarvisTheme.toggleRow(ctx, "Keep screen awake", "Prevent sleep during active Live calls.", cfg.optBoolean("keep_awake", true)) { on ->
@@ -199,8 +212,14 @@ object SettingsScreen {
         // 6. Listening & "Hey Jarvis"
         root.addView(JarvisTheme.card(ctx).apply {
             val wakeStatus = if (JarvisWakeService.isRunning) JarvisWakeService.lastStatus else "stopped"
-            addView(JarvisTheme.heading(ctx, "Listening & Wake Word", "Status: $wakeStatus · pauses when screen is off or in call", accent))
-            addView(JarvisTheme.toggleRow(ctx, "Background \"Hey Jarvis\"", "On-device SpeechRecognizer matching PC wake.rs aliases.", cfg.optBoolean("background_wake")) { on ->
+            addView(JarvisTheme.heading(ctx, "Listening & Wake Word", "Status: $wakeStatus · Android blocks 3rd-party no-dot DSP hotword", accent))
+            addView(JarvisTheme.monoText(ctx, "For zero mic dot & zero idle battery (like Hey Google hardware trigger), set Jarvis as Default Digital Assistant (power button / corner swipe). Screen-on software wake below shows Android's green mic dot.", JarvisTheme.DIM, 10f).apply {
+                setPadding(0, 0, 0, JarvisTheme.dp(ctx, 6))
+            })
+            addView(JarvisTheme.pillButton(ctx, "OPEN DEFAULT ASSISTANT SETTINGS", false, accent) {
+                runCatching { JarvisCoreBridge.deviceHands?.openSettings("assistant") }
+            })
+            addView(JarvisTheme.toggleRow(ctx, "Screen-on \"Hey Jarvis\"", "Auto-starts on boot; pauses screen-off & in calls (shows mic dot).", cfg.optBoolean("background_wake")) { on ->
                 onToggleWake(on)
             })
             addView(JarvisTheme.toggleRow(ctx, "Wake word inside Live", "Answer only when addressed by wake name.", cfg.optBoolean("wake_word")) { on ->

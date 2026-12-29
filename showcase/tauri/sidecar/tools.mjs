@@ -12,7 +12,7 @@ import { ASK, BLOCK, SAFE, checkDrawAction, checkFetch, checkOpen, checkRead, ch
 import { CARDS, CustomUI, DrawArgs, LIMITS, checkCustomUI, checkDraw, createLists, createParts, createPhotos, describeParts, faviconFor, pickTextMatch, quizNote, resolveTargets, wholeLines } from './draw.mjs';
 import { plain } from './intro.mjs';
 import { linuxSession, seesPointer } from './platform.mjs';
-import { DIR, addCommitment, addFlow, forgetFact, getCommitment, getFlow, listFlows, parseDue, parseRepeat, repeatLabel, searchFlows, updateCommitment, updateFlow } from './store.mjs';
+import { DIR, activePlans, addCommitment, addFlow, forgetFact, getCommitment, getFlow, isPlanStepDone, listFlows, parseDue, parseRepeat, planAction, repeatLabel, searchFlows, updateCommitment, updateFlow } from './store.mjs';
 import { snoozeTarget, snoozeUntil } from './snooze.mjs';
 import { addJob, getJob, jobsText, removeJob, updateJob } from './jobs.mjs';
 import { deleteSkill, fetchSkills, installSkill, listSkills, readSkill, readSkillFile, saveSkill, screenSkill, skillFiles } from './skills.mjs';
@@ -1244,6 +1244,42 @@ A drawing stays until the user clears it or the window changes; your next drawin
         if (!getFlow(id)) throw new Error(`No flow with id ${id}. Use search_flows or list_flows to see the ids.`);
         const f = await updateFlow(id, patch);
         return `Updated ${f.id}: ${f.title} (${f.status})${f.steps.length ? `, ${f.steps.length} step${f.steps.length === 1 ? '' : 's'}` : ''}.`;
+      },
+    },
+    {
+      name: 'manage_plan',
+      description: 'Persistent multi-turn plans stored in flows memory (survive restarts, model switches, and sync two-way with Phone Jarvis). Actions: create (title + steps array), status, next (mark current step ✓ done), skip (mark current step ⊘ skipped), pause, resume, cancel. Use for longer multi-step tasks spanning multiple turns or devices.',
+      parameters: z.object({
+        action: z.enum(['create', 'status', 'next', 'skip', 'pause', 'resume', 'cancel']),
+        id: z.string().optional(),
+        title: z.string().max(120).optional(),
+        steps: z.array(z.string().max(300)).min(1).max(40).optional(),
+        note: z.string().max(300).optional(),
+      }),
+      execute: async ({ action, id, title, steps, note }) => {
+        if (action === 'create') {
+          if (!steps?.length) throw new Error('create needs a non-empty steps array.');
+          const t = String(title || 'Execution plan').trim().slice(0, 120);
+          const f = await addFlow({ title: t, text: `Multi-turn plan (${steps.length} steps)`, kind: 'plan', status: 'active', steps });
+          return `Created plan ${f.id} "${f.title}" (0/${f.steps.length}). Execute step 1 now: ${f.steps[0]}`;
+        }
+        if (action === 'status') {
+          const all = activePlans().slice(0, 6);
+          if (!all.length) return 'No active or paused plans.';
+          return all.map((f) => {
+            const done = (f.steps ?? []).filter(isPlanStepDone).length;
+            const next = (f.steps ?? []).find((s) => !isPlanStepDone(s)) ?? 'none';
+            return `${f.id} [${f.status} ${done}/${f.steps.length}] ${f.title} — next: ${next}`;
+          }).join('\n');
+        }
+        const f = await planAction(id, action, note);
+        if (!f) throw new Error(`No matching plan for "${action}".`);
+        const done = (f.steps ?? []).filter(isPlanStepDone).length;
+        const next = (f.steps ?? []).find((s) => !isPlanStepDone(s));
+        if (action === 'pause') return `Paused plan ${f.id} "${f.title}" (${done}/${f.steps.length}).`;
+        if (action === 'cancel') return `Cancelled plan ${f.id} "${f.title}".`;
+        if (!next) return `Plan ${f.id} "${f.title}" completed — all ${f.steps.length} steps done.`;
+        return `Plan ${f.id} "${f.title}" [${f.status} ${done}/${f.steps.length}]. Next step: ${next}`;
       },
     },
     {

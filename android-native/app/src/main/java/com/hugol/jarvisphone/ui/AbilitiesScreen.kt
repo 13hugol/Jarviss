@@ -29,12 +29,16 @@ object AbilitiesScreen {
     private var showPcToken = false
     private var pcBridgeOut = ""
     private var pcChatFeed = mutableListOf<Pair<String, String>>()
+    private var agentType = "researcher"
+    private var agentReturns = "answer"
+    private var showRoutineForm = false
 
     fun build(
         ctx: Context,
         onToggleOverlay: () -> Unit,
         onStartBridge: () -> Unit,
         onReplayWorkflow: (JSONArray) -> Unit,
+        onRunPrompt: (String) -> Unit = {},
         onRefresh: () -> Unit,
     ): LinearLayout {
         val hands = JarvisCoreBridge.deviceHands
@@ -106,13 +110,127 @@ object AbilitiesScreen {
                 }, 2))
             }
             addView(qs1)
+            // Active workflow abort bar (shown only while a long accessibility workflow runs)
+            val activeWf = hands?.activeWorkflowTitle
+            if (!activeWf.isNullOrBlank()) {
+                val wfRow = JarvisTheme.row(ctx, 4)
+                wfRow.addView(JarvisTheme.monoText(ctx, "Running: $activeWf", JarvisTheme.WARN, 11f).apply {
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                wfRow.addView(JarvisTheme.dangerBtn(ctx, "STOP WF") {
+                    hands.cancelActiveWorkflow()
+                    toast(ctx, "Stopping workflow…")
+                    onRefresh()
+                })
+                addView(wfRow)
+            }
             val qs2 = JarvisTheme.row(ctx, 2)
-            for (p in listOf("battery", "storage", "developer")) {
+            for (p in listOf("dnd", "alarms", "developer")) {
                 qs2.addView(JarvisTheme.equalWeight(ctx, JarvisTheme.pillButton(ctx, p.uppercase(), false, accent) {
                     runCatching { hands?.openSettings(p) }
                 }, 2))
             }
             addView(qs2)
+        })
+
+        // 1b. Long-Duration Multi-Turn Plans (survive app restarts, call drops & model switches)
+        val allFlows = snap.optJSONArray("flows") ?: JSONArray()
+        val plans = (0 until allFlows.length()).mapNotNull { i ->
+            val f = allFlows.optJSONObject(i) ?: return@mapNotNull null
+            if (f.optString("mode") == "plan" && f.optString("status") in setOf("active", "paused")) f else null
+        }
+        root.addView(JarvisTheme.card(ctx).apply {
+            addView(JarvisTheme.heading(ctx, "Long-Duration Plans (${plans.size})", "Multi-turn tasks that survive restarts & reconnects", accent))
+            val pTitleIn = JarvisTheme.input(ctx, "Plan title (e.g. Research laptops)")
+            val pStepsIn = JarvisTheme.input(ctx, "Steps separated by | (Step 1 | Step 2 | Step 3)")
+            addView(pTitleIn)
+            addView(pStepsIn)
+            val createRow = JarvisTheme.row(ctx, 4)
+            createRow.addView(JarvisTheme.equalWeight(ctx, JarvisTheme.pillButton(ctx, "SAVE PLAN", true, accent) {
+                val steps = pStepsIn.text.toString().trim()
+                if (steps.isEmpty()) { toast(ctx, "Enter pipe-separated steps."); return@pillButton }
+                val res = JarvisCoreBridge.runLocalTool("flows", JSONObject().put("action", "plan").put("title", pTitleIn.text.toString().trim().ifEmpty { "Execution plan" }).put("steps", steps))
+                toast(ctx, res.optString("output").removePrefix("[PLAN_CONTINUE] "))
+                onRefresh()
+            }, 2))
+            createRow.addView(JarvisTheme.equalWeight(ctx, JarvisTheme.pillButton(ctx, "SAVE & START", false, accent) {
+                val steps = pStepsIn.text.toString().trim()
+                if (steps.isEmpty()) { toast(ctx, "Enter pipe-separated steps."); return@pillButton }
+                val title = pTitleIn.text.toString().trim().ifEmpty { "Execution plan" }
+                val res = JarvisCoreBridge.runLocalTool("flows", JSONObject().put("action", "plan").put("title", title).put("steps", steps))
+                val out = res.optString("output")
+                if (res.optBoolean("ok")) onRunPrompt("Execute my plan \"$title\": ${out.removePrefix("[PLAN_CONTINUE] ")}")
+                else toast(ctx, out)
+            }, 2))
+            addView(createRow)
+
+            for (p in plans.take(5)) {
+                val pid = p.optString("id")
+                val ptitle = p.optString("title")
+                val pstatus = p.optString("status")
+                val sArr = p.optJSONArray("steps") ?: JSONArray()
+                var doneCnt = 0
+                var firstOpen = ""
+                val stepLines = buildString {
+                    for (j in 0 until sArr.length()) {
+                        val s = sArr.optString(j)
+                        val isDone = s.startsWith("✓ ") || s.startsWith("⊘ ")
+                        if (isDone) {
+                            doneCnt++
+                            appendLine(s)
+                        } else if (firstOpen.isEmpty()) {
+                            firstOpen = s
+                            appendLine("→ $s")
+                        } else {
+                            appendLine("○ $s")
+                        }
+                    }
+                }.trim()
+                addView(JarvisTheme.monoText(ctx, "${if (pstatus == "paused") "‖" else "▶"} $ptitle ($doneCnt/${sArr.length()} · ${pstatus.uppercase()})", if (pstatus == "paused") JarvisTheme.DIM else accent, 11f).apply {
+                    setPadding(0, JarvisTheme.dp(ctx, 6), 0, JarvisTheme.dp(ctx, 2))
+                })
+                if (stepLines.isNotEmpty()) {
+                    addView(JarvisTheme.monoText(ctx, stepLines, JarvisTheme.DIM, 10f))
+                }
+                val r1 = JarvisTheme.row(ctx, 4)
+                r1.addView(JarvisTheme.equalWeight(ctx, JarvisTheme.pillButton(ctx, "RUN", true, accent) {
+                    val res = JarvisCoreBridge.runLocalTool("flows", JSONObject().put("action", "plan_resume").put("id", pid))
+                    onRunPrompt("Continue my active plan \"$ptitle\": ${res.optString("output").removePrefix("[PLAN_CONTINUE] ")}")
+                }, 2))
+                r1.addView(JarvisTheme.equalWeight(ctx, JarvisTheme.pillButton(ctx, "NEXT ✓", false, accent) {
+                    toast(ctx, JarvisCoreBridge.runLocalTool("flows", JSONObject().put("action", "plan_next").put("id", pid)).optString("output").removePrefix("[PLAN_CONTINUE] "))
+                    onRefresh()
+                }, 2))
+                r1.addView(JarvisTheme.equalWeight(ctx, JarvisTheme.pillButton(ctx, "SKIP ⊘", false, accent) {
+                    toast(ctx, JarvisCoreBridge.runLocalTool("flows", JSONObject().put("action", "plan_skip").put("id", pid)).optString("output").removePrefix("[PLAN_CONTINUE] "))
+                    onRefresh()
+                }, 2))
+                addView(r1)
+                val r2 = JarvisTheme.row(ctx, 4)
+                r2.addView(JarvisTheme.equalWeight(ctx, JarvisTheme.pillButton(ctx, if (pstatus == "paused") "RESUME" else "PAUSE", false, accent) {
+                    val act = if (pstatus == "paused") "plan_resume" else "plan_pause"
+                    toast(ctx, JarvisCoreBridge.runLocalTool("flows", JSONObject().put("action", act).put("id", pid)).optString("output").removePrefix("[PLAN_CONTINUE] "))
+                    onRefresh()
+                }, 2))
+                r2.addView(JarvisTheme.equalWeight(ctx, JarvisTheme.pillButton(ctx, "TO PC AGENT", false, accent) {
+                    val u = cfg.optString("pc_bridge_url")
+                    val t = SecretStore.get(ctx, "pc_bridge_token")
+                    val brief = "Complete this multi-step plan \"$ptitle\".\n$stepLines"
+                    ioPool.execute {
+                        val res = JarvisCoreBridge.bridgeAgent(u, t, JSONObject().put("action", "start").put("type", agentType).put("title", ptitle).put("brief", brief).put("returns", agentReturns))
+                        val out = res.optString("output")
+                        if (res.optBoolean("ok")) Regex("""\[([^\]]+)]""").find(out)?.groupValues?.getOrNull(1)?.let { JarvisBridgeService.watchAgent(it) }
+                        pcBridgeOut = out
+                        JarvisCoreBridge.bridgeSync(u, t)
+                        (ctx as? android.app.Activity)?.runOnUiThread { toast(ctx, out); onRefresh() }
+                    }
+                }, 2))
+                r2.addView(JarvisTheme.equalWeight(ctx, JarvisTheme.dangerBtn(ctx, "CANCEL") {
+                    toast(ctx, JarvisCoreBridge.runLocalTool("flows", JSONObject().put("action", "plan_cancel").put("id", pid)).optString("output"))
+                    onRefresh()
+                }, 2))
+                addView(r2)
+            }
         })
 
         // 2. Workflow Recorder
@@ -306,27 +424,101 @@ object AbilitiesScreen {
                 })
             }
 
-            // PC Agent direct delegation (multi-turn background PC worker)
-            val agentIn = JarvisTheme.input(ctx, "Send multi-turn task to PC agent…")
+            // PC Agents (long-duration background workers with live list, report, steer, answer, stop)
+            addView(JarvisTheme.heading(ctx, "PC Background Agents", "Long tasks run hands-off on PC with phone alerts", accent))
+            val typeRow = JarvisTheme.row(ctx, 3)
+            for (tp in listOf("researcher", "maker", "organizer", "operator")) {
+                typeRow.addView(JarvisTheme.equalWeight(ctx, JarvisTheme.pillButton(ctx, tp.take(4).uppercase(), agentType == tp, accent) {
+                    agentType = tp; onRefresh()
+                }, 2))
+            }
+            typeRow.addView(JarvisTheme.equalWeight(ctx, JarvisTheme.pillButton(ctx, if (agentReturns == "files") "FILES" else "ANS", agentReturns == "files", JarvisTheme.WARN) {
+                agentReturns = if (agentReturns == "files") "answer" else "files"; onRefresh()
+            }, 2))
+            addView(typeRow)
+
+            val agentIn = JarvisTheme.input(ctx, "Brief for $agentType agent (returns $agentReturns)…")
             val agRow = JarvisTheme.row(ctx, 4)
             agRow.addView(agentIn.apply {
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                     rightMargin = JarvisTheme.dp(ctx, 6)
                 }
             })
-            agRow.addView(JarvisTheme.pillButton(ctx, "AGENT", true, accent) {
+            agRow.addView(JarvisTheme.pillButton(ctx, "START", true, accent) {
                 val brief = agentIn.text.toString().trim()
                 if (brief.isEmpty()) return@pillButton
                 agentIn.setText("")
                 val u = urlIn.text.toString().trim()
                 val t = tokIn.text.toString().trim()
                 ioPool.execute {
-                    val res = JarvisCoreBridge.bridgeAgent(u, t, JSONObject().put("action", "start").put("type", "researcher").put("brief", brief))
+                    val res = JarvisCoreBridge.bridgeAgent(u, t, JSONObject().put("action", "start").put("type", agentType).put("brief", brief).put("returns", agentReturns))
+                    val out = res.optString("output")
+                    if (res.optBoolean("ok")) Regex("""\[([^\]]+)]""").find(out)?.groupValues?.getOrNull(1)?.let { JarvisBridgeService.watchAgent(it) }
+                    pcBridgeOut = out
+                    JarvisCoreBridge.bridgeSync(u, t)
+                    (ctx as? android.app.Activity)?.runOnUiThread { onRefresh() }
+                }
+            }.apply { layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = JarvisTheme.dp(ctx, 4) } })
+            agRow.addView(JarvisTheme.pillButton(ctx, "LIST", false, accent) {
+                val u = urlIn.text.toString().trim()
+                val t = tokIn.text.toString().trim()
+                ioPool.execute {
+                    val res = JarvisCoreBridge.bridgeAgent(u, t, JSONObject().put("action", "list"))
                     pcBridgeOut = res.optString("output")
+                    JarvisCoreBridge.bridgeSync(u, t)
                     (ctx as? android.app.Activity)?.runOnUiThread { onRefresh() }
                 }
             })
             addView(agRow)
+
+            val agents = snap.optJSONArray("pc_agents") ?: JSONArray()
+            for (i in 0 until minOf(agents.length(), 6)) {
+                val a = agents.optJSONObject(i) ?: continue
+                val aid = a.optString("id")
+                val st = a.optString("state").lowercase()
+                val color = when (st) { "working" -> accent; "waiting" -> JarvisTheme.WARN; "error" -> JarvisTheme.WARN; else -> JarvisTheme.DIM }
+                addView(JarvisTheme.monoText(ctx, "[$st] ${a.optString("title")} (${a.optString("type")})", color, 10.5f).apply {
+                    setPadding(0, JarvisTheme.dp(ctx, 4), 0, JarvisTheme.dp(ctx, 2))
+                })
+                val outc = a.optString("outcome")
+                if (outc.isNotEmpty()) addView(JarvisTheme.monoText(ctx, outc.take(120), JarvisTheme.DIM, 9.5f))
+                val actRow = JarvisTheme.row(ctx, 3)
+                actRow.addView(JarvisTheme.pillButton(ctx, "REPORT", false, accent) {
+                    val u = cfg.optString("pc_bridge_url"); val t = SecretStore.get(ctx, "pc_bridge_token")
+                    ioPool.execute {
+                        pcBridgeOut = JarvisCoreBridge.bridgeAgent(u, t, JSONObject().put("action", "report").put("id", aid)).optString("output")
+                        (ctx as? android.app.Activity)?.runOnUiThread { onRefresh() }
+                    }
+                }.apply { layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = JarvisTheme.dp(ctx, 4) } })
+                if (st == "working" || st == "waiting") {
+                    actRow.addView(JarvisTheme.dangerBtn(ctx, "STOP") {
+                        val u = cfg.optString("pc_bridge_url"); val t = SecretStore.get(ctx, "pc_bridge_token")
+                        ioPool.execute {
+                            pcBridgeOut = JarvisCoreBridge.bridgeAgent(u, t, JSONObject().put("action", "stop").put("id", aid)).optString("output")
+                            JarvisCoreBridge.bridgeSync(u, t)
+                            (ctx as? android.app.Activity)?.runOnUiThread { onRefresh() }
+                        }
+                    })
+                }
+                addView(actRow)
+                if (st == "working" || st == "waiting") {
+                    val msgIn = JarvisTheme.input(ctx, if (st == "waiting") "Answer agent question…" else "Steer agent mid-run…")
+                    val mr = JarvisTheme.row(ctx, 4)
+                    mr.addView(msgIn.apply { layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = JarvisTheme.dp(ctx, 4) } })
+                    mr.addView(JarvisTheme.pillButton(ctx, if (st == "waiting") "ANSWER" else "STEER", true, accent) {
+                        val txt = msgIn.text.toString().trim()
+                        if (txt.isEmpty()) return@pillButton
+                        val u = cfg.optString("pc_bridge_url"); val t = SecretStore.get(ctx, "pc_bridge_token")
+                        val sub = if (st == "waiting") "answer" else "steer"
+                        ioPool.execute {
+                            pcBridgeOut = JarvisCoreBridge.bridgeAgent(u, t, JSONObject().put("action", sub).put("id", aid).put("text", txt)).optString("output")
+                            JarvisBridgeService.watchAgent(aid)
+                            (ctx as? android.app.Activity)?.runOnUiThread { onRefresh() }
+                        }
+                    })
+                    addView(mr)
+                }
+            }
         })
 
         // 5b. Shared Routines (synced two-way with PC Jarvis jobs.json)
@@ -336,6 +528,9 @@ object AbilitiesScreen {
             h.addView(JarvisTheme.heading(ctx, "Shared Routines (${routines.length()})", "Same scheduled jobs on PC & Phone", accent).apply {
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             })
+            h.addView(JarvisTheme.pillButton(ctx, if (showRoutineForm) "CLOSE" else "+ NEW", showRoutineForm, accent) {
+                showRoutineForm = !showRoutineForm; onRefresh()
+            }.apply { layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = JarvisTheme.dp(ctx, 4) } })
             h.addView(JarvisTheme.pillButton(ctx, "SYNC ALL", false, accent) {
                 val u = cfg.optString("pc_bridge_url")
                 val t = SecretStore.get(ctx, "pc_bridge_token")
@@ -349,8 +544,36 @@ object AbilitiesScreen {
                 }
             })
             addView(h)
+            if (showRoutineForm) {
+                val rtTitle = JarvisTheme.input(ctx, "Routine title (e.g. Morning briefing)")
+                val rtBrief = JarvisTheme.input(ctx, "Complete brief for background agent…", multiLine = true)
+                val rtDue = JarvisTheme.input(ctx, "First run (e.g. in 1h, 2026-12-30T08:00)", "in 1h")
+                val rtRep = JarvisTheme.input(ctx, "Repeat (daily, weekdays, every 6 hours, or blank)")
+                addView(rtTitle); addView(rtBrief); addView(rtDue); addView(rtRep)
+                addView(JarvisTheme.pillButton(ctx, "CREATE ROUTINE", true, accent) {
+                    val u = cfg.optString("pc_bridge_url"); val t = SecretStore.get(ctx, "pc_bridge_token")
+                    val body = JSONObject()
+                        .put("action", "add")
+                        .put("title", rtTitle.text.toString().trim())
+                        .put("brief", rtBrief.text.toString().trim())
+                        .put("due", rtDue.text.toString().trim().ifEmpty { "in 1h" })
+                        .put("type", agentType)
+                        .put("returns", agentReturns)
+                    val rep = rtRep.text.toString().trim()
+                    if (rep.isNotEmpty()) body.put("repeat", rep)
+                    ioPool.execute {
+                        val res = JarvisCoreBridge.bridgeRoutine(u, t, body)
+                        if (res.optBoolean("ok")) JarvisCoreBridge.bridgeSync(u, t)
+                        (ctx as? android.app.Activity)?.runOnUiThread {
+                            toast(ctx, res.optString("output"))
+                            if (res.optBoolean("ok")) showRoutineForm = false
+                            onRefresh()
+                        }
+                    }
+                })
+            }
             if (routines.length() == 0) {
-                addView(JarvisTheme.monoText(ctx, "No shared PC routines yet — tap SYNC ALL or create one by voice.", JarvisTheme.DIM, 10.5f))
+                addView(JarvisTheme.monoText(ctx, "No shared PC routines yet — tap + NEW, SYNC ALL, or create one by voice.", JarvisTheme.DIM, 10.5f))
             } else {
                 for (i in 0 until minOf(routines.length(), 10)) {
                     val r = routines.optJSONObject(i) ?: continue
@@ -368,16 +591,27 @@ object AbilitiesScreen {
                         val t = SecretStore.get(ctx, "pc_bridge_token")
                         ioPool.execute {
                             val res = JarvisCoreBridge.bridgeRoutine(u, t, JSONObject().put("action", "run").put("id", rid))
-                            (ctx as? android.app.Activity)?.runOnUiThread { toast(ctx, res.optString("output")) }
+                            val out = res.optString("output")
+                            Regex("""agent ([^\)]+)""").find(out)?.groupValues?.getOrNull(1)?.let { JarvisBridgeService.watchAgent(it) }
+                            (ctx as? android.app.Activity)?.runOnUiThread { toast(ctx, out) }
                         }
                     }.apply { layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = JarvisTheme.dp(ctx, 4) } })
-                    rr.addView(JarvisTheme.pillButton(ctx, if (paused) "RESUME" else "PAUSE", false, accent) {
+                    rr.addView(JarvisTheme.pillButton(ctx, if (paused) "ON" else "‖", false, accent) {
                         val u = cfg.optString("pc_bridge_url")
                         val t = SecretStore.get(ctx, "pc_bridge_token")
                         ioPool.execute {
                             JarvisCoreBridge.bridgeRoutine(u, t, JSONObject().put("action", if (paused) "resume" else "pause").put("id", rid))
                             JarvisCoreBridge.bridgeSync(u, t)
                             (ctx as? android.app.Activity)?.runOnUiThread { onRefresh() }
+                        }
+                    }.apply { layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = JarvisTheme.dp(ctx, 4) } })
+                    rr.addView(JarvisTheme.dangerBtn(ctx, "✕") {
+                        val u = cfg.optString("pc_bridge_url")
+                        val t = SecretStore.get(ctx, "pc_bridge_token")
+                        ioPool.execute {
+                            val res = JarvisCoreBridge.bridgeRoutine(u, t, JSONObject().put("action", "remove").put("id", rid))
+                            JarvisCoreBridge.bridgeSync(u, t)
+                            (ctx as? android.app.Activity)?.runOnUiThread { toast(ctx, res.optString("output")); onRefresh() }
                         }
                     })
                     addView(rr)

@@ -242,6 +242,71 @@ pub fn text_fold(s: &str) -> String {
     s.to_lowercase().replace('\u{2026}', "...")
 }
 
+/// Folds hyphens/apostrophes and underscores (keeping path/filename JOINERS intact) so "Wi-Fi" matches "wifi"
+/// and "send_btn" matches "send btn", without turning "mtlsvideop:speed.mp4" into a word match.
+pub fn match_fold(s: &str) -> String {
+    s.to_lowercase()
+        .replace('\u{2026}', "...")
+        .replace(['-', '\'', '\u{2019}'], "")
+        .replace('_', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+const NOISE_AUTO_IDS: &[&str] = &[
+    "content", "container", "root", "layout", "wrapper", "frame", "panel", "pane", "view", "group",
+    "list", "body", "main", "text", "label", "title", "button", "btn", "icon", "image", "img",
+    "divider", "spacer", "grid", "border", "header", "footer", "part", "element", "control",
+];
+
+/// Turns an AutomationId like "sendButton" or "nav_wifi" into "send button" / "nav wifi", or None if noisy.
+pub fn clean_auto_id(raw: &str) -> Option<String> {
+    let tail = raw.trim().rsplit(['/', ':']).next().unwrap_or("").trim();
+    if tail.len() < 3 || tail.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let low = tail.to_lowercase();
+    if NOISE_AUTO_IDS.contains(&low.as_str()) {
+        return None;
+    }
+    let cs: Vec<char> = tail.chars().collect();
+    let mut spaced = String::with_capacity(tail.len() + 4);
+    for (i, &c) in cs.iter().enumerate() {
+        if i > 0 && c.is_ascii_uppercase() && cs[i - 1].is_ascii_lowercase() {
+            spaced.push(' ');
+        }
+        if matches!(c, '_' | '-' | '.') {
+            spaced.push(' ');
+        } else {
+            spaced.push(c.to_ascii_lowercase());
+        }
+    }
+    let cleaned = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    (cleaned.len() >= 3 && !NOISE_AUTO_IDS.contains(&cleaned.as_str())).then_some(cleaned)
+}
+
+/// Scores how `text` matches `query`: tries strict `text_fold` first, then hyphen/underscore-folded `match_fold`.
+/// Returns None if `text` does not contain `query` under either form.
+pub fn smart_match_score(text: &str, query: &str) -> Option<usize> {
+    let qt = text_fold(query.trim());
+    let tt = text_fold(text.trim());
+    if qt.is_empty() || tt.is_empty() {
+        return None;
+    }
+    let direct = tt.contains(&qt).then(|| match_score(&tt, &qt));
+    if matches!(direct, Some(0 | 1)) {
+        return direct;
+    }
+    let qf = match_fold(query);
+    let tf = match_fold(text);
+    if !qf.is_empty() && tf.contains(&qf) {
+        let folded = match_score(&tf, &qf);
+        return Some(direct.map_or(folded, |d| d.min(folded)));
+    }
+    direct
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum TypeVerdict {
     Took,
@@ -836,6 +901,8 @@ pub fn self_test() -> Vec<(&'static str, bool)> {
         ("a field that kept its old text stops", type_verdict(Some("old search"), Some("old search"), "new") == TypeVerdict::Dropped),
         ("a label's … matches three typed dots", fold("Add a reply…") == fold("Add a reply...") && fold("Add a reply…").contains(&fold("Add a reply..."))),
         ("long scrolled-off text keeps its start and end", offscreen_text((0..50).map(|i| (i as f64, format!("line number {i}"))).collect(), 100).last().map(String::as_str) == Some("line number 49")),
+        ("AutomationId cleans camelCase and underscores while dropping noise", clean_auto_id("searchBox").as_deref() == Some("search box") && clean_auto_id("send_msg").as_deref() == Some("send msg") && clean_auto_id("content").is_none() && clean_auto_id("12345").is_none()),
+        ("smart_match_score folds hyphens and underscores without breaking filename joiners", smart_match_score("Wi-Fi", "wifi") == Some(0) && smart_match_score("send_button", "send") == Some(1) && smart_match_score("mtlsvideop:speed.mp4", "speed") == Some(2) && smart_match_score("following", "follow") == Some(2)),
     ]
 }
 

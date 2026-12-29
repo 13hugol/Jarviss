@@ -52,7 +52,8 @@ fn percent_decode(s: &str) -> String {
 }
 
 pub fn decode_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
+    let basic = s
+        .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
@@ -60,6 +61,218 @@ pub fn decode_entities(s: &str) -> String {
         .replace("&#x27;", "'")
         .replace("&apos;", "'")
         .replace("&nbsp;", " ")
+        .replace("&ndash;", "-")
+        .replace("&mdash;", "—")
+        .replace("&hellip;", "...")
+        .replace("&lsquo;", "'")
+        .replace("&rsquo;", "'")
+        .replace("&ldquo;", "\"")
+        .replace("&rdquo;", "\"");
+    // Decode common numeric HTML entities (e.g. &#8217; or &#x2019;)
+    if !basic.contains("&#") {
+        return basic;
+    }
+    let mut out = String::with_capacity(basic.len());
+    let mut rest = basic.as_str();
+    while let Some(pos) = rest.find("&#") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 2..];
+        if let Some(semi) = after.find(';').filter(|&i| i > 0 && i <= 8) {
+            let num = &after[..semi];
+            let parsed = if let Some(hex) = num.strip_prefix('x').or_else(|| num.strip_prefix('X')) {
+                u32::from_str_radix(hex, 16).ok()
+            } else {
+                num.parse::<u32>().ok()
+            };
+            if let Some(ch) = parsed.and_then(char::from_u32) {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push_str("&#");
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Resolves a relative href against a page's base HTTP/HTTPS URL, returning None for non-web schemes.
+pub fn resolve_url(base: &str, raw_href: &str) -> Option<String> {
+    let href = decode_entities(raw_href.trim());
+    if href.is_empty() || href.starts_with('#') {
+        return None;
+    }
+    let low = href.to_lowercase();
+    if low.starts_with("javascript:") || low.starts_with("mailto:") || low.starts_with("tel:") || low.starts_with("data:") {
+        return None;
+    }
+    if low.starts_with("http://") || low.starts_with("https://") {
+        return Some(href);
+    }
+    let scheme_end = base.find("://")?;
+    let scheme = &base[..scheme_end];
+    if href.starts_with("//") {
+        return Some(format!("{scheme}:{href}"));
+    }
+    let after_scheme = &base[scheme_end + 3..];
+    let origin_len = after_scheme.find(['/', '?', '#']).unwrap_or(after_scheme.len());
+    let origin = &base[..scheme_end + 3 + origin_len];
+    if href.starts_with('/') {
+        return Some(format!("{origin}{href}"));
+    }
+    let path_part = &after_scheme[origin_len..];
+    let path_no_q = path_part.split(['?', '#']).next().unwrap_or("/");
+    let dir = match path_no_q.rfind('/') {
+        Some(idx) => &path_no_q[..=idx],
+        None => "/",
+    };
+    Some(format!("{origin}{dir}{href}"))
+}
+
+fn extract_attr(tag: &str, name: &str) -> Option<String> {
+    let low = tag.to_lowercase();
+    let needle = format!("{name}=");
+    let mut pos = 0;
+    while let Some(rel) = low[pos..].find(&needle) {
+        let start = pos + rel;
+        let boundary_ok = start == 0 || tag.as_bytes()[start - 1].is_ascii_whitespace();
+        let val_start = start + needle.len();
+        if boundary_ok && val_start < tag.len() {
+            let first = tag.as_bytes()[val_start];
+            if first == b'"' || first == b'\'' {
+                let q = first as char;
+                let inner = &tag[val_start + 1..];
+                return inner.find(q).map(|e| inner[..e].to_string());
+            } else {
+                let inner = &tag[val_start..];
+                let end = inner.find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/').unwrap_or(inner.len());
+                return Some(inner[..end].to_string());
+            }
+        }
+        pos = val_start;
+    }
+    None
+}
+
+/// Converts HTML into readable Markdown-like text preserving title, headings, paragraphs, list items,
+/// inline `[text](url)` links, plus a deduplicated list of discovered public links.
+pub fn html_to_markdown(html: &str, base_url: &str) -> (String, String, Vec<(String, String)>) {
+    let mut out = String::with_capacity(html.len().min(32_000));
+    let mut title = String::new();
+    let mut in_title = false;
+    let mut skip_tag: Option<&'static str> = None;
+    let mut active_href: Option<String> = None;
+    let mut link_label = String::new();
+    let mut links: Vec<(String, String)> = Vec::new();
+    let mut seen_urls = std::collections::HashSet::<String>::new();
+
+    let mut i = 0;
+    let len = html.len();
+    while i < len {
+        if let Some(tag_end) = skip_tag {
+            let rem = &html[i..];
+            if let Some(rel) = rem.find('<') {
+                let tag_pos = i + rel;
+                let after = &html[tag_pos..];
+                if let Some(gt) = after.find('>') {
+                    let close_low = after[1..gt].trim().to_lowercase();
+                    if close_low == format!("/{tag_end}") || close_low.starts_with(&format!("/{tag_end} ")) {
+                        skip_tag = None;
+                    }
+                    i = tag_pos + gt + 1;
+                    continue;
+                }
+            }
+            break;
+        }
+        if html.as_bytes()[i] == b'<' {
+            let Some(rel_gt) = html[i..].find('>') else { break };
+            let raw_tag = &html[i + 1..i + rel_gt];
+            let trimmed = raw_tag.trim();
+            let is_close = trimmed.starts_with('/');
+            let name_src = if is_close { trimmed[1..].trim() } else { trimmed };
+            let tag_name = name_src
+                .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                .next()
+                .unwrap_or("")
+                .to_lowercase();
+            let self_closing = trimmed.ends_with('/');
+
+            if !is_close && !self_closing {
+                match tag_name.as_str() {
+                    "script" => { skip_tag = Some("script"); i += rel_gt + 1; continue; }
+                    "style" => { skip_tag = Some("style"); i += rel_gt + 1; continue; }
+                    "noscript" => { skip_tag = Some("noscript"); i += rel_gt + 1; continue; }
+                    "svg" => { skip_tag = Some("svg"); i += rel_gt + 1; continue; }
+                    "title" => { in_title = true; }
+                    "h1" | "h2" | "h3" | "h4" => { out.push_str("\n\n## "); }
+                    "p" | "div" | "section" | "article" | "main" | "header" | "footer" | "tr" | "blockquote" => { out.push('\n'); }
+                    "br" => { out.push('\n'); }
+                    "li" => { out.push_str("\n- "); }
+                    "a" => {
+                        if let Some(href) = extract_attr(raw_tag, "href").and_then(|h| resolve_url(base_url, &h)) {
+                            if is_safe_public_url(&href).is_ok() {
+                                active_href = Some(href);
+                                link_label.clear();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            } else if is_close {
+                match tag_name.as_str() {
+                    "title" => { in_title = false; }
+                    "h1" | "h2" | "h3" | "h4" | "p" | "blockquote" => { out.push('\n'); }
+                    "a" => {
+                        if let Some(href) = active_href.take() {
+                            let lbl = decode_entities(&link_label).split_whitespace().collect::<Vec<_>>().join(" ");
+                            if !lbl.is_empty() {
+                                let short_lbl: String = lbl.chars().take(80).collect();
+                                out.push_str(&format!("[{short_lbl}]({href}) "));
+                                if links.len() < 40 && seen_urls.insert(href.clone()) {
+                                    links.push((short_lbl, href));
+                                }
+                            } else if links.len() < 40 && seen_urls.insert(href.clone()) {
+                                links.push((href.clone(), href));
+                            }
+                            link_label.clear();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            i += rel_gt + 1;
+            continue;
+        }
+        let next_lt = html[i..].find('<').map(|rel| i + rel).unwrap_or(len);
+        let chunk = &html[i..next_lt];
+        if in_title {
+            title.push_str(chunk);
+        } else if active_href.is_some() {
+            link_label.push_str(chunk);
+        } else {
+            out.push_str(chunk);
+        }
+        i = next_lt;
+    }
+
+    let clean_title = decode_entities(&title).split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut lines = Vec::new();
+    let mut last_blank = true;
+    for raw_line in decode_entities(&out).lines() {
+        let l = raw_line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if l.is_empty() {
+            if !last_blank {
+                lines.push(String::new());
+                last_blank = true;
+            }
+        } else {
+            lines.push(l);
+            last_blank = false;
+        }
+    }
+    (clean_title, lines.join("\n").trim().to_string(), links)
 }
 
 pub fn strip_tags(html: &str) -> String {
@@ -306,10 +519,24 @@ pub async fn web_search(query: &str, limit: usize) -> Result<String, String> {
 }
 
 pub async fn web_fetch(raw_url: &str) -> Result<String, String> {
+    web_fetch_paged(raw_url, 0, 8000, true).await
+}
+
+pub async fn web_fetch_paged(raw_url: &str, offset: usize, max_chars: usize, include_links: bool) -> Result<String, String> {
     let url = is_safe_public_url(raw_url)?;
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Too many redirects");
+        }
+        match is_safe_public_url(attempt.url().as_str()) {
+            Ok(_) => attempt.follow(),
+            Err(e) => attempt.error(e),
+        }
+    });
     let client = Client::builder()
         .user_agent(UA)
-        .timeout(Duration::from_secs(12))
+        .redirect(policy)
+        .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
     let resp = client
@@ -317,16 +544,54 @@ pub async fn web_fetch(raw_url: &str) -> Result<String, String> {
         .send()
         .await
         .map_err(|e| format!("Fetch failed: {e}"))?;
+    let final_url = resp.url().to_string();
     let status = resp.status();
     if !status.is_success() {
-        return Err(format!("HTTP {status} fetching {url}"));
+        return Err(format!("HTTP {status} fetching {final_url}"));
     }
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
     let body = resp.text().await.map_err(|e| format!("Read error: {e}"))?;
     if looks_challenged(&body) {
-        return Err(format!("Page is gated by a bot check/CAPTCHA ({url})."));
+        return Err(format!("Page is gated by a bot check/CAPTCHA ({final_url})."));
     }
-    let text = strip_tags(&body);
-    Ok(text.chars().take(4500).collect())
+    let (title, full_text, links) = if content_type.contains("json") || content_type.contains("text/plain") || content_type.contains("xml") {
+        (String::new(), body.trim().to_string(), Vec::new())
+    } else {
+        html_to_markdown(&body, &final_url)
+    };
+    let chars: Vec<char> = full_text.chars().collect();
+    let total = chars.len();
+    let cap = max_chars.clamp(500, 16_000);
+    let start = offset.min(total);
+    let end = (start + cap).min(total);
+    let page: String = chars[start..end].iter().collect();
+
+    let mut out = String::new();
+    if !title.is_empty() {
+        out.push_str(&format!("# {title}\n"));
+    }
+    out.push_str(&format!("URL: {final_url}\n"));
+    out.push_str(&format!("Chars: {start}..{end} of {total}"));
+    if end < total {
+        out.push_str(&format!(" (call web_search with url=\"{final_url}\" offset={end} to read further)"));
+    }
+    out.push_str("\n\n");
+    if total < 120 && !content_type.contains("json") {
+        out.push_str("[Note: page returned very little static text — it may rely on JavaScript rendering.]\n");
+    }
+    out.push_str(&page);
+    if include_links && !links.is_empty() && start == 0 {
+        out.push_str("\n\nLinks on page:\n");
+        for (idx, (lbl, href)) in links.iter().take(25).enumerate() {
+            out.push_str(&format!("{}. {} -> {}\n", idx + 1, lbl, href));
+        }
+    }
+    Ok(out.trim().to_string())
 }
 
 #[cfg(test)]
@@ -345,5 +610,20 @@ mod tests {
         assert!(is_safe_public_url("http://127.0.0.1:4747/status").is_err());
         assert!(is_safe_public_url("http://192.168.1.1").is_err());
         assert!(is_safe_public_url("file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn html_to_markdown_keeps_headings_links_and_resolves_relative_urls() {
+        let html = r#"<html><head><title>Test &#8217; Page</title><script>var bad=1;</script></head><body><h1>Hello</h1><p>Read <a href="/docs/guide">the Guide</a> or <a href="https://example.org/x">Ext</a>.</p><a href="javascript:void(0)">Skip</a></body></html>"#;
+        let (title, md, links) = html_to_markdown(html, "https://example.com/blog/post.html");
+        assert_eq!(title, "Test ’ Page");
+        assert!(md.contains("## Hello"));
+        assert!(md.contains("[the Guide](https://example.com/docs/guide)"));
+        assert!(md.contains("[Ext](https://example.org/x)"));
+        assert!(!md.contains("var bad"));
+        assert!(!md.contains("javascript:"));
+        assert_eq!(links.len(), 2);
+        assert_eq!(resolve_url("https://example.com/a/b", "c.html").as_deref(), Some("https://example.com/a/c.html"));
+        assert_eq!(resolve_url("https://example.com/a/b", "//cdn.example.com/x").as_deref(), Some("https://cdn.example.com/x"));
     }
 }

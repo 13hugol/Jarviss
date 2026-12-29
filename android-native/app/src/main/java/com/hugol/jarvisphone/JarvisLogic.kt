@@ -16,6 +16,72 @@ object JarvisLogic {
     private val NON_ALNUM = Regex("""[^a-z0-9\s]+""")
     private val MULTI_SPACE = Regex("""\s+""")
     private val CAMEL_BOUNDARY = Regex("""([a-z])([A-Z])""")
+    private val HANDS_OFF_TOKENS = listOf(
+        "bitwarden", "1password", "agilebits", "keepass", "lastpass", "dashlane",
+        "authenticator", "authy", "aegis", "credentialmanager", "biometricprompt",
+        "com.google.android.gms.auth",
+        "esewa", "khalti", "imepay", "ime.pay", "fonepay", "connectips",
+        "nabil", "nic.asia", "globalime", "siddhartha", "everestbank",
+        "nbu.paisa", "gpay", "phonepe", "paytm", "bhim", "upi",
+        "paypal", "venmo", "cashapp", "revolut", "wise", "stripe", "razorpay",
+        "chase", "bankofamerica", "wellsfargo", "citibank", "hdfc", "icici", "sbi",
+        "axisbank", "kotak", "netbanking", "mbanking", "bank", "wallet",
+    )
+    private val RISKY_PAYMENT_PHRASES = listOf(
+        "pay now", "place order", "complete purchase", "confirm payment",
+        "authorize payment", "proceed to pay", "send money", "transfer now",
+        "confirm transfer", "buy now", "confirm pin", "enter upi pin",
+        "enter mpin", "verify pin", "submit payment", "make payment",
+    )
+    private val RISKY_PAYMENT_PREFIX = Regex("""\bpay\s+(?:₹|rs\.?|npr|usd|\$|€|£)\s*\d""", RegexOption.IGNORE_CASE)
+    private val OTP_CONTEXT = Regex("""\b(?:otp|one[\s-]?time|verification|verify|passcode|security\s+code|login\s+code|2fa|auth(?:entication)?\s+code|secret\s+code|code\s+is|is\s+your\s+code|use\s+code|pin\s+is)\b""", RegexOption.IGNORE_CASE)
+    private val OTP_DIGITS = Regex("""\b(\d{4,8})\b""")
+    private val SENSITIVE_AUTOREPLY_CONTEXT = Regex("""\b(?:otp|one[\s-]?time|verification\s+code|passcode|security\s+code|debited|credited|upi|transaction|bank|account\s+balance|card\s+ending)\b""", RegexOption.IGNORE_CASE)
+
+    /** True for banking, UPI, wallets, password managers, authenticators, and credential dialogs. */
+    fun isHandsOffApp(pkg: String?, appLabel: String? = null): Boolean {
+        val hay = "${pkg.orEmpty()} ${appLabel.orEmpty()}".lowercase()
+        if (hay.isBlank()) return false
+        return HANDS_OFF_TOKENS.any { hay.contains(it) }
+    }
+
+    /** True for final payment, checkout, money transfer, or PIN authorization controls (allows cart/browse). */
+    fun isRiskyPaymentAction(text: String?): Boolean {
+        val s = text?.trim()?.lowercase()?.replace(MULTI_SPACE, " ").orEmpty()
+        if (s.isEmpty()) return false
+        return RISKY_PAYMENT_PHRASES.any { s.contains(it) } || RISKY_PAYMENT_PREFIX.containsMatchIn(s)
+    }
+
+    /** Extracts a 4–8 digit OTP only when clear verification/OTP context is present (never random numbers or years). */
+    fun extractOtp(title: String?, text: String?): String? {
+        val body = "${title.orEmpty()} ${text.orEmpty()}".trim()
+        if (body.isEmpty() || !OTP_CONTEXT.containsMatchIn(body)) return null
+        val candidates = OTP_DIGITS.findAll(body).map { it.groupValues[1] }.toList()
+        // Prefer 6-digit codes first, then 4/5/7/8, ignoring obvious calendar years unless sole candidate.
+        val filtered = candidates.filterNot { it.length == 4 && it.startsWith("20") && candidates.size > 1 }
+        return filtered.firstOrNull { it.length == 6 } ?: filtered.firstOrNull()
+    }
+
+    /** Checks whether an incoming notification matches an explicit user-added auto-reply rule safely. */
+    fun matchesAutoReplyRule(
+        ruleTarget: String,
+        ruleApp: String,
+        notifTitle: String,
+        notifApp: String,
+        notifPkg: String,
+        notifText: String,
+    ): Boolean {
+        val t = ruleTarget.trim().lowercase()
+        if (t.isEmpty() || isHandsOffApp(notifPkg, notifApp)) return false
+        if (SENSITIVE_AUTOREPLY_CONTEXT.containsMatchIn("$notifTitle $notifText")) return false
+        val titleLow = notifTitle.trim().lowercase()
+        if (titleLow.isEmpty() || !titleLow.contains(t)) return false
+        val appFilter = ruleApp.trim().lowercase()
+        if (appFilter.isNotEmpty() && !notifApp.lowercase().contains(appFilter) && !notifPkg.lowercase().contains(appFilter)) {
+            return false
+        }
+        return true
+    }
 
     /** Exact match against Android's colon-separated ENABLED_ACCESSIBILITY_SERVICES setting. */
     fun isAccessibilityServiceEnabled(enabledSetting: String?, packageName: String, className: String): Boolean {
@@ -189,6 +255,44 @@ object JarvisLogic {
     fun clampBatteryPercent(level: Int, scale: Int): Int {
         if (level < 0 || scale <= 0) return -1
         return ((level * 100.0) / scale).roundToInt().coerceIn(0, 100)
+    }
+
+    /** Parses weekday names/abbreviations (e.g. "mon,wed,fri" or "weekdays") into Calendar.SUNDAY..SATURDAY ints. */
+    fun parseAlarmDays(raw: String?): List<Int> {
+        if (raw.isNullOrBlank()) return emptyList()
+        val low = raw.lowercase()
+        val out = linkedSetOf<Int>()
+        for (token in low.split(',', ';', ' ', '/')) {
+            when (token.trim()) {
+                "sun", "sunday", "1" -> out.add(1)       // Calendar.SUNDAY
+                "mon", "monday", "2" -> out.add(2)       // Calendar.MONDAY
+                "tue", "tues", "tuesday", "3" -> out.add(3)
+                "wed", "wednesday", "4" -> out.add(4)
+                "thu", "thur", "thurs", "thursday", "5" -> out.add(5)
+                "fri", "friday", "6" -> out.add(6)
+                "sat", "saturday", "7" -> out.add(7)
+                "weekdays", "weekday" -> out.addAll(listOf(2, 3, 4, 5, 6))
+                "weekend", "weekends" -> out.addAll(listOf(1, 7))
+                "daily", "everyday" -> out.addAll(listOf(1, 2, 3, 4, 5, 6, 7))
+            }
+        }
+        return out.toList()
+    }
+
+    /** Formats a compact general failure diagnostic snapshot so the AI can analyze WHY any UI step failed. */
+    fun formatFailureContext(
+        appLabel: String,
+        pkg: String,
+        priorActions: List<String>,
+        closest: List<String>,
+        visible: List<String>,
+    ): String {
+        val parts = mutableListOf<String>()
+        if (appLabel.isNotBlank() || pkg.isNotBlank()) parts.add("where: ${appLabel.ifBlank { pkg }} ($pkg)")
+        if (priorActions.isNotEmpty()) parts.add("prior: ${priorActions.takeLast(4).joinToString(" -> ")}")
+        if (closest.isNotEmpty()) parts.add("closest: ${closest.take(4).joinToString(", ")}")
+        if (visible.isNotEmpty()) parts.add("visible: ${visible.take(10).joinToString(", ")}")
+        return if (parts.isEmpty()) "" else " [${parts.joinToString(" | ")}]"
     }
 
     /** Picks the most informative notification body between EXTRA_TEXT and EXTRA_BIG_TEXT. */

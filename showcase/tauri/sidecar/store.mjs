@@ -609,7 +609,7 @@ export async function addFlow(input = {}) {
   const F = loadFlows(), now = Date.now();
   const steps = Array.isArray(o.steps) ? o.steps.map((s) => String(s).replace(/\s+/g, ' ').trim()).filter(Boolean).slice(0, 80) : [];
   const tags = Array.isArray(o.tags) ? [...new Set(o.tags.map((s) => String(s).trim().toLowerCase()).filter(Boolean))].slice(0, 16) : [];
-  const kind = o.kind === 'statement' ? 'statement' : 'flow';
+  const kind = o.kind === 'statement' ? 'statement' : o.kind === 'plan' ? 'plan' : 'flow';
   const allowed = new Set(['open', 'active', 'done', 'paused', 'dropped']);
   let f = o.id ? F.flows.find((x) => x.id === o.id) : F.flows.find((x) => (x.key ?? flowKey(x.text)) === key);
   if (f) {
@@ -666,6 +666,49 @@ export function searchFlows(query = '', limit = 20) {
   }
   out.sort((a, b) => b.score - a.score || (b.f.updatedAt ?? 0) - (a.f.updatedAt ?? 0));
   return out.slice(0, cap).map(({ f }) => flowCopy(f));
+}
+
+export function isPlanStepDone(step) {
+  const s = String(step ?? '');
+  return s.startsWith('✓ ') || s.startsWith('⊘ ');
+}
+
+export function activePlans() {
+  return listFlows().filter((f) => f.kind === 'plan' && (f.status === 'active' || f.status === 'paused'));
+}
+
+/** Advances/pauses/resumes/skips/cancels a persistent multi-turn plan stored in flows.json. */
+export async function planAction(id, op, note = '') {
+  const F = loadFlows();
+  const findPlan = () => {
+    if (id) return F.flows.find((x) => x.id === id);
+    if (op === 'resume' || op === 'cancel') return F.flows.find((x) => x.kind === 'plan' && (x.status === 'paused' || x.status === 'active'));
+    return F.flows.find((x) => x.kind === 'plan' && x.status === 'active');
+  };
+  const f = findPlan();
+  if (!f) return null;
+  const now = Date.now();
+  const cleanNote = String(note ?? '').replace(/\s+/g, ' ').trim().slice(0, 300);
+  if (op === 'pause') {
+    f.status = 'paused';
+  } else if (op === 'cancel') {
+    f.status = 'dropped';
+  } else if (op === 'resume') {
+    const next = (f.steps ?? []).find((s) => !isPlanStepDone(s));
+    f.status = next ? 'active' : 'done';
+  } else if (op === 'next' || op === 'skip') {
+    const mark = op === 'skip' ? '⊘' : '✓';
+    const steps = [...(f.steps ?? [])];
+    const idx = steps.findIndex((s) => !isPlanStepDone(s));
+    if (idx >= 0) steps[idx] = `${mark} ${steps[idx]}${cleanNote ? ` (${cleanNote})` : ''}`;
+    f.steps = steps;
+    f.status = steps.some((s) => !isPlanStepDone(s)) ? 'active' : 'done';
+  }
+  if (cleanNote) f.history = [...(f.history ?? []), { at: now, note: cleanNote }].slice(-30);
+  f.updatedAt = now;
+  rebuildFlowIndex();
+  await saveFlows();
+  return flowCopy(f);
 }
 
 /** Updates a saved flow: title, text, status, tags, steps, or a progress note (kept in history). */

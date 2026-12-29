@@ -9,6 +9,7 @@ pub const LIVE_MODELS: [&str; 4] = [
     "gemini-4-live-translate",
 ];
 pub const LOOKS: [&str; 6] = ["jarvis", "glayos", "ultren", "sarah", "adrian", "rita"];
+pub const TONES: [&str; 2] = ["default", "blunt"];
 
 pub fn is_duplex_model(model: &str) -> bool {
     model == "gemini-live-duplex-1"
@@ -44,12 +45,21 @@ pub fn look_style(look: &str) -> &'static str {
     }
 }
 
+pub fn tone_style(tone: &str, look: &str) -> &'static str {
+    if tone == "blunt" {
+        "Blunt, super rude, sarcastic, zero-sugarcoating personality: never sweet or polite. Talk in a rough, lazy, slurred-together casual drawl (gonna, wanna, ain't, lemme, whatcha, dunno, yeah alright), act mildly annoyed, and drop occasional casual profanity (damn, hell, shit, crap, ass, pissed) for emphasis — zero hate speech or slurs against people/groups. Pure style: still execute every tool accurately, stay honest, and drop the bit for real emergencies or safety warnings."
+    } else {
+        look_style(look)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     #[serde(alias = "userName")]
     pub user_name: String,
     pub look: String,
+    pub tone: String, // "default" | "blunt"
     #[serde(alias = "liveModel")]
     pub live_model: String,
     #[serde(alias = "liveVoice")]
@@ -99,6 +109,7 @@ impl Default for Config {
         Self {
             user_name: "Bhugol".into(),
             look: "jarvis".into(),
+            tone: "default".into(),
             live_model: DEFAULT_LIVE_MODEL.into(),
             live_voice: "Kore".into(),
             live_thinking: "minimal".into(),
@@ -132,6 +143,9 @@ impl Config {
         }
         if !LOOKS.contains(&self.look.as_str()) {
             self.look = "jarvis".into();
+        }
+        if !TONES.contains(&self.tone.as_str()) {
+            self.tone = "default".into();
         }
         if self.audio_mode != "assistant" {
             self.audio_mode = "comm".into();
@@ -171,5 +185,12 @@ mod tests {
         assert_eq!(cfg.pc_bridge_url, "https://example.ts.net/jarvis");
         assert_eq!(cfg.audio_mode, "assistant");
         assert!(!cfg.auto_switch_model);
+        assert_eq!(cfg.tone, "default");
+        let mut bad = cfg.clone();
+        bad.tone = "invalid".into();
+        bad.normalize(0);
+        assert_eq!(bad.tone, "default");
+        assert!(tone_style("blunt", "jarvis").contains("Blunt"));
+        assert!(tone_style("default", "jarvis").contains("British"));
     }
 }

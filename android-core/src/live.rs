@@ -15,7 +15,128 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 pub const IN_RATE: u32 = 16_000;
 pub const OUT_RATE: u32 = 24_000;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_PLAN_TURNS: u32 = 10;
+const MAX_PLAN_TURNS: u32 = 25;
+const MAX_RESUME_ATTEMPTS: u32 = 3;
+const MAX_PLAN_STALLS: u32 = 3;
+const MIN_PROACTIVE_FRAME_GAP: Duration = Duration::from_millis(450);
+const MIN_VERIFY_FRAME_GAP: Duration = Duration::from_millis(400);
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Fast deterministic sampled FNV-1a fingerprint of a JPEG frame (zero allocation).
+fn frame_sig(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325 ^ (bytes.len() as u64);
+    let len = bytes.len();
+    if len == 0 {
+        return h;
+    }
+    let step = (len / 32).max(1);
+    let mut i = 0;
+    let mut taken = 0;
+    while i < len && taken < 32 {
+        for b in bytes[i..bytes.len().min(i + 4)].iter() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        i += step;
+        taken += 1;
+    }
+    for b in bytes[len.saturating_sub(4)..].iter() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+#[derive(Debug)]
+enum FrameGateDecision {
+    Skip,
+    Hold,
+    Emit(Vec<Vec<u8>>),
+}
+
+/// Stateful 2-frame gate for proactive video: holds frame 1 until a second frame >= 450 ms later
+/// confirms the screen stayed off the last confirmed baseline (drops single-frame flickers).
+struct ProactiveFrameGate {
+    required: usize,
+    min_gap: Duration,
+    confirmed_sig: Option<u64>,
+    pending: Vec<(u64, Vec<u8>, Instant)>,
+}
+
+impl ProactiveFrameGate {
+    fn new(required: usize, min_gap: Duration) -> Self {
+        Self { required: required.max(2), min_gap, confirmed_sig: None, pending: Vec::new() }
+    }
+
+    fn reset_pending(&mut self) {
+        self.pending.clear();
+    }
+
+    fn mark_confirmed(&mut self, sig: u64) {
+        self.confirmed_sig = Some(sig);
+        self.pending.clear();
+    }
+
+    fn ingest(&mut self, jpg: Vec<u8>, now: Instant) -> FrameGateDecision {
+        if jpg.is_empty() {
+            return FrameGateDecision::Skip;
+        }
+        let sig = frame_sig(&jpg);
+        if self.confirmed_sig == Some(sig) {
+            self.pending.clear();
+            return FrameGateDecision::Skip;
+        }
+        if let Some((_, _, last_at)) = self.pending.last() {
+            if now.saturating_duration_since(*last_at) < self.min_gap {
+                return FrameGateDecision::Skip;
+            }
+        }
+        self.pending.push((sig, jpg, now));
+        if self.pending.len() < self.required {
+            return FrameGateDecision::Hold;
+        }
+        let mut emit = Vec::with_capacity(self.required);
+        let mut last_sig = sig;
+        let drained: Vec<_> = self.pending.drain(..).collect();
+        let skip = drained.len().saturating_sub(self.required);
+        for (s, data, _) in drained.into_iter().skip(skip) {
+            last_sig = s;
+            emit.push(data);
+        }
+        self.confirmed_sig = Some(last_sig);
+        FrameGateDecision::Emit(emit)
+    }
+}
+
+struct PendingVerify {
+    id: String,
+    name: String,
+    is_error: bool,
+    output: String,
+    frames: Vec<Vec<u8>>,
+    last_frame_at: Option<Instant>,
+    deadline: Instant,
+}
+
+fn format_visual_confirm_note(name: &str, frames: usize) -> String {
+    let req = crate::tools::PROACTIVE_CONFIRM_FRAMES;
+    if frames >= req {
+        format!("\n[VISUAL_CONFIRM_GATE {frames}/{req}]: Proactive video captured {frames} post-action frames after \"{name}\" and sent them now. Inspect BOTH frames before confirming. Speak confirmation ONLY if BOTH frames visibly show the expected result; if either frame looks unchanged, loading, wrong, or failed, do NOT say done — report what you see or retry with a different strategy.")
+    } else {
+        format!("\n[VISUAL_CONFIRM_GATE {frames}/{req}]: Only {frames}/{req} proactive video frames arrived after \"{name}\" (enable Screen share or Camera for 2-frame approval). Do NOT claim visual approval yet — say you couldn't visually confirm it yet.")
+    }
+}
+
+fn next_verify_deadline(pending: &[PendingVerify]) -> Option<Instant> {
+    pending.iter().map(|p| p.deadline).min()
+}
+
+async fn wait_verify_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(t) => tokio::time::sleep_until(t.into()).await,
+        None => std::future::pending::<()>().await,
+    }
+}
 
 pub enum LiveCmd {
     Audio(Vec<u8>),
@@ -111,6 +232,10 @@ fn is_silent_pcm(bytes: &[u8]) -> bool {
 }
 
 pub fn build_bidi_setup(cfg: &Config, system_prompt: &str) -> Value {
+    build_bidi_setup_with_handle(cfg, system_prompt, None)
+}
+
+pub fn build_bidi_setup_with_handle(cfg: &Config, system_prompt: &str, resume_handle: Option<&str>) -> Value {
     let model = cfg.live_model.as_str();
     let translate = model == "gemini-4-live-translate";
     let voice = if cfg.live_voice.trim().is_empty() { "Kore" } else { cfg.live_voice.trim() };
@@ -135,7 +260,10 @@ pub fn build_bidi_setup(cfg: &Config, system_prompt: &str) -> Value {
     setup["systemInstruction"] = json!({ "parts": [{ "text": system_prompt }] });
     setup["tools"] = bidi_declarations(true);
     setup["contextWindowCompression"] = json!({ "slidingWindow": {} });
-    setup["sessionResumption"] = json!({});
+    setup["sessionResumption"] = match resume_handle.filter(|h| !h.is_empty()) {
+        Some(h) => json!({ "handle": h }),
+        None => json!({}),
+    };
     let mut rt = json!({ "automaticActivityDetection": { "disabled": false } });
     if supports_proactive_video(model) {
         rt["turnCoverage"] = json!("TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO");
@@ -212,148 +340,290 @@ async fn run_bidi(
         "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key={}",
         api_key.trim()
     );
-    let conn = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(&url)).await;
-    let (ws, _) = match conn {
-        Ok(Ok(ok)) => ok,
-        Ok(Err(e)) => {
-            let msg = format!("WebSocket connect failed: {e}");
-            emit(LiveEvent::Error { reason: classify_error(&msg).into(), message: msg.clone(), model, retry_ms: parse_retry_after_ms(&msg) });
-            return;
-        }
-        Err(_) => {
-            emit(LiveEvent::Error { reason: "network".into(), message: "Timed out connecting to Gemini Live (15s).".into(), model, retry_ms: 0 });
-            return;
-        }
-    };
-    let (mut sink, mut stream) = ws.split();
-    let setup = build_bidi_setup(&cfg, &system_prompt);
-    if let Err(e) = sink.send(Message::Text(setup.to_string().into())).await {
-        emit(LiveEvent::Error { reason: "network".into(), message: format!("Setup send failed: {e}"), model, retry_ms: 0 });
-        return;
-    }
+    let mut resume_handle: Option<String> = None;
+    let mut resume_attempts: u32 = 0;
 
-    // Per @google/genai docs, wait for `setupComplete` BEFORE streaming realtimeInput PCM.
-    let mut setup_ready = false;
-    let setup_deadline = tokio::time::sleep(CONNECT_TIMEOUT);
-    tokio::pin!(setup_deadline);
-    let mut pending_texts: Vec<String> = Vec::new();
-    let mut cancelled_ids: HashSet<String> = HashSet::new();
-    let sched_ok = supports_proactive_video(&model) && cfg.live_thinking == "minimal";
-    let mut plan_turns: u32 = 0;
-
-    loop {
-        tokio::select! {
-            _ = &mut setup_deadline, if !setup_ready => {
-                let _ = sink.close().await;
-                emit(LiveEvent::Error { reason: "network".into(), message: "Gemini Live setup timed out (no setupComplete).".into(), model, retry_ms: 0 });
+    'session: loop {
+        let conn = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(&url)).await;
+        let (ws, _) = match conn {
+            Ok(Ok(ok)) => ok,
+            Ok(Err(e)) => {
+                let msg = format!("WebSocket connect failed: {e}");
+                emit(LiveEvent::Error { reason: classify_error(&msg).into(), message: msg.clone(), model, retry_ms: parse_retry_after_ms(&msg) });
                 return;
             }
-            maybe_cmd = cmd_rx.recv() => {
-                match maybe_cmd {
-                    None | Some(LiveCmd::HangUp) => {
-                        let _ = sink.close().await;
-                        emit(LiveEvent::Closed);
-                        return;
+            Err(_) => {
+                emit(LiveEvent::Error { reason: "network".into(), message: "Timed out connecting to Gemini Live (15s).".into(), model, retry_ms: 0 });
+                return;
+            }
+        };
+        let (mut sink, mut stream) = ws.split();
+        let setup = build_bidi_setup_with_handle(&cfg, &system_prompt, resume_handle.as_deref());
+        if let Err(e) = sink.send(Message::Text(setup.to_string().into())).await {
+            emit(LiveEvent::Error { reason: "network".into(), message: format!("Setup send failed: {e}"), model, retry_ms: 0 });
+            return;
+        }
+
+        // Per @google/genai docs, wait for `setupComplete` BEFORE streaming realtimeInput PCM.
+        let mut setup_ready = false;
+        let setup_deadline = tokio::time::sleep(CONNECT_TIMEOUT);
+        tokio::pin!(setup_deadline);
+        let mut pending_texts: Vec<String> = Vec::new();
+        let mut cancelled_ids: HashSet<String> = HashSet::new();
+        let sched_ok = supports_proactive_video(&model) && cfg.live_thinking == "minimal";
+        let mut plan_turns: u32 = 0;
+        let mut last_plan_sig = String::new();
+        let mut plan_stalls: u32 = 0;
+        let mut tool_trace: Vec<String> = Vec::new();
+        let mut goal_strategies: u32 = 0;
+        let mut goal_last_sig = String::new();
+        let mut goal_stalls: u32 = 0;
+        let mut frame_gate = ProactiveFrameGate::new(crate::tools::PROACTIVE_CONFIRM_FRAMES, MIN_PROACTIVE_FRAME_GAP);
+        let mut pending_verify: Vec<PendingVerify> = Vec::new();
+
+        loop {
+            let verify_deadline = next_verify_deadline(&pending_verify);
+            tokio::select! {
+                _ = wait_verify_deadline(verify_deadline) => {
+                    let now = Instant::now();
+                    let mut expired = Vec::new();
+                    let mut keep = Vec::new();
+                    for p in pending_verify.drain(..) {
+                        if p.deadline <= now { expired.push(p); } else { keep.push(p); }
                     }
-                    Some(LiveCmd::Audio(pcm)) => {
-                        if !setup_ready { continue; }
-                        let msg = json!({
-                            "realtimeInput": {
-                                "audio": { "data": B64.encode(&pcm), "mimeType": format!("audio/pcm;rate={IN_RATE}") }
-                            }
-                        });
-                        if sink.send(Message::Text(msg.to_string().into())).await.is_err() {
-                            emit(LiveEvent::Closed);
-                            return;
-                        }
-                    }
-                    Some(LiveCmd::VideoJpeg(jpg)) => {
-                        if !setup_ready { continue; }
-                        let msg = json!({
-                            "realtimeInput": { "video": { "data": B64.encode(&jpg), "mimeType": "image/jpeg" } }
-                        });
-                        let _ = sink.send(Message::Text(msg.to_string().into())).await;
-                    }
-                    Some(LiveCmd::Text(text)) => {
-                        plan_turns = 0;
-                        if !setup_ready { pending_texts.push(text); continue; }
-                        let msg = json!({
-                            "clientContent": {
-                                "turns": [{ "role": "user", "parts": [{ "text": text }] }],
-                                "turnComplete": true
-                            }
-                        });
-                        let _ = sink.send(Message::Text(msg.to_string().into())).await;
-                    }
-                    Some(LiveCmd::ToolResult { id, name, is_error: _, output }) => {
-                        if cancelled_ids.remove(&id) { continue; }
-                        let want_continue = output.starts_with("[PLAN_CONTINUE]");
-                        let mut fr = json!({ "id": id, "name": name, "response": { "output": output } });
+                    pending_verify = keep;
+                    for p in expired {
+                        let out = format!("{}{}", p.output, format_visual_confirm_note(&p.name, p.frames.len()));
+                        let mut fr = json!({ "id": p.id, "name": p.name, "response": { "output": out } });
                         if sched_ok {
-                            fr["scheduling"] = json!(if crate::tools::is_urgent_tool(&name) { "INTERRUPT" } else { "WHEN_IDLE" });
+                            fr["scheduling"] = json!(if crate::tools::is_urgent_tool(&p.name) { "INTERRUPT" } else { "WHEN_IDLE" });
                         }
                         let msg = json!({ "toolResponse": { "functionResponses": [fr] } });
                         let _ = sink.send(Message::Text(msg.to_string().into())).await;
-                        if want_continue && plan_turns < MAX_PLAN_TURNS {
-                            plan_turns += 1;
-                            let nudge = json!({
+                    }
+                }
+                _ = &mut setup_deadline, if !setup_ready => {
+                    let _ = sink.close().await;
+                    emit(LiveEvent::Error { reason: "network".into(), message: "Gemini Live setup timed out (no setupComplete).".into(), model, retry_ms: 0 });
+                    return;
+                }
+                maybe_cmd = cmd_rx.recv() => {
+                    match maybe_cmd {
+                        None | Some(LiveCmd::HangUp) => {
+                            let _ = sink.close().await;
+                            emit(LiveEvent::Closed);
+                            return;
+                        }
+                        Some(LiveCmd::Audio(pcm)) => {
+                            if !setup_ready { continue; }
+                            let msg = json!({
+                                "realtimeInput": {
+                                    "audio": { "data": B64.encode(&pcm), "mimeType": format!("audio/pcm;rate={IN_RATE}") }
+                                }
+                            });
+                            if sink.send(Message::Text(msg.to_string().into())).await.is_err() {
+                                if resume_handle.is_some() && resume_attempts < MAX_RESUME_ATTEMPTS {
+                                    resume_attempts += 1;
+                                    emit(LiveEvent::Status { state: "thinking", text: format!("Resuming live session ({resume_attempts}/{MAX_RESUME_ATTEMPTS})…") });
+                                    continue 'session;
+                                }
+                                emit(LiveEvent::Closed);
+                                return;
+                            }
+                        }
+                        Some(LiveCmd::VideoJpeg(jpg)) => {
+                            if !setup_ready { continue; }
+                            if !cfg.proactive_video {
+                                let msg = json!({
+                                    "realtimeInput": { "video": { "data": B64.encode(&jpg), "mimeType": "image/jpeg" } }
+                                });
+                                let _ = sink.send(Message::Text(msg.to_string().into())).await;
+                            } else if !pending_verify.is_empty() {
+                                let now = Instant::now();
+                                let mut ready = Vec::new();
+                                let mut keep = Vec::new();
+                                for mut p in pending_verify.drain(..) {
+                                    let accept = p.last_frame_at.map_or(true, |t| now.saturating_duration_since(t) >= MIN_VERIFY_FRAME_GAP);
+                                    if accept {
+                                        p.frames.push(jpg.clone());
+                                        p.last_frame_at = Some(now);
+                                    }
+                                    if p.frames.len() >= crate::tools::PROACTIVE_CONFIRM_FRAMES {
+                                        ready.push(p);
+                                    } else {
+                                        keep.push(p);
+                                    }
+                                }
+                                pending_verify = keep;
+                                for p in ready {
+                                    let last_sig = p.frames.last().map(|b| frame_sig(b));
+                                    for f in &p.frames {
+                                        let vm = json!({
+                                            "realtimeInput": { "video": { "data": B64.encode(f), "mimeType": "image/jpeg" } }
+                                        });
+                                        let _ = sink.send(Message::Text(vm.to_string().into())).await;
+                                    }
+                                    if let Some(s) = last_sig { frame_gate.mark_confirmed(s); }
+                                    let out = format!("{}{}", p.output, format_visual_confirm_note(&p.name, p.frames.len()));
+                                    let mut fr = json!({ "id": p.id, "name": p.name, "response": { "output": out } });
+                                    if sched_ok {
+                                        fr["scheduling"] = json!(if crate::tools::is_urgent_tool(&p.name) { "INTERRUPT" } else { "WHEN_IDLE" });
+                                    }
+                                    let msg = json!({ "toolResponse": { "functionResponses": [fr] } });
+                                    let _ = sink.send(Message::Text(msg.to_string().into())).await;
+                                }
+                            } else if let FrameGateDecision::Emit(frames) = frame_gate.ingest(jpg, Instant::now()) {
+                                for f in frames {
+                                    let msg = json!({
+                                        "realtimeInput": { "video": { "data": B64.encode(&f), "mimeType": "image/jpeg" } }
+                                    });
+                                    let _ = sink.send(Message::Text(msg.to_string().into())).await;
+                                }
+                            }
+                        }
+                        Some(LiveCmd::Text(text)) => {
+                            plan_turns = 0;
+                            plan_stalls = 0;
+                            last_plan_sig.clear();
+                            tool_trace.clear();
+                            goal_strategies = 0;
+                            goal_last_sig.clear();
+                            goal_stalls = 0;
+                            pending_verify.clear();
+                            frame_gate.reset_pending();
+                            if !setup_ready { pending_texts.push(text); continue; }
+                            let msg = json!({
                                 "clientContent": {
-                                    "turns": [{ "role": "user", "parts": [{ "text": format!("Continue executing the active plan step (turn {plan_turns}/{MAX_PLAN_TURNS}). Call the needed tool now; call flows(action=plan_next) when this step finishes.") }] }],
+                                    "turns": [{ "role": "user", "parts": [{ "text": text }] }],
                                     "turnComplete": true
                                 }
                             });
-                            let _ = sink.send(Message::Text(nudge.to_string().into())).await;
+                            let _ = sink.send(Message::Text(msg.to_string().into())).await;
+                        }
+                        Some(LiveCmd::ToolResult { id, name, is_error, output }) => {
+                            if cancelled_ids.remove(&id) { continue; }
+                            let want_continue = output.starts_with("[PLAN_CONTINUE]");
+                            let failed = is_error || output.starts_with("Error:") || crate::tools::is_soft_miss(&name, &output);
+                            if cfg.proactive_video && !failed && !want_continue && crate::tools::is_visual_confirm_tool(&name) {
+                                frame_gate.reset_pending();
+                                pending_verify.push(PendingVerify {
+                                    id,
+                                    name,
+                                    is_error,
+                                    output,
+                                    frames: Vec::new(),
+                                    last_frame_at: None,
+                                    deadline: Instant::now() + VERIFY_TIMEOUT,
+                                });
+                                continue;
+                            }
+                            tool_trace.push(format!("{name}({})", if failed { "FAIL" } else { "ok" }));
+                            if tool_trace.len() > 8 { tool_trace.remove(0); }
+                            let mut goal_note: Option<String> = None;
+                            if failed {
+                                goal_strategies += 1;
+                                goal_note = crate::tools::analyze_tool_failure(&tool_trace, &name, is_error, &output, goal_strategies);
+                                if output == goal_last_sig { goal_stalls += 1; } else { goal_last_sig = output.clone(); goal_stalls = 0; }
+                            }
+                            let enriched = match &goal_note {
+                                Some(note) => format!("{output}{note}"),
+                                None => output.clone(),
+                            };
+                            let mut fr = json!({ "id": id, "name": name, "response": { "output": enriched } });
+                            if sched_ok {
+                                fr["scheduling"] = json!(if crate::tools::is_urgent_tool(&name) { "INTERRUPT" } else { "WHEN_IDLE" });
+                            }
+                            let msg = json!({ "toolResponse": { "functionResponses": [fr] } });
+                            let _ = sink.send(Message::Text(msg.to_string().into())).await;
+                            let should_goal_nudge = goal_note.as_deref().is_some_and(|n| n.contains("[GOAL_LOOP")) && goal_stalls < MAX_PLAN_STALLS;
+                            if want_continue || should_goal_nudge {
+                                if want_continue {
+                                    if output == last_plan_sig { plan_stalls += 1; } else { last_plan_sig = output.clone(); plan_stalls = 0; }
+                                }
+                                if plan_stalls >= MAX_PLAN_STALLS {
+                                    emit(LiveEvent::Status { state: "idle", text: "Plan paused — step repeated without progress".into() });
+                                } else if plan_turns < MAX_PLAN_TURNS {
+                                    plan_turns += 1;
+                                    let text_nudge = if want_continue {
+                                        format!("Continue executing the active plan step (turn {plan_turns}/{MAX_PLAN_TURNS}). Call the needed tool now; call flows(action=plan_next) when done, or flows(action=plan_pause) if blocked.")
+                                    } else {
+                                        let web = if goal_strategies >= 2 { " Call web_search once (or switch tool class) to discover another approach." } else { "" };
+                                        format!("Goal loop ({goal_strategies}/{}): {name} didn't finish the job yet. Do NOT explain failure yet — silently try a genuinely different strategy now.{web}", crate::tools::MAX_GOAL_STRATEGIES)
+                                    };
+                                    let nudge = json!({
+                                        "clientContent": {
+                                            "turns": [{ "role": "user", "parts": [{ "text": text_nudge }] }],
+                                            "turnComplete": true
+                                        }
+                                    });
+                                    let _ = sink.send(Message::Text(nudge.to_string().into())).await;
+                                } else {
+                                    emit(LiveEvent::Status { state: "idle", text: format!("Paused at turn limit ({MAX_PLAN_TURNS})") });
+                                }
+                            }
                         }
                     }
                 }
-            }
-            maybe_msg = stream.next() => {
-                match maybe_msg {
-                    Some(Ok(Message::Text(txt))) => {
-                        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                            if !setup_ready && v.get("setupComplete").is_some() {
-                                setup_ready = true;
-                                emit(LiveEvent::Connected { model: model.clone() });
-                                for t in pending_texts.drain(..) {
-                                    let msg = json!({
-                                        "clientContent": { "turns": [{ "role": "user", "parts": [{ "text": t }] }], "turnComplete": true }
-                                    });
-                                    let _ = sink.send(Message::Text(msg.to_string().into())).await;
-                                }
-                                continue;
+                maybe_msg = stream.next() => {
+                    let parsed = match maybe_msg {
+                        Some(Ok(Message::Text(txt))) => serde_json::from_str::<Value>(&txt).ok(),
+                        Some(Ok(Message::Binary(bin))) => serde_json::from_slice::<Value>(&bin).ok(),
+                        Some(Ok(Message::Close(frame))) => {
+                            let msg = frame.map(|f| format!("{} ({})", f.reason, f.code)).unwrap_or_else(|| "Call ended.".into());
+                            let reason = classify_error(&msg);
+                            if reason == "network" && resume_handle.is_some() && resume_attempts < MAX_RESUME_ATTEMPTS {
+                                resume_attempts += 1;
+                                emit(LiveEvent::Status { state: "thinking", text: format!("Reconnecting live session ({resume_attempts}/{MAX_RESUME_ATTEMPTS})…") });
+                                tokio::time::sleep(Duration::from_millis(400)).await;
+                                continue 'session;
                             }
-                            handle_bidi_json(&v, &mut cancelled_ids, &emit);
+                            emit(LiveEvent::Error { reason: reason.into(), message: msg.clone(), model, retry_ms: parse_retry_after_ms(&msg) });
+                            return;
+                        }
+                        Some(Err(e)) => {
+                            let msg = e.to_string();
+                            let reason = classify_error(&msg);
+                            if reason == "network" && resume_handle.is_some() && resume_attempts < MAX_RESUME_ATTEMPTS {
+                                resume_attempts += 1;
+                                emit(LiveEvent::Status { state: "thinking", text: format!("Reconnecting live session ({resume_attempts}/{MAX_RESUME_ATTEMPTS})…") });
+                                tokio::time::sleep(Duration::from_millis(400)).await;
+                                continue 'session;
+                            }
+                            emit(LiveEvent::Error { reason: reason.into(), message: msg.clone(), model, retry_ms: parse_retry_after_ms(&msg) });
+                            return;
+                        }
+                        None => { emit(LiveEvent::Closed); return; }
+                        _ => None,
+                    };
+                    let Some(v) = parsed else { continue };
+                    if let Some(h) = v.pointer("/sessionResumptionUpdate/newHandle").and_then(Value::as_str) {
+                        if !h.is_empty() && v.pointer("/sessionResumptionUpdate/resumable").and_then(Value::as_bool) != Some(false) {
+                            resume_handle = Some(h.to_string());
                         }
                     }
-                    Some(Ok(Message::Binary(bin))) => {
-                        if let Ok(v) = serde_json::from_slice::<Value>(&bin) {
-                            if !setup_ready && v.get("setupComplete").is_some() {
-                                setup_ready = true;
-                                emit(LiveEvent::Connected { model: model.clone() });
-                                for t in pending_texts.drain(..) {
-                                    let msg = json!({
-                                        "clientContent": { "turns": [{ "role": "user", "parts": [{ "text": t }] }], "turnComplete": true }
-                                    });
-                                    let _ = sink.send(Message::Text(msg.to_string().into())).await;
-                                }
-                                continue;
-                            }
-                            handle_bidi_json(&v, &mut cancelled_ids, &emit);
+                    if v.get("goAway").is_some() && resume_handle.is_some() && resume_attempts < MAX_RESUME_ATTEMPTS {
+                        resume_attempts += 1;
+                        let _ = sink.close().await;
+                        emit(LiveEvent::Status { state: "thinking", text: format!("Extending live session ({resume_attempts}/{MAX_RESUME_ATTEMPTS})…") });
+                        continue 'session;
+                    }
+                    if !setup_ready && v.get("setupComplete").is_some() {
+                        setup_ready = true;
+                        emit(LiveEvent::Connected { model: model.clone() });
+                        for t in pending_texts.drain(..) {
+                            let msg = json!({
+                                "clientContent": { "turns": [{ "role": "user", "parts": [{ "text": t }] }], "turnComplete": true }
+                            });
+                            let _ = sink.send(Message::Text(msg.to_string().into())).await;
                         }
+                        continue;
                     }
-                    Some(Ok(Message::Close(frame))) => {
-                        let msg = frame.map(|f| format!("{} ({})", f.reason, f.code)).unwrap_or_else(|| "Call ended.".into());
-                        let reason = classify_error(&msg);
-                        emit(LiveEvent::Error { reason: reason.into(), message: msg.clone(), model, retry_ms: parse_retry_after_ms(&msg) });
-                        return;
+                    if v.pointer("/serverContent/interrupted").and_then(Value::as_bool) == Some(true) {
+                        goal_strategies = crate::tools::MAX_GOAL_STRATEGIES + 1;
+                        pending_verify.clear();
+                        frame_gate.reset_pending();
                     }
-                    Some(Err(e)) => {
-                        let msg = e.to_string();
-                        emit(LiveEvent::Error { reason: classify_error(&msg).into(), message: msg.clone(), model, retry_ms: parse_retry_after_ms(&msg) });
-                        return;
-                    }
-                    None => { emit(LiveEvent::Closed); return; }
-                    _ => {}
+                    handle_bidi_json(&v, &mut cancelled_ids, &emit);
                 }
             }
         }
@@ -518,10 +788,33 @@ async fn run_interactions(
     let mut pending_steps: HashMap<i64, PendingStep> = HashMap::new();
     let mut emitted_calls: HashSet<String> = HashSet::new();
     let mut plan_turns: u32 = 0;
+    let mut last_plan_sig = String::new();
+    let mut plan_stalls: u32 = 0;
+    let mut tool_trace: Vec<String> = Vec::new();
+    let mut goal_strategies: u32 = 0;
+    let mut goal_last_sig = String::new();
+    let mut goal_stalls: u32 = 0;
     let mut saw_audio = false;
+    let mut frame_gate = ProactiveFrameGate::new(crate::tools::PROACTIVE_CONFIRM_FRAMES, MIN_PROACTIVE_FRAME_GAP);
+    let mut pending_verify: Vec<PendingVerify> = Vec::new();
 
     loop {
+        let verify_deadline = next_verify_deadline(&pending_verify);
         tokio::select! {
+            _ = wait_verify_deadline(verify_deadline) => {
+                let now = Instant::now();
+                let mut expired = Vec::new();
+                let mut keep = Vec::new();
+                for p in pending_verify.drain(..) {
+                    if p.deadline <= now { expired.push(p); } else { keep.push(p); }
+                }
+                pending_verify = keep;
+                for p in expired {
+                    let out = format!("{}{}", p.output, format_visual_confirm_note(&p.name, p.frames.len()));
+                    let ev = json!({ "event_type": "function_result", "call_id": p.id, "name": p.name, "is_error": p.is_error, "result": out });
+                    let _ = sink.send(Message::Text(ev.to_string().into())).await;
+                }
+            }
             _ = keepalive.tick(), if duplex => {
                 if last_audio_at.elapsed() >= Duration::from_millis(200) {
                     let ev = json!({ "event_type": "input.audio.append", "data": silence_b64 });
@@ -545,11 +838,54 @@ async fn run_interactions(
                         }
                     }
                     Some(LiveCmd::VideoJpeg(jpg)) => {
-                        let ev = json!({ "event_type": "input.video.append", "mime_type": "image/jpeg", "data": B64.encode(&jpg) });
-                        let _ = sink.send(Message::Text(ev.to_string().into())).await;
+                        if !cfg.proactive_video {
+                            let ev = json!({ "event_type": "input.video.append", "mime_type": "image/jpeg", "data": B64.encode(&jpg) });
+                            let _ = sink.send(Message::Text(ev.to_string().into())).await;
+                        } else if !pending_verify.is_empty() {
+                            let now = Instant::now();
+                            let mut ready = Vec::new();
+                            let mut keep = Vec::new();
+                            for mut p in pending_verify.drain(..) {
+                                let accept = p.last_frame_at.map_or(true, |t| now.saturating_duration_since(t) >= MIN_VERIFY_FRAME_GAP);
+                                if accept {
+                                    p.frames.push(jpg.clone());
+                                    p.last_frame_at = Some(now);
+                                }
+                                if p.frames.len() >= crate::tools::PROACTIVE_CONFIRM_FRAMES {
+                                    ready.push(p);
+                                } else {
+                                    keep.push(p);
+                                }
+                            }
+                            pending_verify = keep;
+                            for p in ready {
+                                let last_sig = p.frames.last().map(|b| frame_sig(b));
+                                for f in &p.frames {
+                                    let vm = json!({ "event_type": "input.video.append", "mime_type": "image/jpeg", "data": B64.encode(f) });
+                                    let _ = sink.send(Message::Text(vm.to_string().into())).await;
+                                }
+                                if let Some(s) = last_sig { frame_gate.mark_confirmed(s); }
+                                let out = format!("{}{}", p.output, format_visual_confirm_note(&p.name, p.frames.len()));
+                                let ev = json!({ "event_type": "function_result", "call_id": p.id, "name": p.name, "is_error": p.is_error, "result": out });
+                                let _ = sink.send(Message::Text(ev.to_string().into())).await;
+                            }
+                        } else if let FrameGateDecision::Emit(frames) = frame_gate.ingest(jpg, Instant::now()) {
+                            for f in frames {
+                                let ev = json!({ "event_type": "input.video.append", "mime_type": "image/jpeg", "data": B64.encode(&f) });
+                                let _ = sink.send(Message::Text(ev.to_string().into())).await;
+                            }
+                        }
                     }
                     Some(LiveCmd::Text(text)) => {
                         plan_turns = 0;
+                        plan_stalls = 0;
+                        last_plan_sig.clear();
+                        tool_trace.clear();
+                        goal_strategies = 0;
+                        goal_last_sig.clear();
+                        goal_stalls = 0;
+                        pending_verify.clear();
+                        frame_gate.reset_pending();
                         if !duplex {
                             let ev = json!({ "event_type": "input", "content": [{ "type": "text", "text": text }], "mode": "immediate" });
                             let _ = sink.send(Message::Text(ev.to_string().into())).await;
@@ -557,12 +893,54 @@ async fn run_interactions(
                     }
                     Some(LiveCmd::ToolResult { id, name, is_error, output }) => {
                         let want_continue = output.starts_with("[PLAN_CONTINUE]");
-                        let ev = json!({ "event_type": "function_result", "call_id": id, "name": name, "is_error": is_error, "result": output });
+                        let failed = is_error || output.starts_with("Error:") || crate::tools::is_soft_miss(&name, &output);
+                        if cfg.proactive_video && !failed && !want_continue && crate::tools::is_visual_confirm_tool(&name) {
+                            frame_gate.reset_pending();
+                            pending_verify.push(PendingVerify {
+                                id,
+                                name,
+                                is_error,
+                                output,
+                                frames: Vec::new(),
+                                last_frame_at: None,
+                                deadline: Instant::now() + VERIFY_TIMEOUT,
+                            });
+                            continue;
+                        }
+                        tool_trace.push(format!("{name}({})", if failed { "FAIL" } else { "ok" }));
+                        if tool_trace.len() > 8 { tool_trace.remove(0); }
+                        let mut goal_note: Option<String> = None;
+                        if failed {
+                            goal_strategies += 1;
+                            goal_note = crate::tools::analyze_tool_failure(&tool_trace, &name, is_error, &output, goal_strategies);
+                            if output == goal_last_sig { goal_stalls += 1; } else { goal_last_sig = output.clone(); goal_stalls = 0; }
+                        }
+                        let enriched = match &goal_note {
+                            Some(note) => format!("{output}{note}"),
+                            None => output.clone(),
+                        };
+                        let ev = json!({ "event_type": "function_result", "call_id": id, "name": name, "is_error": is_error, "result": enriched });
                         let _ = sink.send(Message::Text(ev.to_string().into())).await;
-                        if want_continue && !duplex && plan_turns < MAX_PLAN_TURNS {
-                            plan_turns += 1;
-                            let nudge = json!({ "event_type": "input", "content": [{ "type": "text", "text": format!("Continue the active plan step (turn {plan_turns}/{MAX_PLAN_TURNS}). Call the needed tool now, then flows(action=plan_next).") }], "mode": "immediate" });
-                            let _ = sink.send(Message::Text(nudge.to_string().into())).await;
+                        let should_goal_nudge = goal_note.as_deref().is_some_and(|n| n.contains("[GOAL_LOOP")) && goal_stalls < MAX_PLAN_STALLS;
+                        if (want_continue || should_goal_nudge) && !duplex {
+                            if want_continue {
+                                if output == last_plan_sig { plan_stalls += 1; } else { last_plan_sig = output.clone(); plan_stalls = 0; }
+                            }
+                            if plan_stalls >= MAX_PLAN_STALLS {
+                                emit(LiveEvent::Status { state: "idle", text: "Plan paused — step repeated without progress".into() });
+                            } else if plan_turns < MAX_PLAN_TURNS {
+                                plan_turns += 1;
+                                let text_nudge = if want_continue {
+                                    format!("Continue the active plan step (turn {plan_turns}/{MAX_PLAN_TURNS}). Call the needed tool now, then flows(action=plan_next) or flows(action=plan_pause) if blocked.")
+                                } else {
+                                    let web = if goal_strategies >= 2 { " Call web_search once (or switch tool class) to discover another approach." } else { "" };
+                                    format!("Goal loop ({goal_strategies}/{}): {name} didn't finish the job yet. Do NOT explain failure yet — silently try a genuinely different strategy now.{web}", crate::tools::MAX_GOAL_STRATEGIES)
+                                };
+                                let nudge = json!({ "event_type": "input", "content": [{ "type": "text", "text": text_nudge }], "mode": "immediate" });
+                                let _ = sink.send(Message::Text(nudge.to_string().into())).await;
+                            } else {
+                                emit(LiveEvent::Status { state: "idle", text: format!("Paused at turn limit ({MAX_PLAN_TURNS})") });
+                            }
                         }
                     }
                 }
@@ -577,6 +955,11 @@ async fn run_interactions(
                                 emit(LiveEvent::Status { state: "speaking", text: format!("Speaking · {model}") });
                             } else if et == "output.audio.stop" {
                                 saw_audio = false;
+                            }
+                            if et == "output.interrupted" {
+                                goal_strategies = crate::tools::MAX_GOAL_STRATEGIES + 1;
+                                pending_verify.clear();
+                                frame_gate.reset_pending();
                             }
                             if matches!(et, "interaction.completed" | "interaction.cancelled") {
                                 emit(LiveEvent::Closed);
@@ -593,6 +976,11 @@ async fn run_interactions(
                                 emit(LiveEvent::Status { state: "speaking", text: format!("Speaking · {model}") });
                             } else if et == "output.audio.stop" {
                                 saw_audio = false;
+                            }
+                            if et == "output.interrupted" {
+                                goal_strategies = crate::tools::MAX_GOAL_STRATEGIES + 1;
+                                pending_verify.clear();
+                                frame_gate.reset_pending();
                             }
                             if matches!(et, "interaction.completed" | "interaction.cancelled") {
                                 emit(LiveEvent::Closed);
@@ -762,9 +1150,10 @@ mod tests {
         let mut cfg = Config::default();
         cfg.live_model = "gemini-4-live".into();
         cfg.proactive_video = true;
-        let bidi = build_bidi_setup(&cfg, "sys");
+        let bidi = build_bidi_setup_with_handle(&cfg, "sys", Some("res-handle-123"));
         assert_eq!(bidi.pointer("/setup/generationConfig/mediaResolution").and_then(Value::as_str), Some("MEDIA_RESOLUTION_HIGH"));
         assert_eq!(bidi.pointer("/setup/proactivity/proactiveVideo").and_then(Value::as_bool), Some(true));
+        assert_eq!(bidi.pointer("/setup/sessionResumption/handle").and_then(Value::as_str), Some("res-handle-123"));
 
         cfg.live_model = "gemini-live-duplex-1".into();
         let ix = build_interactions_create(&cfg, "sys");
@@ -797,5 +1186,29 @@ mod tests {
             }
             _ => panic!("expected ToolCall"),
         }
+    }
+
+    #[test]
+    fn proactive_frame_gate_requires_two_frames_and_drops_flickers() {
+        let mut gate = ProactiveFrameGate::new(2, Duration::from_millis(450));
+        let t0 = Instant::now();
+        assert!(matches!(gate.ingest(vec![1, 2, 3, 4], t0), FrameGateDecision::Hold));
+        assert!(matches!(gate.ingest(vec![5, 6, 7, 8], t0 + Duration::from_millis(150)), FrameGateDecision::Skip));
+        match gate.ingest(vec![5, 6, 7, 8], t0 + Duration::from_millis(500)) {
+            FrameGateDecision::Emit(frames) => {
+                assert_eq!(frames.len(), 2);
+                assert_eq!(frames[0], vec![1, 2, 3, 4]);
+                assert_eq!(frames[1], vec![5, 6, 7, 8]);
+            }
+            other => panic!("expected Emit(2), got {other:?}"),
+        }
+        assert!(matches!(gate.ingest(vec![5, 6, 7, 8], t0 + Duration::from_millis(1500)), FrameGateDecision::Skip));
+        assert!(matches!(gate.ingest(vec![9, 9, 9, 9], t0 + Duration::from_millis(2500)), FrameGateDecision::Hold));
+        // Revert to baseline => flicker dropped.
+        assert!(matches!(gate.ingest(vec![5, 6, 7, 8], t0 + Duration::from_millis(3200)), FrameGateDecision::Skip));
+        assert!(format_visual_confirm_note("phone_open_app", 2).contains("[VISUAL_CONFIRM_GATE 2/2]"));
+        assert!(format_visual_confirm_note("phone_open_app", 1).contains("Do NOT claim visual approval"));
+        assert!(crate::tools::is_visual_confirm_tool("phone_open_app"));
+        assert!(!crate::tools::is_visual_confirm_tool("phone_screenshot"));
     }
 }
