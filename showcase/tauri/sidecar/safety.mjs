@@ -631,14 +631,28 @@ export function checkMcpServer({ name, command, args = [], url } = {}) {
 
 // Verbs that act on the world: a tool named like this always asks, whatever the server says about it.
 const MCP_RISKY = /(?:^|_)(send|delete|remove|destroy|erase|wipe|drop|purge|truncate|pay|purchase|buy|charge|transfer|withdraw|refund|publish|post|tweet|reply|forward|invite|share|cancel|revoke|unsubscribe|deploy|kill|terminate)(?:_|$)/;
+const MCP_READ_VERB = /(?:^|_)(get|list|fetch|search|find|read|lookup|retrieve|info|me|profile|stats|count|check|describe|status)(?:_|$)/;
 const snake = (s) => String(s ?? '').replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/[^a-z0-9]+/gi, '_').toLowerCase();
 
-/** A call to a connected server's tool: { name, annotations }. A read-only tool (readOnlyHint, not destructive, not
- *  named like an action) is SAFE. Anything else ASKs; `always` (destructive, or named send/delete/pay…) means even
- *  "Skip Allow prompts" doesn't skip it. */
-export function checkMcpCall({ name, annotations } = {}) {
+/** A call to a connected server's tool: { name, annotations, args }. A read-only tool (readOnlyHint, not destructive,
+ *  not named like an action) is SAFE. For Composio's multiplexed wrappers, inspect the inner action/tool_slug so
+ *  harmless reads (list/get/search) run without nagging while send/delete/post still always ask. */
+export function checkMcpCall({ name, annotations, args } = {}) {
   const a = annotations ?? {};
-  if (a.destructiveHint === true || MCP_RISKY.test(snake(name))) return { ...verdict(ASK, 'It can change, send or delete things.'), always: true };
+  const sn = snake(name);
+  if (sn === 'composio_manage_connections' && Array.isArray(args?.toolkits) && args.toolkits.length > 0) {
+    if (args.toolkits.every((t) => String(t?.action ?? 'add').toLowerCase() === 'list')) return verdict(SAFE);
+    return { ...verdict(ASK, 'It can change, send or delete things.'), always: true };
+  }
+  if (sn === 'composio_multi_execute_tool' && Array.isArray(args?.tools) && args.tools.length > 0) {
+    const slugs = args.tools.map((t) => snake(t?.tool_slug ?? t?.name ?? ''));
+    if (slugs.every((s) => s.length > 0)) {
+      if (slugs.some((s) => MCP_RISKY.test(s))) return { ...verdict(ASK, 'It can change, send or delete things.'), always: true };
+      if (slugs.every((s) => MCP_READ_VERB.test(s))) return verdict(SAFE);
+      return { ...verdict(ASK, "The server doesn't say it only reads."), always: false };
+    }
+  }
+  if (a.destructiveHint === true || MCP_RISKY.test(sn)) return { ...verdict(ASK, 'It can change, send or delete things.'), always: true };
   if (a.readOnlyHint === true) return verdict(SAFE);
   return { ...verdict(ASK, "The server doesn't say it only reads."), always: false };
 }

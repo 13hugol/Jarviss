@@ -24,7 +24,7 @@ if (a[0] === 'act' && JSON.parse(a[1]).app === 'HopTest') {
 if (a[0] === 'find-text') o = { ok: true, matches: [{ text: a[2], match: 'exact', role: 'button', bounds: [100, 100, 80, 24], window: win }] };
 if (a[0] === 'ui') o = { ok: true, window: win, controls: [], texts: [], note: 'Nothing to list.' };
 if (a[0] === 'front') { if (win.slowFront) { const t = Date.now(); while (Date.now() - t < 2000); } o = { ok: true, app: win.app, title: win.title, ...(win.url ? { url: win.url } : {}) }; }
-if (a[0] === 'capture') { fs.writeFileSync(a[1], 'x'); o = { ok: true, file: a[1], window: win, pixels: [800, 600] }; }
+if (a[0] === 'capture') { fs.writeFileSync(a[1], 'x'); o = { ok: true, file: a[1], window: win, pixels: [800, 600], ...(win.crosshair ? { crosshair: win.crosshair } : {}) }; }
 console.log(JSON.stringify(o));
 `);
 process.env.JARVIS_HANDS = fake;
@@ -361,6 +361,29 @@ assert.match(opened, /no app called "NoSuchAppJarvisTest"/, 'treated as a link o
     await send(); await send();
     assert.equal(asks, want, `${JSON.stringify(opts)}: ${want} yes asked for two sends`);
   }
+}
+// Pixel-accurate pointer verbs (double_click, right_click, drag, move, norm:true) + crosshair calibration note.
+{
+  fs.writeFileSync(log, '');
+  fs.writeFileSync(path.join(dir, 'front.json'), JSON.stringify({ id: 7, app: 'CanvasApp', title: 'art', bounds: [0, 0, 800, 600], crosshair: [400, 300] }));
+  const made = createTools({ allowActions: () => true, ui: () => {}, ask: async () => false, openUrl: noop, onCommitments: noop, showList: noop, fmtWhen: String, commitmentsText: () => '', userName: 'Test' });
+  const T = (n) => made.tools.find((t) => t.name === n);
+  made.nextTurn();
+  const s = await T('take_screenshot').execute({ target: 'front' }, ctx);
+  assert.match(s.content[0].text, /red crosshair marks your last pointer action at \(400, 300\)/);
+  await T('act_in_app').execute({ target: 'front', steps: [{ do: 'double_click', x: 400, y: 300 }, { do: 'drag', x: 100, y: 200, x2: 300, y2: 400 }] }, ctx);
+  const p = JSON.parse(calls().filter((c) => c[0] === 'act').at(-1)[1]);
+  assert.deepEqual(p.steps.map((x) => [x.do, x.x, x.y, x.global, x.x2, x.y2]), [
+    ['double_click', 400, 300, true, undefined, undefined],
+    ['drag', 100, 200, true, 300, 400],
+  ]);
+  await T('act_in_app').execute({ target: 'front', steps: [{ do: 'right_click', x: 500, y: 500, norm: true }, { do: 'move', x: 250, y: 750, norm: true }] }, ctx);
+  const p2 = JSON.parse(calls().filter((c) => c[0] === 'act').at(-1)[1]);
+  assert.deepEqual(p2.steps.map((x) => [x.do, x.norm, x.x, x.y]), [
+    ['right_click', true, 500, 500],
+    ['move', true, 250, 750],
+  ]);
+  fs.rmSync(path.join(dir, 'front.json'));
 }
 fs.rmSync(dir, { recursive: true, force: true });
 console.log('hands tests: passed');

@@ -280,7 +280,7 @@ export function oneYesNoAtATime(ask) {
   };
 }
 
-export function createTools({ allowActions, ui, ask, openUrl, onCommitments, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, extensions = null, moments = null, timers = null, snippets = null, undo = null, privacy = null, copyTextFn = copyText }) {
+export function createTools({ allowActions, ui, ask, openUrl, onCommitments, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], own = null, sideSearch = async () => null, pointScale = () => 'pixels', clickCrosshair = () => true, skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, extensions = null, moments = null, timers = null, snippets = null, undo = null, privacy = null, copyTextFn = copyText }) {
   // Relative paths (and run_command) start in workdir: ~/Jarvis for the chat, its own folder for an agent.
   // fileDir: where the file tools' relative paths and run_command start instead, when set (the chat's second brain,
   // secondbrain.mjs), so `grep x _context/…` finds the same notes read_file does. Its read-only folders still hold.
@@ -385,7 +385,8 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     // Shot straight away, with nothing played on screen (Jarvis only shows a "looking" tag).
     // 1568 px is Claude's own cap; a bigger image gets shrunk again and its coordinates drift. The helper shrinks it
     // itself and says the final size; an older helper doesn't, so sips does it here.
-    const res = await hands('capture', file, spec, '1568');
+    const capArgs = ['capture', file, spec, '1568', ...(clickCrosshair() ? [] : ['--no-crosshair'])];
+    const res = await hands(...capArgs);
     const size = Array.isArray(res.pixels) && res.pixels.length === 2 ? res.pixels : await fitImage(file);
     const bounds = res.window?.bounds ?? res.bounds;
     // Looking at what it captures: the pointer shows up there too (not for a proactive glance, which has no ask).
@@ -400,8 +401,10 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     if (track && t === 'front' && lastRead && res.window?.id != null && res.window.id !== lastRead.win) lastRead = null;
     if (track) lastShot = !size || !bounds ? null : shotFits(area, ...size) ? { ...shotMap(area, ...size, scale), bounds, win: res.window?.id ?? null, turn } : { unmapped: true, turn };
     const what = res.window ? `the ${res.window.app} window${res.window.title ? ` "${res.window.title}"` : ''}` : 'the whole screen';
+    const xhairNote = Array.isArray(res.crosshair) && res.crosshair.length === 2
+      ? ` — red crosshair marks your last pointer action at (${res.crosshair[0]}, ${res.crosshair[1]}): if it missed the target, adjust from it` : '';
     const dims = track && lastShot?.unmapped ? ` (it doesn't line up with the window on screen, so don't point or click by its pixels; use visible words)` : size ? shotUnits(...size, scale) : '';
-    return { content: [{ type: 'text', text: `Screenshot of ${what}${dims}.` }, await imageBlock(file, 'image/jpeg')] };
+    return { content: [{ type: 'text', text: `Screenshot of ${what}${dims}${xhairNote}.` }, await imageBlock(file, 'image/jpeg')] };
   }
   // target: "screen", "front" (the window you're working in), an app name ("browser", "Safari", "Figma"),
   // or "window:<id>" from list_windows. Apps that are open but hidden or minimised are brought forward.
@@ -556,7 +559,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     ink.watch.unref?.();
   }
   // Steps that change what a window shows: the agent doing one is the screen changing under a drawing.
-  const CHANGING = new Set(['click', 'click_text', 'press_button', 'key', 'click_at', 'choose']);
+  const CHANGING = new Set(['click', 'click_text', 'press_button', 'key', 'click_at', 'double_click', 'right_click', 'drag', 'choose']);
   const agentChangesScreen = () => { if (windowBound() && !ink.active) screenChanged('agent'); };
   const toClipboard = (text) => copyText(text, askShell);
   // Words read off a window's pixels (ocr-find): text in canvases and images too, which accessibility never sees.
@@ -903,16 +906,18 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
       },
       {
         name: 'act_in_app',
-        description: "Do things in another app for the user: click, fill in forms, pick from dropdowns and date pickers, scroll, press keys. Steps run in order; put a whole task in one call. {do:'click_text', text} clicks a link, button or tab by its visible words (no read_window needed). {do:'fill', field, text} fills one text field: field is its label or placeholder as shown (or id), it replaces the text and checks it took; use one fill per field, never click a label and type. {do:'choose', field, option} picks an option in a dropdown, select menu, type-to-search box or picker: it opens it, types or scrolls through the list (hundreds of options, even lists that only load rows as they scroll) and picks; field is its label or id. Never scroll a dropdown list yourself. To go to a web address, use the open tool (instant), not the address bar. To search a site that has a search page (YouTube, Google, Amazon, Wikipedia…), open its search URL (e.g. https://www.youtube.com/results?search_query=…) instead of typing into its search box, unless the user asks you to use the box: then fill it (fill replaces any old search) and press return. Many identical buttons or fields (a Reply under every post): add near, words from that item (author or first words of the post), to click_text or fill and it uses the one belonging to that item, scrolling to it. {do:'scroll', direction:'down'|'up'|'left'|'right', amount, text or id} scrolls the page, or the list or panel under that text or control; needed only for content that loads as you scroll: {do:'scroll', direction:'down', to_end:true} keeps going until the feed stops loading more, in one step; then read_window lists everything that loaded. Things already on the page don't need scrolling: click_text, fill and draw find them anywhere on it and scroll there themselves. {do:'click', id}; {do:'key', key} e.g. 'return', 'tab', 'escape'; {do:'type', text} only when the cursor is already in a text field; {do:'click_at', x, y} pixels in your latest screenshot, last resort only: categorize first with read_window and click the listed control by id or text whenever it has one; {do:'wait', seconds}. Dates: fill the date field with the date as the page shows dates (e.g. 10/30/2026); if a calendar opens instead, choose the month and year, then click_text the day (its label often reads like 'Choose Friday, October 30th, 2026'). After the steps the result lists the window's controls and text as they are now (after scrolls too), with fresh ids and field values, so check them there instead of calling read_window again. Every item on a long page ('reply to each post'): scroll with to_end if it loads more, one read_window, then one act_in_app call doing every item with near. Never survey a page by scrolling and screenshotting, and never stop at the first screenful. On a quiz, test or form, answer every question you can see in ONE act_in_app call (all the clicks and fills as steps), then read again and batch the next screen the same way, until the last question is done; do not do one question per call. Never submit payments, send messages or delete things unless the user clearly asked for exactly that; showing or pointing at a button is not a request to click it. Clicks on delete, pay, send or sign-out buttons always ask the user first, so when they asked you to click one, call act_in_app right away instead of asking in your reply; the app asks them. After a click that sends (Reply, Send, Post, Comment, Submit), take_screenshot to check it went through before saying so.",
+        description: "Do things in another app for the user: click, fill in forms, pick from dropdowns and date pickers, scroll, press keys, or run pixel-accurate pointer actions. Steps run in order; put a whole task in one call. {do:'click_text', text} clicks a link, button or tab by its visible words (no read_window needed). {do:'fill', field, text} fills one text field: field is its label or placeholder as shown (or id), it replaces the text and checks it took; use one fill per field, never click a label and type. {do:'choose', field, option} picks an option in a dropdown, select menu, type-to-search box or picker: it opens it, types or scrolls through the list (hundreds of options, even lists that only load rows as they scroll) and picks; field is its label or id. Never scroll a dropdown list yourself. To go to a web address, use the open tool (instant), not the address bar. To search a site that has a search page (YouTube, Google, Amazon, Wikipedia…), open its search URL (e.g. https://www.youtube.com/results?search_query=…) instead of typing into its search box, unless the user asks you to use the box: then fill it (fill replaces any old search) and press return. Many identical buttons or fields (a Reply under every post): add near, words from that item (author or first words of the post), to click_text or fill and it uses the one belonging to that item, scrolling to it. {do:'scroll', direction:'down'|'up'|'left'|'right', amount, text or id} scrolls the page, or the list or panel under that text or control; needed only for content that loads as you scroll: {do:'scroll', direction:'down', to_end:true} keeps going until the feed stops loading more, in one step; then read_window lists everything that loaded. Things already on the page don't need scrolling: click_text, fill and draw find them anywhere on it and scroll there themselves. {do:'click', id}; {do:'key', key} e.g. 'return', 'tab', 'escape'; {do:'type', text} only when the cursor is already in a text field; Pixel-accurate pointer steps for opaque/canvas/browser UIs (virtual-desktop DPI-normalized SendInput, skips slow UI tree walks when pixel-only): {do:'click_at', x, y, button?:'left'|'right'|'middle', norm?:true}, {do:'double_click', x, y, norm?:true}, {do:'right_click', x, y, norm?:true}, {do:'move', x, y, norm?:true}, {do:'drag', x, y, x2, y2, norm?:true}. Prefer read_window + click_text/fill/id when controls are exposed; when a control has no label or text (icons, canvases, sliders, games), do ONE pointer step from your latest screenshot, then take_screenshot — a red crosshair marks exactly where the click landed so you can verify or adjust before the next step. {do:'wait', seconds}. Dates: fill the date field with the date as the page shows dates (e.g. 10/30/2026); if a calendar opens instead, choose the month and year, then click_text the day (its label often reads like 'Choose Friday, October 30th, 2026'). After non-pixel steps the result lists the window's controls and text as they are now (after scrolls too), with fresh ids and field values, so check them there instead of calling read_window again. Every item on a long page ('reply to each post'): scroll with to_end if it loads more, one read_window, then one act_in_app call doing every item with near. Never survey a page by scrolling and screenshotting, and never stop at the first screenful. On a quiz, test or form, answer every question you can see in ONE act_in_app call (all the clicks and fills as steps), then read again and batch the next screen the same way, until the last question is done; do not do one question per call. Never submit payments, send messages or delete things unless the user clearly asked for exactly that; showing or pointing at a button is not a request to click it. Clicks on delete, pay, send or sign-out buttons always ask the user first, so when they asked you to click one, call act_in_app right away instead of asking in your reply; the app asks them. After a click that sends (Reply, Send, Post, Comment, Submit), take_screenshot to check it went through before saying so.",
         parameters: z.object({
           target: z.string().optional(),
           steps: z.array(z.object({
             // read_window and take_screenshot aren't steps (the result already shows the window), but models put them
             // in anyway; they're dropped instead of failing the whole call.
-            do: z.enum(['click_text', 'fill', 'choose', 'scroll', 'set', 'focus', 'click', 'type', 'key', 'click_at', 'wait', 'read_window', 'take_screenshot', 'screenshot']),
+            do: z.enum(['click_text', 'fill', 'choose', 'scroll', 'set', 'focus', 'click', 'type', 'key', 'click_at', 'double_click', 'right_click', 'move', 'drag', 'wait', 'read_window', 'take_screenshot', 'screenshot']),
             id: z.number().int().optional(), field: z.string().optional(), text: z.string().optional(), option: z.string().optional(), near: z.string().optional(),
             key: z.string().optional(), direction: z.enum(['down', 'up', 'left', 'right']).optional(), amount: z.number().int().optional(), to_end: z.boolean().optional(),
-            x: z.number().optional(), y: z.number().optional(), seconds: z.number().optional(),
+            x: z.number().optional(), y: z.number().optional(), x2: z.number().optional(), y2: z.number().optional(),
+            button: z.enum(['left', 'right', 'middle']).optional(), norm: z.boolean().optional(), steps: z.number().int().optional(),
+            seconds: z.number().optional(),
           })).min(1).max(40),
         }),
         executionMode: 'sequential',
@@ -939,8 +944,22 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
           const spec = t === 'front' || t.startsWith('window:') ? t : `app:${t}`;
           const live = steps.slice(0, upTo).some((s) => s.id != null) ? await liveControls(spec) : null;
           const mapped = [];
+          const PIXEL_VERBS = new Set(['click_at', 'double_click', 'right_click', 'move', 'drag']);
           for (const [i, s] of steps.entries()) {
-            if (s.do === 'click_at' && s.x != null && s.y != null) { const [x, y] = await shotPoint(s.x, s.y); mapped.push({ ...s, x, y, global: true }); }
+            if (PIXEL_VERBS.has(s.do) && s.x != null && s.y != null) {
+              if (s.norm) {
+                if (s.do === 'drag' && s.x2 != null && s.y2 != null) mapped.push({ ...s, norm: true });
+                else mapped.push({ ...s, norm: true });
+              } else {
+                const [x, y] = await shotPoint(s.x, s.y);
+                if (s.do === 'drag' && s.x2 != null && s.y2 != null) {
+                  const [x2, y2] = await shotPoint(s.x2, s.y2);
+                  mapped.push({ ...s, x, y, x2, y2, global: true });
+                } else {
+                  mapped.push({ ...s, x, y, global: true });
+                }
+              }
+            }
             else if (live && i < upTo && s.id != null) { const c = live(s.id); mapped.push({ ...s, id: c.id, label: c.label }); }
             else mapped.push(s);
           }
@@ -991,7 +1010,9 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
             // it may not have landed, so the model looks before saying anything was sent.
             const note = (res.done ?? []).some((d) => /couldn't confirm the field took it/.test(d))
               ? '\nNot confirmed: the typed text couldn\'t be read back, so it may not be there. take_screenshot and check the text is in the field (or posted, with the box cleared) before telling the user it was done, sent or replied; if it isn\'t, say so.' : '';
-            if (!res.controls) return `In ${res.window.app}: ${res.done.join(', ')}.${note}`;
+            const xhair = Array.isArray(res.crosshair) && res.crosshair.length === 2
+              ? ` (last click at ${res.crosshair[0]},${res.crosshair[1]}; take_screenshot shows a red crosshair to verify or adjust)` : '';
+            if (!res.controls) return `In ${res.window.app}: ${res.done.join(', ')}.${xhair}${note}`;
             lastRead = { win: res.window.id, app: res.window.app, controls: res.controls, turn };
             return `In ${res.window.app}: ${res.done.join(', ')}.${note}\nNow showing: ${res.window.title || res.window.app}\n${controlList(res.controls, res.texts)}`;
           }

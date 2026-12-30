@@ -204,6 +204,12 @@ object SettingsScreen {
             addView(JarvisTheme.toggleRow(ctx, "Proactive video", "Speak or confirm actions only after 2 frames confirm the change (best on Gemini 4 Live).", cfg.optBoolean("proactive_video")) { on ->
                 JarvisCoreBridge.updateConfig(JSONObject().put("proactive_video", on))
             })
+            addView(JarvisTheme.toggleRow(ctx, "Duplex claim guard", "If Duplex claims an action without calling a tool, run it directly via a silent tool pass.", cfg.optBoolean("claim_guard", true)) { on ->
+                JarvisCoreBridge.updateConfig(JSONObject().put("claim_guard", on))
+            })
+            addView(JarvisTheme.toggleRow(ctx, "Tap crosshair in screenshots", "Draw a red calibration crosshair at your last tap on screenshots sent to Jarvis.", cfg.optBoolean("click_crosshair", true)) { on ->
+                JarvisCoreBridge.updateConfig(JSONObject().put("click_crosshair", on))
+            })
             addView(JarvisTheme.toggleRow(ctx, "Keep screen awake", "Prevent sleep during active Live calls.", cfg.optBoolean("keep_awake", true)) { on ->
                 JarvisCoreBridge.updateConfig(JSONObject().put("keep_awake", on))
             })

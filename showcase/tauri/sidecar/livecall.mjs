@@ -296,6 +296,10 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
         if (held.has(e.id)) { if (e.ok) { held.get(e.id).answered = true; holdTimer(e.id); } else { clearTimeout(held.get(e.id).timer); held.delete(e.id); } }
         ui({ kind: 'agent', e: { type: 'tool_end', id: e.id, isError: !e.ok } });
         return;
+      case 'unconfirmedClaim':
+        log('duplex_claim_guard', { userChars: String(e.userText ?? '').length, saidChars: String(e.said ?? '').length });
+        ui({ kind: 'live', heard: 'Claim guard: running it directly…' });
+        return;
       case 'error':
         if (silenceTurn) return;
         fail(e.reason, e.message);

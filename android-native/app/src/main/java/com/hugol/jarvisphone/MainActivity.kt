@@ -438,6 +438,13 @@ class MainActivity : AppCompatActivity(), JarvisCoreBridge.Listener {
                 captionLines.add("$mark ${payload.optString("name")}: ${payload.optString("output")}")
                 homeRefs?.captionTv?.text = captionLines.takeLast(24).joinToString("\n\n")
             }
+            "unconfirmedClaim" -> {
+                if (payload.optBoolean("fallback")) {
+                    captionLines.add("⚡ Claim guard: running it directly…")
+                    while (captionLines.size > 60) captionLines.removeAt(0)
+                    homeRefs?.captionTv?.text = captionLines.takeLast(24).joinToString("\n\n")
+                }
+            }
             "turnDone" -> {
                 val m = payload.optJSONObject("meter")
                 if (m != null) {

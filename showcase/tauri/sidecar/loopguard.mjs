@@ -72,7 +72,7 @@ const REASONS = [
 const reasonOf = (msg) => REASONS.find(([re]) => re.test(msg))?.[1] ?? 'error';
 // The tools whose error wording is Jarvis's own, with what came off the screen or from the model always in quotes.
 // Not run_command or the web tools: their errors carry command output and page text.
-const SCREEN_TOOLS = new Set(['act_in_app', 'read_window', 'take_screenshot', 'list_windows', 'draw']);
+const SCREEN_TOOLS = new Set(['act_in_app', 'read_window', 'take_screenshot', 'list_windows', 'draw', 'open']);
 /** A failure's words, safe for the log, at most 200 characters. Out: everything from a message's first quote to its
  *  last (quoted text can hold quotes of its own, 5' 11" tall), and all after a quote left open; the user's name before
  *  "said no"; a window target, password lengths and key names; web addresses, domains, emails and paths. */

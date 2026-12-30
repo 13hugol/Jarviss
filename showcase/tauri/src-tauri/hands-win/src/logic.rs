@@ -324,6 +324,85 @@ pub fn type_verdict(before: Option<&str>, now: Option<&str>, text: &str) -> Type
 /// The done line for typing that couldn't be read back (the same words as the Mac helper's TYPED_UNCONFIRMED).
 pub const TYPED_UNCONFIRMED: &str = "typed text, but couldn't confirm the field took it (check the screen)";
 
+// ---------- pixel-accurate pointer math & crosshair (MiniSkydive pattern) ----------
+
+/// Maps a physical virtual-desktop coordinate `px` onto Win32's `0..=65535` normalized grid
+/// for `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` (multi-monitor & negative-origin safe).
+pub fn abs_virtual_coord(px: i32, origin: i32, size: i32) -> i32 {
+    let span = (size.max(2) - 1) as f64;
+    (((px as i64 - origin as i64) as f64 * 65535.0) / span).round().clamp(0.0, 65535.0) as i32
+}
+
+/// Maps a `0..=1000` normalized coordinate pair onto screen points inside `bounds`.
+pub fn norm_grid_to_pt(nx: f64, ny: f64, bounds: Rect) -> (f64, f64) {
+    let x = bounds.x + (nx.clamp(0.0, 1000.0) / 1000.0) * (bounds.w - 1.0).max(0.0);
+    let y = bounds.y + (ny.clamp(0.0, 1000.0) / 1000.0) * (bounds.h - 1.0).max(0.0);
+    (x, y)
+}
+
+/// True when every step in a plan runs purely with pointer/keyboard/wait calls, so UIA tree walks can be skipped.
+pub fn is_pixel_only_steps(dos: &[&str]) -> bool {
+    !dos.is_empty() && dos.iter().all(|d| matches!(*d, "click_at" | "double_click" | "right_click" | "drag" | "move" | "key" | "type" | "wait"))
+}
+
+/// Parses persisted last-click JSON (`{"x":..,"y":..,"ts":..}`) if finite and within `ttl_ms`.
+pub fn last_click_parse(raw: &str, now_ms: u64, ttl_ms: u64) -> Option<(f64, f64)> {
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let x = v.get("x").and_then(serde_json::Value::as_f64).filter(|n| n.is_finite())?;
+    let y = v.get("y").and_then(serde_json::Value::as_f64).filter(|n| n.is_finite())?;
+    let ts = v.get("ts").and_then(serde_json::Value::as_u64)?;
+    if ts > now_ms.saturating_add(5_000) || now_ms.saturating_sub(ts) > ttl_ms {
+        return None;
+    }
+    Some((x, y))
+}
+
+/// Draws a crisp MiniSkydive-style red calibration crosshair (white halo, red ring, cross ticks, center dot)
+/// directly onto an RGBA image buffer at pixel `(cx, cy)`.
+pub fn draw_crosshair_rgba(rgba: &mut [u8], w: usize, h: usize, cx: i32, cy: i32) {
+    if w == 0 || h == 0 || rgba.len() < w.saturating_mul(h).saturating_mul(4) {
+        return;
+    }
+    let set = |buf: &mut [u8], x: i32, y: i32, r: u8, g: u8, b: u8| {
+        if x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h {
+            let idx = (y as usize * w + x as usize) * 4;
+            buf[idx] = r;
+            buf[idx + 1] = g;
+            buf[idx + 2] = b;
+            buf[idx + 3] = 255;
+        }
+    };
+    let ring = |buf: &mut [u8], rad: f64, half_w: f64, r: u8, g: u8, b: u8| {
+        let bound = (rad + half_w).ceil() as i32;
+        for dy in -bound..=bound {
+            for dx in -bound..=bound {
+                let d = ((dx * dx + dy * dy) as f64).sqrt();
+                if (d - rad).abs() <= half_w {
+                    set(buf, cx + dx, cy + dy, r, g, b);
+                }
+            }
+        }
+    };
+    // White outer halo for contrast on dark or red backgrounds.
+    ring(rgba, 15.0, 1.3, 255, 255, 255);
+    // Bold red ring + cross ticks extending beyond the circle.
+    ring(rgba, 13.5, 1.4, 255, 32, 32);
+    for d in -21..=21 {
+        for t in 0..=1 {
+            set(rgba, cx + d, cy + t, 255, 32, 32);
+            set(rgba, cx + t, cy + d, 255, 32, 32);
+        }
+    }
+    // Red center dot.
+    for dy in -3..=3 {
+        for dx in -3..=3 {
+            if dx * dx + dy * dy <= 9 {
+                set(rgba, cx + dx, cy + dy, 255, 32, 32);
+            }
+        }
+    }
+}
+
 pub fn fold(s: &str) -> String {
     // "…" (one character) on the page and "..." typed from a screenshot are the same words.
     s.to_lowercase().replace('\u{2026}', "...").replace(['*', ':'], "").split_whitespace().collect::<Vec<_>>().join(" ")
@@ -903,6 +982,17 @@ pub fn self_test() -> Vec<(&'static str, bool)> {
         ("long scrolled-off text keeps its start and end", offscreen_text((0..50).map(|i| (i as f64, format!("line number {i}"))).collect(), 100).last().map(String::as_str) == Some("line number 49")),
         ("AutomationId cleans camelCase and underscores while dropping noise", clean_auto_id("searchBox").as_deref() == Some("search box") && clean_auto_id("send_msg").as_deref() == Some("send msg") && clean_auto_id("content").is_none() && clean_auto_id("12345").is_none()),
         ("smart_match_score folds hyphens and underscores without breaking filename joiners", smart_match_score("Wi-Fi", "wifi") == Some(0) && smart_match_score("send_button", "send") == Some(1) && smart_match_score("mtlsvideop:speed.mp4", "speed") == Some(2) && smart_match_score("following", "follow") == Some(2)),
+        ("virtual-desktop normalization handles negative origins and clamps", abs_virtual_coord(-1920, -1920, 3840) == 0 && abs_virtual_coord(1919, -1920, 3840) == 65535 && abs_virtual_coord(9999, 0, 1920) == 65535 && abs_virtual_coord(-10, 0, 1920) == 0),
+        ("norm1000 grid maps cleanly onto window bounds", norm_grid_to_pt(0.0, 1000.0, Rect::new(100.0, 200.0, 801.0, 601.0)) == (100.0, 800.0) && norm_grid_to_pt(500.0, 500.0, Rect::new(100.0, 200.0, 801.0, 601.0)) == (500.0, 500.0)),
+        ("pixel-only step detection skips UIA walks safely", is_pixel_only_steps(&["click_at", "wait"]) && is_pixel_only_steps(&["double_click", "drag", "right_click", "move"]) && !is_pixel_only_steps(&[]) && !is_pixel_only_steps(&["click_at", "click_text"])),
+        ("last_click_parse respects TTL and rejects invalid JSON", last_click_parse(r#"{"x":120.5,"y":240,"ts":10000}"#, 15000, 30000) == Some((120.5, 240.0)) && last_click_parse(r#"{"x":120,"y":240,"ts":10000}"#, 50000, 30000).is_none() && last_click_parse("bad", 15000, 30000).is_none()),
+        ("crosshair burns red center pixel and white outer halo", {
+            let mut buf = vec![0u8; 64 * 64 * 4];
+            draw_crosshair_rgba(&mut buf, 64, 64, 32, 32);
+            let c = (32 * 64 + 32) * 4;
+            let halo = (35 * 64 + 47) * 4;
+            buf[c] == 255 && buf[c + 1] == 32 && buf[c + 2] == 32 && buf[halo] == 255 && buf[halo + 1] == 255 && buf[halo + 2] == 255
+        }),
     ]
 }
 

@@ -53,6 +53,8 @@ pub fn tone_style(tone: &str, look: &str) -> &'static str {
     }
 }
 
+fn default_true() -> bool { true }
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -78,6 +80,10 @@ pub struct Config {
     pub screen: bool,
     #[serde(alias = "proactiveVideo")]
     pub proactive_video: bool,
+    #[serde(alias = "claimGuard", default = "default_true")]
+    pub claim_guard: bool,
+    #[serde(alias = "clickCrosshair", default = "default_true")]
+    pub click_crosshair: bool,
     #[serde(alias = "wakeWord")]
     pub wake_word: bool,
     #[serde(alias = "backgroundWake")]
@@ -120,6 +126,8 @@ impl Default for Config {
             camera: false,
             screen: false,
             proactive_video: false,
+            claim_guard: true,
+            click_crosshair: true,
             wake_word: false,
             background_wake: false,
             wake_name: "Jarvis".into(),
@@ -186,6 +194,8 @@ mod tests {
         assert_eq!(cfg.audio_mode, "assistant");
         assert!(!cfg.auto_switch_model);
         assert_eq!(cfg.tone, "default");
+        assert!(cfg.claim_guard);
+        assert!(cfg.click_crosshair);
         let mut bad = cfg.clone();
         bad.tone = "invalid".into();
         bad.normalize(0);

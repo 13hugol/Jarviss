@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetSystemMetrics, SetCursorPos, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+};
 
 fn ms(n: u64) {
     sleep(Duration::from_millis(n));
@@ -69,18 +71,93 @@ pub fn type_text(s: &str) {
     }
 }
 
+fn mouse_abs_input(flags: MOUSE_EVENT_FLAGS, ax: i32, ay: i32) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT { dx: ax, dy: ay, dwFlags: flags | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, ..Default::default() },
+        },
+    }
+}
+
+fn virtual_bounds() -> (i32, i32, i32, i32) {
+    unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(2),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(2),
+        )
+    }
+}
+
+fn btn_flags(btn: &str) -> (MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS) {
+    match btn.to_lowercase().as_str() {
+        "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+        _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+    }
+}
+
+fn move_abs_px(px: i32, py: i32) {
+    let (vx, vy, vw, vh) = virtual_bounds();
+    let ax = abs_virtual_coord(px, vx, vw);
+    let ay = abs_virtual_coord(py, vy, vh);
+    let sent = unsafe { SendInput(&[mouse_abs_input(MOUSEEVENTF_MOVE, ax, ay)], std::mem::size_of::<INPUT>() as i32) };
+    if sent == 0 {
+        let _ = unsafe { SetCursorPos(px, py) };
+    }
+}
+
 pub fn move_to(x: f64, y: f64) {
     let (px, py) = pt_to_px(x, y);
-    let _ = unsafe { SetCursorPos(px, py) };
+    move_abs_px(px, py);
+}
+
+pub fn click_btn(x: f64, y: f64, btn: &str) {
+    let (down, up) = btn_flags(btn);
+    move_to(x, y);
+    ms(25);
+    send(&[mouse_input(down, 0)]);
+    ms(35);
+    send(&[mouse_input(up, 0)]);
+    ms(35);
+    crate::capture::save_last_click(x, y);
 }
 
 pub fn click(x: f64, y: f64) {
+    click_btn(x, y, "left");
+}
+
+pub fn double_click(x: f64, y: f64, btn: &str) {
+    let (down, up) = btn_flags(btn);
     move_to(x, y);
+    ms(25);
+    send(&[mouse_input(down, 0), mouse_input(up, 0)]);
     ms(40);
+    send(&[mouse_input(down, 0), mouse_input(up, 0)]);
+    ms(35);
+    crate::capture::save_last_click(x, y);
+}
+
+pub fn drag(x1: f64, y1: f64, x2: f64, y2: f64, steps: usize) {
+    let (px1, py1) = pt_to_px(x1, y1);
+    let (px2, py2) = pt_to_px(x2, y2);
+    let steps = steps.clamp(4, 40);
+    move_abs_px(px1, py1);
+    ms(20);
     send(&[mouse_input(MOUSEEVENTF_LEFTDOWN, 0)]);
-    ms(40);
+    ms(15);
+    for i in 1..=steps {
+        let t = i as f64 / steps as f64;
+        let ix = (px1 as f64 + (px2 - px1) as f64 * t).round() as i32;
+        let iy = (py1 as f64 + (py2 - py1) as f64 * t).round() as i32;
+        move_abs_px(ix, iy);
+        ms(10);
+    }
     send(&[mouse_input(MOUSEEVENTF_LEFTUP, 0)]);
-    ms(40);
+    ms(30);
+    crate::capture::save_last_click(x2, y2);
 }
 
 /// Turns the wheel at a spot: notches up (positive) or down, and right (positive) or left.
@@ -191,7 +268,7 @@ fn center(r: &Rect) -> (f64, f64) {
     (r.mid_x(), r.mid_y())
 }
 fn walk(w: &Win) -> Vec<(Node, Value)> {
-    Tree::of_window(w).walk(w.r, 260)
+    Tree::of_window(w).walk(w.r, 600)
 }
 fn page_lines(w: &Win, cap: usize) -> Vec<String> {
     page_text(Tree::of_window(w).scan_text(w.r).0, cap)
@@ -224,13 +301,34 @@ impl Ctx {
         }
         Ok(())
     }
-    fn real_click(&self, x: f64, y: f64) -> Result<(), String> {
-        if let Some(name) = window_at(x, y).and_then(|u| hands_off(&u.exe)) {
-            return Err(format!("Blocked for safety: that spot is on {name}, and I never click in it."));
+    fn guard_spot(&self, x: f64, y: f64) -> Result<(), String> {
+        if let Some(u) = window_at(x, y) {
+            if let Some(name) = hands_off(&u.exe) {
+                return Err(format!("Blocked for safety: that spot is on {name}, and I never click in it."));
+            }
+            if elevated_above_me(u.pid) {
+                return Err(format!("{} is running as administrator, so Windows doesn't let Jarvis click in it (UIPI). Show the user where to click instead.", u.app));
+            }
         }
+        Ok(())
+    }
+    fn real_click(&self, x: f64, y: f64) -> Result<(), String> {
+        self.guard_spot(x, y)?;
         self.real()?;
         click(x, y);
         Ok(())
+    }
+    fn resolve_pt(&self, s: &Value, xk: &str, yk: &str) -> Option<(f64, f64, f64, f64)> {
+        let x = s.get(xk).and_then(Value::as_f64).filter(|v| v.is_finite())?;
+        let y = s.get(yk).and_then(Value::as_f64).filter(|v| v.is_finite())?;
+        let (gx, gy) = if s.get("norm").and_then(Value::as_bool) == Some(true) {
+            norm_grid_to_pt(x, y, self.w.r)
+        } else if s.get("global").and_then(Value::as_bool) == Some(true) {
+            (x, y)
+        } else {
+            (self.w.r.x + x, self.w.r.y + y)
+        };
+        Some((x, y, gx, gy))
     }
     /// Presses an element, or clicks its middle if it can't be pressed. Scrolls it into view first.
     fn activate(&self, e: &Node) -> Result<(), String> {
@@ -279,11 +377,19 @@ impl Ctx {
             return (false, value(&e.el));
         }
         if let Some(f) = live_rect(&e.el) {
-            click(f.mid_x(), f.mid_y().min(f.y + 12.0));
+            let cy = if f.h <= 64.0 { f.mid_y() } else { f.mid_y().min(f.y + 20.0) };
+            click(f.mid_x(), cy);
         }
-        ms(80);
-        let here = is_focused(&e.el)
-            || focused().is_some_and(|(f, _, _)| same(&f, &e.el) || live_rect(&f).zip(live_rect(&e.el)).is_some_and(|(a, b)| a.intersects(&b)));
+        // Chromium/Electron/WinUI often take >80 ms to shift focus: poll 3x before giving up.
+        let mut here = false;
+        for _ in 0..3 {
+            ms(110);
+            here = is_focused(&e.el)
+                || focused().is_some_and(|(f, _, _)| same(&f, &e.el) || live_rect(&f).zip(live_rect(&e.el)).is_some_and(|(a, b)| a.intersects(&b)));
+            if here {
+                break;
+            }
+        }
         if !here {
             return (false, value(&e.el));
         }
@@ -578,9 +684,21 @@ impl Ctx {
                     focus(&e.el);
                     self.done.push(format!("clicked {}", or("field")));
                 } else {
+                    let sig_pre = self.page_sig();
                     if !press(&e.el) {
                         if let Some(f) = live_rect(&e.el).or(e.r) {
                             self.real_click(f.mid_x(), f.mid_y())?;
+                        }
+                    } else {
+                        // Evidence-based check (NOCA pattern): Chromium InvokePattern can return Ok with zero UI effect.
+                        // Skip double-clicking risky/confirmed buttons (Send, Delete, Submit, Pay).
+                        if !risky(&label) && !confirmed {
+                            ms(220);
+                            if self.page_sig() == sig_pre {
+                                if let Some(f) = live_rect(&e.el).or(e.r) {
+                                    let _ = self.real_click(f.mid_x(), f.mid_y());
+                                }
+                            }
                         }
                     }
                     self.done.push(format!("clicked {}", or("control")));
@@ -621,6 +739,23 @@ impl Ctx {
                             hit = Some((b.0.clone(), label_of(&b.1)));
                         }
                     }
+                    if hit.is_none() && !q.is_empty() {
+                        // Check owned pop-ups/dropdown menus before giving up (matches multi-root discovery).
+                        for pt in self.trees_with_popups().into_iter().skip(1) {
+                            if let Some(h) = first(&pt) {
+                                hit = Some(h);
+                                tree = pt;
+                                opened = " (in an open popup/menu)".into();
+                                break;
+                            }
+                        }
+                    }
+                    if hit.is_none() && !q.is_empty() {
+                        // One settle-and-retry for slow rendering/animations before failing.
+                        ms(300);
+                        tree = self.tree();
+                        hit = first(&tree);
+                    }
                     if hit.is_none() && !q.is_empty() && self.scroll_to_text(&tree, &q) {
                         tree = self.tree();
                         hit = first(&tree);
@@ -648,6 +783,7 @@ impl Ctx {
                     return Err(format!("Stopped before clicking \"{text}\": it could delete, pay, send or sign out, and the user hasn't said yes to that. Tell them, and let them click it themselves."));
                 }
                 self.emit_step("click_text", Some(&e), None, &text, None);
+                let sig_pre = self.page_sig();
                 let pressed = match tree.index_of(&e.el) {
                     Some(k) => tree.press_text(k),
                     None => press(&e.el),
@@ -655,6 +791,15 @@ impl Ctx {
                 if !pressed {
                     let Some(f) = live_rect(&e.el).or(e.r) else { return Err(format!("Step {n}: couldn't click \"{q}\".")) };
                     self.real_click(f.mid_x(), f.mid_y())?;
+                } else {
+                    if !risky(&text) && !confirmed {
+                        ms(220);
+                        if self.page_sig() == sig_pre {
+                            if let Some(f) = live_rect(&e.el).or(e.r) {
+                                let _ = self.real_click(f.mid_x(), f.mid_y());
+                            }
+                        }
+                    }
                 }
                 self.done.push(format!("clicked \"{text}\"{opened}"));
                 ms(150);
@@ -883,16 +1028,48 @@ impl Ctx {
                 }
                 self.done.push(format!("pressed {key}"));
             }
-            "click_at" => {
-                let (Some(x), Some(y)) = (s.get("x").and_then(Value::as_f64).filter(|v| v.is_finite()), s.get("y").and_then(Value::as_f64).filter(|v| v.is_finite())) else {
-                    return Err(format!("Step {n}: click_at needs finite x and y"));
+            "click_at" | "double_click" | "right_click" | "move" => {
+                let Some((x, y, gx, gy)) = self.resolve_pt(s, "x", "y") else {
+                    return Err(format!("Step {n}: {what} needs finite x and y"));
                 };
-                let global = s.get("global").and_then(Value::as_bool) == Some(true);
-                let (gx, gy) = if global { (x, y) } else { (self.w.r.x + x, self.w.r.y + y) };
-                self.emit_step("click_at", None, Some((gx, gy)), "", None);
-                self.real_click(gx, gy)?;
-                self.done.push(format!("clicked at {},{}", x as i64, y as i64));
-                self.clicked_spot = true;
+                self.guard_spot(gx, gy)?;
+                self.emit_step(what, None, Some((gx, gy)), "", None);
+                self.real()?;
+                let btn = if what == "right_click" { "right" } else { s_str(s, "button").unwrap_or("left") };
+                match what {
+                    "move" => {
+                        move_to(gx, gy);
+                        crate::capture::save_last_click(gx, gy);
+                        self.done.push(format!("moved to {},{}", x as i64, y as i64));
+                    }
+                    "double_click" => {
+                        double_click(gx, gy, btn);
+                        self.done.push(format!("double-clicked at {},{}", x as i64, y as i64));
+                        self.clicked_spot = true;
+                    }
+                    "right_click" => {
+                        click_btn(gx, gy, "right");
+                        self.done.push(format!("right-clicked at {},{}", x as i64, y as i64));
+                    }
+                    _ => {
+                        click_btn(gx, gy, btn);
+                        self.done.push(format!("clicked at {},{}", x as i64, y as i64));
+                        self.clicked_spot = true;
+                    }
+                }
+            }
+            "drag" => {
+                let start = self.resolve_pt(s, "x", "y").or_else(|| self.resolve_pt(s, "x1", "y1"));
+                let end = self.resolve_pt(s, "x2", "y2");
+                let (Some((x1, y1, gx1, gy1)), Some((x2, y2, gx2, gy2))) = (start, end) else {
+                    return Err(format!("Step {n}: drag needs finite x, y (or x1, y1) and x2, y2"));
+                };
+                self.guard_spot(gx1, gy1)?;
+                self.emit_step("drag", None, Some((gx2, gy2)), "", None);
+                self.real()?;
+                let steps = s.get("steps").and_then(Value::as_u64).unwrap_or(14) as usize;
+                drag(gx1, gy1, gx2, gy2, steps);
+                self.done.push(format!("dragged {},{} -> {},{}", x1 as i64, y1 as i64, x2 as i64, y2 as i64));
             }
             "wait" => {
                 let secs = s.get("seconds").and_then(Value::as_f64).unwrap_or(0.5).clamp(0.0, 5.0);
@@ -987,9 +1164,10 @@ pub fn act(arg: &str) -> ! {
     if !bg && !bring_to_front(&w) {
         out(json!({ "ok": false, "error": format!("Couldn't bring {} to the front, so nothing was typed or clicked. Ask the user to click its window once, then try again.", w.app), "done": [] }));
     }
-    let mut c = Ctx { controls: walk(&w), w, target, done: vec![], i: 0, clicked_spot: false, switched: false };
-    progress(json!({ "ev": "start", "window": win_info(&c.w), "steps": steps.len() }));
     let dos: Vec<&str> = steps.iter().map(|s| s_str(s, "do").unwrap_or("")).collect();
+    let pixel_only = is_pixel_only_steps(&dos);
+    let mut c = Ctx { controls: if pixel_only { vec![] } else { walk(&w) }, w, target, done: vec![], i: 0, clicked_spot: false, switched: false };
+    progress(json!({ "ev": "start", "window": win_info(&c.w), "steps": steps.len() }));
     let early = react_waits(&dos);
     let mut sig_before: Option<String> = None;
     for (i, s) in steps.iter().enumerate() {
@@ -1000,11 +1178,11 @@ pub fn act(arg: &str) -> ! {
             b.used_real = false;
             b.user_busy = false;
         }
-        if early.contains(&(i + 1)) {
+        if early.contains(&(i + 1)) && !pixel_only {
             sig_before = Some(c.page_sig());
         }
         // A click at a spot only vouches for the typing that follows it; any step that moves focus elsewhere ends it.
-        if !["click_at", "key", "wait", "type"].contains(&what) {
+        if !["click_at", "double_click", "key", "wait", "type"].contains(&what) {
             c.clicked_spot = false;
         }
         // An earlier step may have switched apps (a click, alt+tab); check before every action.
@@ -1013,18 +1191,16 @@ pub fn act(arg: &str) -> ! {
                 c.stop(format!("Blocked for safety: {name} came to the front, and I never type or click in it."));
             }
         }
-        if what == "click_at" {
-            if let (Some(x), Some(y)) = (s.get("x").and_then(Value::as_f64).filter(|v| v.is_finite()), s.get("y").and_then(Value::as_f64).filter(|v| v.is_finite())) {
-                let global = s.get("global").and_then(Value::as_bool) == Some(true);
-                let (gx, gy) = if global { (x, y) } else { (c.w.r.x + x, c.w.r.y + y) };
-                if let Some(name) = window_at(gx, gy).and_then(|u| hands_off(&u.exe)) {
-                    c.stop(format!("Blocked for safety: that spot is on {name}, and I never click in it."));
+        if ["click_at", "double_click", "right_click", "move", "drag"].contains(&what) {
+            if let Some((_, _, gx, gy)) = c.resolve_pt(s, "x", "y").or_else(|| c.resolve_pt(s, "x1", "y1")) {
+                if let Err(msg) = c.guard_spot(gx, gy) {
+                    c.stop(msg);
                 }
             }
         }
         // Raw keys and typing land in the front app: take the cursor and keyboard, and if another app is in front
         // stop instead of typing into it.
-        if ["key", "type", "click_at"].contains(&what) {
+        if ["key", "type", "click_at", "double_click", "right_click", "move", "drag"].contains(&what) {
             if !take_real() {
                 let msg = c.busy();
                 c.stop(msg);
@@ -1043,8 +1219,17 @@ pub fn act(arg: &str) -> ! {
             }
         }
     }
+    // Pixel-only steps skip expensive UIA walks: return fast so closed-loop vision clicks feel instant.
+    if pixel_only {
+        let w2 = c.switched.then(|| windows().into_iter().find(|x| x.id == c.w.id)).flatten().or_else(|| resolve(&c.target)).unwrap_or_else(|| c.w.clone());
+        let mut resp = json!({ "ok": true, "done": c.done, "window": win_info(&w2) });
+        if let Some((lx, ly)) = crate::capture::load_last_click(30_000) {
+            resp["crosshair"] = json!([lx.round() as i64, ly.round() as i64]);
+        }
+        out(resp);
+    }
     // A click or key may have changed the page: hand back what's there now, so no read_window round trip is needed.
-    let changing = dos.iter().any(|d| ["click", "click_text", "press_button", "key", "click_at", "fill", "choose", "scroll", "set"].contains(d));
+    let changing = dos.iter().any(|d| ["click", "click_text", "press_button", "key", "click_at", "double_click", "right_click", "drag", "fill", "choose", "scroll", "set"].contains(d));
     if changing {
         // After a switch to a window the plan opened, show that one while it is still open.
         let w2 = c.switched.then(|| windows().into_iter().find(|x| x.id == c.w.id)).flatten().or_else(|| resolve(&c.target)).unwrap_or_else(|| c.w.clone());

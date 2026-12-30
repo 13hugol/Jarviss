@@ -359,11 +359,16 @@ object JarvisCoreBridge {
                     }.getOrElse { e -> false to (e.message ?: e.javaClass.simpleName) }
                     val elapsed = (System.currentTimeMillis() - t0).toInt()
                     Log.i(TAG, "deviceTool done name=$name ok=$ok ms=$elapsed")
-                    if (loaded && initialized) nativeSubmitToolResult(id, name, ok, out, elapsed)
+                    if (!id.startsWith("claim-fallback-") && loaded && initialized) nativeSubmitToolResult(id, name, ok, out, elapsed)
                     val uiEv = JSONObject().put("id", id).put("name", name).put("ok", ok).put("output", out.take(180))
                     main.post { for (l in listeners) l.onEvent("tool", uiEv) }
                 }
                 return
+            }
+            "unconfirmedClaim" -> {
+                if (obj.optBoolean("fallback") && JarvisOverlayService.isRunning) {
+                    JarvisOverlayService.update("thinking", "Running it directly…")
+                }
             }
             "caption" -> {
                 if (obj.optString("who") == "jarvis" && JarvisOverlayService.isRunning) {

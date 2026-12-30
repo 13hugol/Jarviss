@@ -423,7 +423,7 @@ impl Tree {
         let n = &self.nodes[i];
         if [CT_TEXT, CT_IMAGE, CT_GROUP, CT_CUSTOM].contains(&n.ct) {
             let mut up = n.parent;
-            for _ in 0..3 {
+            for _ in 0..6 {
                 let Some(c) = up else { break };
                 let p = &self.nodes[c];
                 if [CT_BUTTON, CT_HYPERLINK, CT_MENUITEM, CT_SPLITBUTTON, CT_TABITEM, CT_CHECKBOX, CT_RADIO, CT_LISTITEM, CT_TREEITEM].contains(&p.ct) && press(&p.el) {

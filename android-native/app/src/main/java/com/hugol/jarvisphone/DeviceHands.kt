@@ -77,9 +77,17 @@ class DeviceHands(private val ctx: Context) {
         "phone_act" -> execAct(args)
         "phone_workflow" -> runWorkflow(args)
         "phone_screenshot" -> {
-            val jpg = CaptureService.latestJpeg ?: error("Screen sharing is off.")
-            JarvisCoreBridge.pushFrame(jpg)
-            "Screen frame sent (${CaptureService.latestW}x${CaptureService.latestH})."
+            val raw = CaptureService.latestJpeg ?: error("Screen sharing is off.")
+            val showXhair = JarvisCoreBridge.snapshot().optJSONObject("config")?.optBoolean("click_crosshair", true) != false
+            val tap = if (showXhair) JarvisAccessibilityService.instance?.recentTapNorm() else null
+            if (tap != null) {
+                val (marked, pt) = drawCrosshairOnJpeg(raw, tap.first, tap.second)
+                JarvisCoreBridge.pushFrame(marked)
+                "Screen frame sent (${CaptureService.latestW}x${CaptureService.latestH}) — red crosshair marks last tap at (${pt.first}, ${pt.second}): adjust from it if missed."
+            } else {
+                JarvisCoreBridge.pushFrame(raw)
+                "Screen frame sent (${CaptureService.latestW}x${CaptureService.latestH})."
+            }
         }
         "phone_draw" -> execDraw(args)
         "phone_show_card" -> JarvisCanvasOverlay.showCard(ctx, args)
@@ -123,7 +131,8 @@ class DeviceHands(private val ctx: Context) {
         "tap_text" -> needAcc().tapSmart(a.optString("text"), a.optString("role").ifEmpty { null }, a.optInt("occurrence", 1), a.optBoolean("scrollToFind", false)).let { if (it.ok) it.detail else error(it.detail) }
         "tap_index" -> needAcc().tapByIndexSmart(a.optInt("index")).let { if (it.ok) it.detail else error(it.detail) }
         "long_press" -> execAct(JSONObject(a.toString()).put("action", "long_press"))
-        "swipe" -> execAct(JSONObject(a.toString()).put("action", "swipe"))
+        "double_tap" -> execAct(JSONObject(a.toString()).put("action", "double_tap"))
+        "swipe", "drag" -> execAct(JSONObject(a.toString()).put("action", "swipe"))
         "wait_for" -> execAct(JSONObject(a.toString()).put("action", "wait_for"))
         "type" -> {
             val idx = if (a.has("index") && !a.isNull("index")) a.optInt("index") else null
@@ -187,6 +196,39 @@ class DeviceHands(private val ctx: Context) {
     private fun needAcc(): JarvisAccessibilityService =
         JarvisAccessibilityService.instance ?: error("Accessibility is off. Enable Jarvis control in Abilities.")
 
+    /** Draws a MiniSkydive-style crisp red calibration crosshair at normalized (x01, y01) onto a JPEG frame. */
+    private fun drawCrosshairOnJpeg(raw: ByteArray, x01: Float, y01: Float): Pair<ByteArray, Pair<Int, Int>> = runCatching {
+        val opts = android.graphics.BitmapFactory.Options().apply { inMutable = true }
+        val bmp = android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.size, opts) ?: return raw to (0 to 0)
+        val cx = (x01 * (bmp.width - 1)).coerceIn(0f, (bmp.width - 1).toFloat())
+        val cy = (y01 * (bmp.height - 1)).coerceIn(0f, (bmp.height - 1).toFloat())
+        val c = android.graphics.Canvas(bmp)
+        val rad = 14f
+        val halo = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            style = android.graphics.Paint.Style.STROKE
+            color = android.graphics.Color.WHITE
+            strokeWidth = 2.5f
+        }
+        val redStroke = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            style = android.graphics.Paint.Style.STROKE
+            color = android.graphics.Color.rgb(255, 32, 32)
+            strokeWidth = 3f
+        }
+        val redFill = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            style = android.graphics.Paint.Style.FILL
+            color = android.graphics.Color.rgb(255, 32, 32)
+        }
+        c.drawCircle(cx, cy, rad + 1.5f, halo)
+        c.drawCircle(cx, cy, rad, redStroke)
+        c.drawLine(cx - rad - 7f, cy, cx + rad + 7f, cy, redStroke)
+        c.drawLine(cx, cy - rad - 7f, cx, cy + rad + 7f, redStroke)
+        c.drawCircle(cx, cy, 3.5f, redFill)
+        val out = java.io.ByteArrayOutputStream()
+        bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 72, out)
+        bmp.recycle()
+        out.toByteArray() to (cx.toInt() to cy.toInt())
+    }.getOrElse { raw to (0 to 0) }
+
     private fun execDraw(a: JSONObject): String = when (a.optString("action", "annotate").lowercase()) {
         "pen", "open_pen" -> JarvisCanvasOverlay.openPen(ctx, a.optString("color", "#78ffe2"))
         "clear", "hide" -> { JarvisCanvasOverlay.clearAnnotations(); JarvisCanvasOverlay.closePen(); "Cleared screen drawings." }
@@ -229,6 +271,11 @@ class DeviceHands(private val ctx: Context) {
             val y = JarvisLogic.normalizeCoord(a.optDouble("y"), 500.0) ?: error("Invalid y")
             if (needAcc().tapRelative(x, y)) "Tapped." else error("Tap failed.")
         }
+        "double_tap" -> {
+            val x = JarvisLogic.normalizeCoord(a.optDouble("x"), 500.0) ?: error("Invalid x")
+            val y = JarvisLogic.normalizeCoord(a.optDouble("y"), 500.0) ?: error("Invalid y")
+            if (needAcc().doubleTapRelative(x, y)) "Double-tapped." else error("Double-tap failed.")
+        }
         "long_press" -> {
             val t = a.optString("text")
             if (t.isNotBlank()) if (needAcc().longPressByText(t)) "Long-pressed." else error("Not found.")
@@ -239,7 +286,7 @@ class DeviceHands(private val ctx: Context) {
             }
         }
         "scroll" -> if (needAcc().scroll(a.optString("direction", "down"))) "Scrolled." else error("Scroll failed.")
-        "swipe" -> {
+        "swipe", "drag" -> {
             needAcc().safetyBlockReason()?.let { error(it) }
             val x1 = JarvisLogic.normalizeCoord(a.optDouble("x1"), 500.0) ?: error("Invalid x1")
             val y1 = JarvisLogic.normalizeCoord(a.optDouble("y1"), 700.0) ?: error("Invalid y1")

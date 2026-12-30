@@ -372,6 +372,7 @@ pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeStartLi
     state.meter.lock().unwrap().reset(&cfg.live_model);
 
     let core_ref = CORE.get().unwrap();
+    let fallback_key = key.clone();
     let emit_fn: Arc<dyn Fn(LiveEvent) + Send + Sync> = Arc::new(move |ev| match ev {
         LiveEvent::Status { state: s, text } => emit_to_kotlin(core_ref, "status", &json!({"state":s,"text":text})),
         LiveEvent::Connected { model } => emit_to_kotlin(core_ref, "connected", &json!({"model":model})),
@@ -468,6 +469,27 @@ pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeStartLi
             }
             emit_to_kotlin(core_ref, "error", &json!({"reason":reason,"message":message,"model":model,"retryMs":retry_ms,"nextModel":next_model}));
         }
+        LiveEvent::UnconfirmedClaim { user_text, said } => {
+            let now = store::now_ms();
+            static LAST_CLAIM_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+            let prev = LAST_CLAIM_MS.load(std::sync::atomic::Ordering::Relaxed);
+            let run_fallback = now - prev >= 6_000
+                && LAST_CLAIM_MS.compare_exchange(prev, now, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::Relaxed).is_ok();
+            {
+                let mut st = core_ref.store.lock().unwrap();
+                st.log_timeline("phone", "unconfirmed_claim", &format!("Guard caught claim without tool call (fallback={run_fallback}): {said}"), false, 0);
+                let _ = st.save();
+            }
+            emit_to_kotlin(core_ref, "unconfirmedClaim", &json!({"userText":user_text,"said":said,"fallback":run_fallback}));
+            if run_fallback && !fallback_key.trim().is_empty() {
+                let key_copy = fallback_key.clone();
+                let user_copy = user_text.clone();
+                let said_copy = said.clone();
+                core_ref.rt.spawn(async move {
+                    run_claim_fallback(core_ref, key_copy, user_copy, said_copy).await;
+                });
+            }
+        }
         LiveEvent::Closed => {
             *core_ref.live_tx.lock().unwrap() = None;
             let snap = core_ref.meter.lock().unwrap().to_json();
@@ -479,6 +501,61 @@ pub extern "system" fn Java_com_hugol_jarvisphone_JarvisCoreBridge_nativeStartLi
         run_live_session(key, cfg, sys_prompt, rx, emit_fn).await;
     });
     1
+}
+
+async fn run_claim_fallback(core_ref: &'static CoreState, api_key: String, user_text: String, said: String) {
+    let url = format!("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key={api_key}");
+    let body = json!({
+        "systemInstruction": {
+            "parts": [{ "text": "The voice model claimed to perform an action without calling any tool. Call the exact tool(s) needed to fulfill the user's request right now, or call no tool if no action is actually needed or allowed." }]
+        },
+        "contents": [{
+            "role": "user",
+            "parts": [{ "text": format!("User request: {user_text}\nVoice claimed: {said}") }]
+        }],
+        "tools": tools::bidi_declarations(false),
+    });
+    let Ok(client) = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build() else { return };
+    let Ok(resp) = client.post(&url).json(&body).send().await else { return };
+    if !resp.status().is_success() {
+        return;
+    }
+    let Ok(v) = resp.json::<Value>().await else { return };
+    let Some(parts) = v.pointer("/candidates/0/content/parts").and_then(Value::as_array) else { return };
+    for p in parts.iter().take(3) {
+        let Some(fc) = p.get("functionCall") else { continue };
+        let name = fc.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
+        let id = format!("claim-fallback-{}", store::now_ms());
+        if name == "web_search" {
+            let q = args.get("query").and_then(Value::as_str).unwrap_or("").to_string();
+            let u = args.get("url").and_then(Value::as_str).unwrap_or("").to_string();
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(5) as usize;
+            let res = if !u.trim().is_empty() { web::web_fetch_paged(&u, 0, 8000, true).await } else { web::web_search(&q, limit).await };
+            let (ok, output) = match res { Ok(o) => (true, o), Err(e) => (false, format!("Error: {e}")) };
+            let mut st = core_ref.store.lock().unwrap();
+            st.log_timeline("phone", "web_search", &format!("[claim-fallback] {output}"), ok, 0);
+            let _ = st.save();
+            emit_to_kotlin(core_ref, "tool", &json!({"id":id,"name":name,"ok":ok,"output":output.chars().take(180).collect::<String>()}));
+        } else {
+            let local = {
+                let mut st = core_ref.store.lock().unwrap();
+                tools::execute_local(&mut st, &name, &args, VERSION)
+            };
+            if let Some(res) = local {
+                let (ok, output) = match res { Ok(o) => (true, o), Err(e) => (false, format!("Error: {e}")) };
+                let mut st = core_ref.store.lock().unwrap();
+                st.log_timeline("phone", &name, &format!("[claim-fallback] {output}"), ok, 0);
+                let _ = st.save();
+                emit_to_kotlin(core_ref, "tool", &json!({"id":id,"name":name,"ok":ok,"output":output.chars().take(180).collect::<String>()}));
+            } else {
+                emit_to_kotlin(core_ref, "deviceTool", &json!({"id":id,"name":name,"args":args}));
+            }
+        }
+    }
 }
 
 #[no_mangle]

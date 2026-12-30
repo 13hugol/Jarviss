@@ -241,6 +241,8 @@ const DEFAULTS = {
   liveTargetLanguage: 'en',
   liveEchoTargetLanguage: false,
   liveProactiveVideo: false,
+  liveClaimGuard: true,
+  clickCrosshair: true,
   opencodeParent: false, // hand big jobs to OpenCode (parent.mjs) as a background parent; only called for large tasks
   opencodeParentModel: '', // default parent model (provider/model#variant); '' = OpenCode's own default
   opencodeParentAgent: '', // default parent agent; '' = OpenCode's default
@@ -899,6 +901,7 @@ const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, nextTurn 
   askShell: (msg) => shellCall(msg),
   workdir: WORKDIR, fileDir: brainDir, readOnly: rawDirs,
   pointScale: () => pointScale(config.model ?? ''),
+  clickCrosshair: () => config.clickCrosshair !== false,
   jobs: { changed: () => { scheduleJobs(); panel(); }, run: (id) => runJob(getJob(id), { now: true }) },
   skills: { changed: () => panel(), used: (s) => { skillsUsed.add(s.slug); hermes.recordSkillUse(s.slug); } },
   extensions: { changed: () => panel() },
@@ -1107,6 +1110,8 @@ tools.push(
             case 'voiceMode': if (v !== 'classic' && v !== 'live') throw new Error('voiceMode must be classic or live'); switchVoiceMode(v); applied.push(`voiceMode=${v}`); break;
             case 'stealthMode': if (typeof v !== 'boolean') throw new Error('stealthMode needs true/false'); setStealth(v); applied.push(`stealthMode=${v}`); break;
             case 'liveProactiveVideo': bool(k, v); syncLiveVideo(liveCall.open); break;
+            case 'liveClaimGuard': bool(k, v); break;
+            case 'clickCrosshair': bool(k, v); break;
             case 'liveThinking': if (!['minimal', 'low', 'medium', 'high'].includes(v)) throw new Error('liveThinking must be minimal, low, medium, or high'); config.liveThinking = v; applied.push(`${k}=${v}`); break;
             case 'liveModel': if (typeof v !== 'string' || !v.trim()) throw new Error('liveModel needs a model name'); config.liveModel = v.trim().slice(0, 120); applied.push(`${k}=${config.liveModel}`); break;
             case 'liveVoice': if (!setLiveVoice(config, v, [...liveVoiceCatalog, ...GEMINI_VOICES])) throw new Error('liveVoice must be a voice from parent_models-style catalog (see panel voice list)'); applied.push(`${k}=${v}`); break;
@@ -1324,7 +1329,7 @@ ${facts.length ? `What you know about ${userName}${total > facts.length ? ` (${f
 // Lite mode (#73, lite.mjs): a lighter agent for small and local models.
 const litePrompt = () => liteSystem({ name: lookName(), body: LOOK_BODY[config.look] ?? LOOK_BODY.jarvis, style: LOOK_STYLE[config.look], user: userName, version: VERSION, panel: PANEL, voice: VOICE_ON() });
 // The second brain's part (its path, how to use it, its AGENTS.md capped) goes last, so the rest stays the same.
-const TOOL_USE_GUIDANCE = `Tool use is required to carry out a request, not an optional way to answer. When they explicitly ask you to search the web, call web_search before answering, even if you think you already know the answer; use its results and web_fetch relevant pages when needed. For current or recent information, use web_search. For requests to inspect the screen, read or change a file, run a command, or act in another app, call the matching available tool instead of only describing the steps. Never say you searched or completed an action until a successful tool result confirms it. If the tool is unavailable or fails, state the actual limitation or returned error briefly; don't replace the call with a generic system-error message. For a quiz, test, exam or long form: complete the WHOLE thing, fast. Read every visible question first (read_window or take_screenshot), decide every answer, then carry them all out in one batched act_in_app call (many steps); re-read and repeat until no question remains. Work through all of it without pausing to ask, confirm or report between questions, and keep narration to one short line at the start and one at the very end. Speed matters: batch clicks and fills, avoid a screenshot between questions, and never stop after the first question or the first screenful. Only hard safety stops (sign-in, pay, delete, CAPTCHA) pause the run; finish everything else and list anything skipped in the final line. Before clicking anything on screen, categorize it first: read_window the target window and act on the controls it lists (by id or visible words). Clicks land on categorized controls, never on guessed coordinates; click_at is only for a control with no usable id or label, from a fresh screenshot of that one screen.`;
+const TOOL_USE_GUIDANCE = `Tool use is required to carry out a request, not an optional way to answer. When they explicitly ask you to search the web, call web_search before answering, even if you think you already know the answer; use its results and web_fetch relevant pages when needed. For current or recent information, use web_search. For requests to inspect the screen, read or change a file, run a command, or act in another app, call the matching available tool instead of only describing the steps. Never say you searched or completed an action until a successful tool result confirms it. If the tool is unavailable or fails, state the actual limitation or returned error briefly; don't replace the call with a generic system-error message. For a quiz, test, exam or long form: complete the WHOLE thing, fast. Read every visible question first (read_window or take_screenshot), decide every answer, then carry them all out in one batched act_in_app call (many steps); re-read and repeat until no question remains. Work through all of it without pausing to ask, confirm or report between questions, and keep narration to one short line at the start and one at the very end. Speed matters: batch clicks and fills, avoid a screenshot between questions, and never stop after the first question or the first screenful. Only hard safety stops (sign-in, pay, delete, CAPTCHA) pause the run; finish everything else and list anything skipped in the final line. Before clicking anything on screen, categorize it first: read_window the target window and act on the controls it lists (by id or visible words). Clicks land on categorized controls whenever available; for icons, canvases, sliders or games with no usable label/id, run one pixel step (click_at, double_click, right_click, drag, or move — supports norm:true 0–1000 grid) from a fresh screenshot, then take_screenshot to verify visually using the red crosshair marking where the last click landed before taking the next step or claiming done.`;
 const system = () => (config.lite ? litePrompt() : stablePrompt()) + `\n\n${TOOL_USE_GUIDANCE}` + secondBrainBlock(brain());
 const LIVE_OPEN = '<live-state>', LIVE_CLOSE = '</live-state>';
 const stripLive = (text) => (typeof text === 'string' && text.startsWith(LIVE_OPEN) ? text.slice(text.indexOf(LIVE_CLOSE) + LIVE_CLOSE.length).replace(/^\n+/, '') : text);
@@ -1977,6 +1982,20 @@ function syncLiveVideo(active = false) {
   }
 }
 let liveStartAt = null; // when the open Live call began, for live_session minutes (never its content)
+let lastClaimFallbackAt = 0; // cooldown for Duplex unconfirmed-claim forced hand-over (agentx #3530 pattern)
+async function handleUnconfirmedClaim({ userText, said }) {
+  const req = String(userText ?? '').trim();
+  if (!req || liveTranslateSession || config.liveClaimGuard === false) return;
+  if (!config.allowActions && !config.stealthMode) { logLine('duplex_claim_skipped', { reason: 'actions_off' }); return; }
+  const now = Date.now();
+  if (now - lastClaimFallbackAt < 6000) { logLine('duplex_claim_skipped', { reason: 'cooldown' }); return; }
+  lastClaimFallbackAt = now;
+  const title = `Fallback: ${req.split(/\s+/).slice(0, 5).join(' ')}`.slice(0, 60);
+  const brief = `Duplex voice claimed an action ("${String(said ?? '').slice(0, 140)}") without invoking any tool. Execute the user's exact request safely using the available tools and report the result concisely.\n\nUser request: ${req}`;
+  const a = await agents.start({ type: 'operator', title, brief, returns: 'answer' });
+  panel();
+  logLine('duplex_claim_fallback_started', { id: a?.id ?? null, userChars: req.length });
+}
 const liveCall = createLiveCall({
   makeBrain: async (emit) => {
     liveStartAt = Date.now();
@@ -2005,6 +2024,8 @@ const liveCall = createLiveCall({
     } : null;
     return createLiveBrain({ emit, key, model, thinking, voice, translation, proactiveVideo: proactiveOn(), vad: config.liveVad ?? null, wakeName: () => wakeName(config), log: logLine, duplexLean: true,
       verifyAction: verifyActionWithTwoFrames,
+      onUnconfirmedClaim: handleUnconfirmedClaim,
+      claimGuard: () => config.liveClaimGuard !== false,
       tools: config.lite ? tools.filter((t) => LITE_TOOLS.has(t.name)) : tools, system: liveSystem, duplexSystem, speechLang: speechLangId, shouldSilence: emit.shouldSilence });
   },
   ui: (m) => { if (m.kind === 'live' && m.state) syncLiveVideo(m.state !== 'closed' && m.state !== 'connecting'); if (stealthCursorState === 'working' && m.kind === 'agent' && m.e?.type === 'done') stealthCursorDone(); if (stealthCursorState === 'working' && m.kind === 'live' && m.state === 'closed') stealthCursor(null); ui(m); },
@@ -2957,7 +2978,7 @@ function panelState() {
     voiceMode: voiceModeOf(config), replies: VOICE_ON() ? 'voice' : 'text', tts: tts().id, fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
     fishModel: config.fishModel, fishModels: FISH_CHOICES, fishFree: tts().id === 'fish' && speech.on && speech.model.endsWith('-free'),
     geminiVoice: geminiVoice(), geminiVoices: GEMINI_VOICES, geminiShared: ttsKeys.gemini === 'shared',
-    liveExperience: config.liveExperience, liveThinking: config.liveThinking, liveModel: config.liveModel || DEFAULT_LIVE_MODEL, liveModels: LIVE_MODEL_CHOICES.map(({ id, name, why }) => ({ id, name, why })), liveProactiveVideo: !!config.liveProactiveVideo, tone: config.tone || 'default', tones: TONES, opencodeParent: !!config.opencodeParent, opencodeParentModel: config.opencodeParentModel || '', opencodeParentAgent: config.opencodeParentAgent || '', stealthMode: !!config.stealthMode, hermesHarness: !!config.hermesHarness, overlayClock: config.overlayClock !== false, conversationLog: config.conversationLog !== false, parentJobs: parent.jobsPanel(), liveOpen: liveCall.open, liveHeld: liveCall.heldState, liveNoiseGate: config.liveNoiseGate ?? 50, parentModels: parent.modelsCache(), parentAgents: parent.agentNames(), speakerGate: !!config.speakerGate, hermesStatus: hermes.statusText(),
+    liveExperience: config.liveExperience, liveThinking: config.liveThinking, liveModel: config.liveModel || DEFAULT_LIVE_MODEL, liveModels: LIVE_MODEL_CHOICES.map(({ id, name, why }) => ({ id, name, why })), liveProactiveVideo: !!config.liveProactiveVideo, liveClaimGuard: config.liveClaimGuard !== false, clickCrosshair: config.clickCrosshair !== false, tone: config.tone || 'default', tones: TONES, opencodeParent: !!config.opencodeParent, opencodeParentModel: config.opencodeParentModel || '', opencodeParentAgent: config.opencodeParentAgent || '', stealthMode: !!config.stealthMode, hermesHarness: !!config.hermesHarness, overlayClock: config.overlayClock !== false, conversationLog: config.conversationLog !== false, parentJobs: parent.jobsPanel(), liveOpen: liveCall.open, liveHeld: liveCall.heldState, liveNoiseGate: config.liveNoiseGate ?? 50, parentModels: parent.modelsCache(), parentAgents: parent.agentNames(), speakerGate: !!config.speakerGate, hermesStatus: hermes.statusText(),
     liveTargetLanguage: isLiveTranslateLanguage(config.liveTargetLanguage) ? config.liveTargetLanguage : 'en',
     liveTargetLanguages: LIVE_TRANSLATE_LANGUAGES, liveEchoTargetLanguage: !!config.liveEchoTargetLanguage,
     liveVoice: config.liveExperience === 'translate' ? (config.liveVoice && !/^voice(?:key)?_/i.test(config.liveVoice) ? config.liveVoice : null) : liveVoiceOf(config, geminiVoice()),
@@ -3247,6 +3268,8 @@ async function onMenu(id, via) {
   else if (id.startsWith('livetarget:') && isLiveTranslateLanguage(id.slice(11))) { config.liveTargetLanguage = id.slice(11); saveConfig(); menu(); }
   else if (id === 'liveecho') { config.liveEchoTargetLanguage = !config.liveEchoTargetLanguage; saveConfig(); menu(); }
   else if (id === 'liveproactivevideo') { config.liveProactiveVideo = !config.liveProactiveVideo; saveConfig(); syncLiveVideo(liveCall.open); menu(); }
+  else if (id === 'liveclaimguard') { config.liveClaimGuard = config.liveClaimGuard === false; saveConfig(); menu(); }
+  else if (id === 'clickcrosshair') { config.clickCrosshair = config.clickCrosshair === false; saveConfig(); menu(); }
   else if (id === 'opencodeparent') { config.opencodeParent = !config.opencodeParent; saveConfig(); menu(); }
   else if (id === 'stealthmode') { setStealth(!config.stealthMode); }
   else if (id === 'hermesself') { config.hermesHarness = !config.hermesHarness; saveConfig(); menu(); }
@@ -3635,7 +3658,7 @@ function obState() {
     replies: VOICE_ON() ? 'voice' : 'text', // voice only when it can really speak: a service picked without its key yet shows as text
     tts: tts().id, fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
     geminiVoice: geminiVoice(), geminiVoices: GEMINI_VOICES, geminiShared: ttsKeys.gemini === 'shared',
-    liveExperience: config.liveExperience, liveThinking: config.liveThinking, liveModel: config.liveModel || DEFAULT_LIVE_MODEL, liveModels: LIVE_MODEL_CHOICES.map(({ id, name, why }) => ({ id, name, why })), liveProactiveVideo: !!config.liveProactiveVideo, tone: config.tone || 'default', tones: TONES, opencodeParent: !!config.opencodeParent, opencodeParentModel: config.opencodeParentModel || '', opencodeParentAgent: config.opencodeParentAgent || '', stealthMode: !!config.stealthMode, hermesHarness: !!config.hermesHarness, overlayClock: config.overlayClock !== false, conversationLog: config.conversationLog !== false, parentJobs: parent.jobsPanel(), liveOpen: liveCall.open, liveHeld: liveCall.heldState, liveNoiseGate: config.liveNoiseGate ?? 50, parentModels: parent.modelsCache(), parentAgents: parent.agentNames(), speakerGate: !!config.speakerGate, hermesStatus: hermes.statusText(),
+    liveExperience: config.liveExperience, liveThinking: config.liveThinking, liveModel: config.liveModel || DEFAULT_LIVE_MODEL, liveModels: LIVE_MODEL_CHOICES.map(({ id, name, why }) => ({ id, name, why })), liveProactiveVideo: !!config.liveProactiveVideo, liveClaimGuard: config.liveClaimGuard !== false, clickCrosshair: config.clickCrosshair !== false, tone: config.tone || 'default', tones: TONES, opencodeParent: !!config.opencodeParent, opencodeParentModel: config.opencodeParentModel || '', opencodeParentAgent: config.opencodeParentAgent || '', stealthMode: !!config.stealthMode, hermesHarness: !!config.hermesHarness, overlayClock: config.overlayClock !== false, conversationLog: config.conversationLog !== false, parentJobs: parent.jobsPanel(), liveOpen: liveCall.open, liveHeld: liveCall.heldState, liveNoiseGate: config.liveNoiseGate ?? 50, parentModels: parent.modelsCache(), parentAgents: parent.agentNames(), speakerGate: !!config.speakerGate, hermesStatus: hermes.statusText(),
     liveTargetLanguage: isLiveTranslateLanguage(config.liveTargetLanguage) ? config.liveTargetLanguage : 'en',
     liveTargetLanguages: LIVE_TRANSLATE_LANGUAGES, liveEchoTargetLanguage: !!config.liveEchoTargetLanguage,
     liveVoice: config.liveExperience === 'translate'

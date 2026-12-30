@@ -132,7 +132,24 @@ export function stripClassicVoiceCueGuidance(systemPrompt) {
  * is named in the prompt. Native-audio Live models take their language from the conversation and the system
  * instruction (the Live API guide), so it isn't sent as speechConfig.languageCode.
  */
-export function createLiveBrain({ emit, tools, system, duplexSystem, duplexLean = false, slow = SLOW_TOOLS, urgent = URGENT_TOOLS, silent = SILENT_TOOLS, speechLang = 'auto', shouldSilence = () => false, verifyAction = null, log = () => {}, ...liveOpts }) {
+const DUPLEX_CLAIM = /\b(i'll|i will|let me|gonna|going to|on it|i'm opening|opening (?:it|that|up|the)|i'm checking|checking (?:it|that|now|your)|i'm setting|setting (?:it|that|an?|the)|i'm searching|searching (?:for|the|now)|tracking down|almost there|i opened|i clicked|i typed|i sent|i saved|i checked|i set|i've done|all done|working on it)\b/i;
+const CLAIM_REFUSAL = /\b(can't|cannot|couldn't|unable|don't have|do not have|not allowed|blocked|no permission|not able|won't be able|cannot access|don't know how)\b/i;
+const CLAIM_OFFER_Q = /\b(would you like|shall i|should i|do you want|want me to)\b/i;
+
+/** Detects Duplex 1 narrating an action without actually invoking any tool (agentx #3449/#3530 pattern). */
+export function isUnconfirmedClaim(said, userText, { turnTools = 0, runningCount = 0, wakeName = 'Jarvis' } = {}) {
+  if (turnTools > 0 || runningCount > 0) return false;
+  const s = String(said ?? '').trim();
+  const u = String(userText ?? '').trim();
+  if (!s || u.length < 4) return false;
+  const bare = u.replace(/[.,!?]+$/g, '').trim().toLowerCase();
+  if (bare === String(wakeName || 'jarvis').trim().toLowerCase() || bare === `hey ${String(wakeName || 'jarvis').trim().toLowerCase()}`) return false;
+  if (CLAIM_REFUSAL.test(s)) return false;
+  if (s.endsWith('?') && CLAIM_OFFER_Q.test(s)) return false;
+  return DUPLEX_CLAIM.test(s);
+}
+
+export function createLiveBrain({ emit, tools, system, duplexSystem, duplexLean = false, slow = SLOW_TOOLS, urgent = URGENT_TOOLS, silent = SILENT_TOOLS, speechLang = 'auto', shouldSilence = () => false, verifyAction = null, onUnconfirmedClaim = null, claimGuard = () => true, log = () => {}, ...liveOpts }) {
   const model = liveOpts.model ?? DEFAULT_LIVE_MODEL;
   const duplex = isDuplexModel(model);
   const interactions = isInteractionsModel(model);
@@ -169,9 +186,11 @@ export function createLiveBrain({ emit, tools, system, duplexSystem, duplexLean 
     : LIVE_GUIDANCE.replace(wakeGuidance('Jarvis'), wakeText);
   const running = new Map(); // call id → AbortController
   const held = []; // agent news waiting for a quiet moment
-  // Promise guard: a turn that says it will do something but calls no tool ("I'll open that…", then done) is
-  // nudged once, quietly, to actually call the tool — or to say plainly that it cannot.
-  let turnTools = 0, turnSaid = '', promised = false;
+  // Promise / unconfirmed-claim guard: catches turns that narrate taking an action without calling a tool.
+  // Bidi models get a quiet text nudge; Duplex 1 (no mid-session text turns) logs, emits `unconfirmedClaim`,
+  // and triggers `onUnconfirmedClaim` for forced out-of-band execution (agentx #3530 pattern).
+  let turnTools = 0, turnSaid = '', lastUserText = '', promised = false;
+  let taskVersion = 0; // stale-result gate (KhalidAbdelaty pattern): Duplex 1 has no server-side tool cancellation
   const PROMISE = /\b(i'll|i will|let me|gonna|going to|on it)\b/i;
   const quiet = () => live.state === 'listening' && !live.inProgress && !running.size;
   const flush = () => { while (canNote && held.length && quiet()) live.pushNote(held.shift()); };
@@ -195,13 +214,25 @@ export function createLiveBrain({ emit, tools, system, duplexSystem, duplexLean 
         return live.respond(e.calls.map(({ id, name }) => ({ id, name, response: { output: 'No action taken.' } })));
       }
       if (e.type === 'toolCancel') return e.ids.forEach((id) => running.get(id)?.abort());
+      if (e.type === 'interrupted' && duplex) { taskVersion++; log('duplex_task_version', { taskVersion, reason: 'interrupted' }); }
       if (e.type === 'turn' && !translation) { live.refreshContext(); turnTools = 0; turnSaid = ''; promised = false; }
+      if (e.type === 'caption' && e.who === 'user' && e.text && e.text.trim()) lastUserText = e.text.trim();
       if (e.type === 'caption' && e.who === 'jarvis') {
         turnSaid = e.text ?? turnSaid;
         if (canNote && e.done && !translation && !promised && !turnTools && PROMISE.test(turnSaid)) {
           promised = true;
           held.push('(Quiet note: you just told the user you would do something, but you called no tool. If a tool can do it, call it now without announcing it. If no tool can, say briefly and plainly that you cannot do that part. Do not mention this note.)');
           flush();
+        } else if (duplex && val(claimGuard) !== false && e.done && !translation && !promised && isUnconfirmedClaim(turnSaid, lastUserText, { turnTools, runningCount: running.size, wakeName: val(liveOpts.wakeName) || 'Jarvis' })) {
+          promised = true;
+          const claimedUser = lastUserText;
+          lastUserText = '';
+          log('duplex_unconfirmed_claim', { userChars: claimedUser.length, saidChars: turnSaid.length, forced: !!onUnconfirmedClaim });
+          emit({ type: 'unconfirmedClaim', userText: claimedUser, said: turnSaid });
+          if (onUnconfirmedClaim) {
+            Promise.resolve(onUnconfirmedClaim({ userText: claimedUser, said: turnSaid }))
+              .catch((err) => log('duplex_claim_fallback_err', { error: err?.message || String(err) }));
+          }
         }
       }
       emit(e);
@@ -233,6 +264,7 @@ export function createLiveBrain({ emit, tools, system, duplexSystem, duplexLean 
 
   async function run({ id, name, args }) {
     const ac = new AbortController();
+    const myVersion = taskVersion;
     running.set(id, ac);
     const toolArgs = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
     emit({ type: 'tool', id, name, args: toolArgs });
@@ -252,8 +284,14 @@ export function createLiveBrain({ emit, tools, system, duplexSystem, duplexLean 
           const check = await verifyAction({ name, signal: ac.signal, push: (f) => { if (!ac.signal.aborted) live.pushImage(f.data, f.mimeType); } });
           if (check && check.status !== 'aborted') text += formatVisualConfirmNote(name, check);
         }
-        response = { output: text };
-        ok = true;
+        if (duplex && myVersion !== taskVersion) {
+          log('duplex_stale_result', { id, name, myVersion, taskVersion });
+          response = { output: 'Cancelled (superseded by a newer interruption). Ignore this result.' };
+          ok = false;
+        } else {
+          response = { output: text };
+          ok = true;
+        }
       } catch (err) {
         response = { error: err?.message || String(err) };
       }

@@ -157,7 +157,57 @@ pub enum LiveEvent {
     TurnDone { busy: bool },
     ToolCall { id: String, name: String, args: Value },
     Error { reason: String, message: String, model: String, retry_ms: i64 },
+    UnconfirmedClaim { user_text: String, said: String },
     Closed,
+}
+
+/// Detects Duplex 1 narrating an action without actually invoking any tool (agentx #3449/#3530 pattern).
+pub fn is_unconfirmed_claim(said: &str, user_text: &str, turn_tools: u32, running_tools: usize, wake_name: &str) -> bool {
+    if turn_tools > 0 || running_tools > 0 {
+        return false;
+    }
+    let s = said.trim();
+    let u = user_text.trim();
+    if s.is_empty() || u.chars().count() < 4 {
+        return false;
+    }
+    let u_bare = u.trim_end_matches(|c: char| matches!(c, '.' | ',' | '!' | '?')).trim().to_lowercase();
+    let wk = wake_name.trim().to_lowercase();
+    let wk = if wk.is_empty() { "jarvis".to_string() } else { wk };
+    if u_bare == wk || u_bare == format!("hey {wk}") {
+        return false;
+    }
+    let low = s.to_lowercase();
+    const REFUSALS: &[&str] = &[
+        "can't", "cannot", "couldn't", "unable", "don't have", "do not have",
+        "not allowed", "blocked", "no permission", "not able", "won't be able",
+        "cannot access", "don't know how",
+    ];
+    if REFUSALS.iter().any(|r| low.contains(r)) {
+        return false;
+    }
+    if s.ends_with('?') && ["would you like", "shall i", "should i", "do you want", "want me to"].iter().any(|q| low.contains(q)) {
+        return false;
+    }
+    const CLAIMS: &[&str] = &[
+        "i'll", "i will", "let me", "gonna", "going to", "on it",
+        "i'm opening", "opening it", "opening up", "opening the",
+        "i'm checking", "checking it", "checking your", "checking now",
+        "i'm setting", "setting it", "setting an", "setting a ", "setting the",
+        "i'm searching", "searching for", "searching the",
+        "tracking down", "almost there", "working on it",
+        "i opened", "i clicked", "i typed", "i sent", "i saved", "i checked", "i set ", "i've done", "all done",
+    ];
+    CLAIMS.iter().any(|c| {
+        if let Some(pos) = low.find(c) {
+            let before_ok = pos == 0 || !low.as_bytes()[pos - 1].is_ascii_alphanumeric();
+            let end = pos + c.len();
+            let after_ok = c.ends_with(' ') || end >= low.len() || !low.as_bytes()[end].is_ascii_alphanumeric();
+            before_ok && after_ok
+        } else {
+            false
+        }
+    })
 }
 
 #[derive(Default)]
@@ -795,6 +845,12 @@ async fn run_interactions(
     let mut goal_last_sig = String::new();
     let mut goal_stalls: u32 = 0;
     let mut saw_audio = false;
+    let mut task_version: u64 = 0;
+    let mut call_versions: HashMap<String, u64> = HashMap::new();
+    let mut last_user_text = String::new();
+    let mut turn_tools: u32 = 0;
+    let mut running_tools: usize = 0;
+    let mut claim_fired = false;
     let mut frame_gate = ProactiveFrameGate::new(crate::tools::PROACTIVE_CONFIRM_FRAMES, MIN_PROACTIVE_FRAME_GAP);
     let mut pending_verify: Vec<PendingVerify> = Vec::new();
 
@@ -818,7 +874,10 @@ async fn run_interactions(
             _ = keepalive.tick(), if duplex => {
                 if last_audio_at.elapsed() >= Duration::from_millis(200) {
                     let ev = json!({ "event_type": "input.audio.append", "data": silence_b64 });
-                    let _ = sink.send(Message::Text(ev.to_string().into())).await;
+                    if sink.send(Message::Text(ev.to_string().into())).await.is_err() {
+                        emit(LiveEvent::Closed);
+                        return;
+                    }
                 }
             }
             maybe_cmd = cmd_rx.recv() => {
@@ -877,6 +936,7 @@ async fn run_interactions(
                         }
                     }
                     Some(LiveCmd::Text(text)) => {
+                        task_version = task_version.wrapping_add(1);
                         plan_turns = 0;
                         plan_stalls = 0;
                         last_plan_sig.clear();
@@ -892,6 +952,13 @@ async fn run_interactions(
                         }
                     }
                     Some(LiveCmd::ToolResult { id, name, is_error, output }) => {
+                        running_tools = running_tools.saturating_sub(1);
+                        let stale = duplex && call_versions.remove(&id).is_some_and(|v| v != task_version);
+                        if stale {
+                            let ev = json!({ "event_type": "function_result", "call_id": id, "name": name, "is_error": false, "result": "Cancelled (superseded by interruption). Ignore this result." });
+                            let _ = sink.send(Message::Text(ev.to_string().into())).await;
+                            continue;
+                        }
                         let want_continue = output.starts_with("[PLAN_CONTINUE]");
                         let failed = is_error || output.starts_with("Error:") || crate::tools::is_soft_miss(&name, &output);
                         if cfg.proactive_video && !failed && !want_continue && crate::tools::is_visual_confirm_tool(&name) {
@@ -957,6 +1024,8 @@ async fn run_interactions(
                                 saw_audio = false;
                             }
                             if et == "output.interrupted" {
+                                task_version = task_version.wrapping_add(1);
+                                running_tools = 0;
                                 goal_strategies = crate::tools::MAX_GOAL_STRATEGIES + 1;
                                 pending_verify.clear();
                                 frame_gate.reset_pending();
@@ -965,7 +1034,31 @@ async fn run_interactions(
                                 emit(LiveEvent::Closed);
                                 return;
                             }
-                            handle_interaction_event(&ev, &model, &mut transcripts, &mut pending_steps, &mut emitted_calls, &emit);
+                            if duplex && et == "output.transcript.start" && ev.get("source").and_then(Value::as_str) == Some("user") {
+                                turn_tools = 0;
+                                claim_fired = false;
+                            }
+                            let done_tr = if duplex && et == "output.transcript.stop" {
+                                ev.get("transcript_id").and_then(Value::as_str).and_then(|id| transcripts.get(id).cloned())
+                            } else {
+                                None
+                            };
+                            let before_calls = emitted_calls.len();
+                            handle_interaction_event_with_ver(&ev, &model, task_version, &mut call_versions, &mut transcripts, &mut pending_steps, &mut emitted_calls, &emit);
+                            if emitted_calls.len() > before_calls {
+                                let delta = emitted_calls.len() - before_calls;
+                                turn_tools = turn_tools.saturating_add(delta as u32);
+                                running_tools = running_tools.saturating_add(delta);
+                            }
+                            if let Some((who, text)) = done_tr {
+                                if who == "me" && !text.trim().is_empty() {
+                                    last_user_text = text.trim().to_string();
+                                } else if who == "jarvis" && cfg.claim_guard && !claim_fired && is_unconfirmed_claim(&text, &last_user_text, turn_tools, running_tools, &cfg.wake_name) {
+                                    claim_fired = true;
+                                    let user_text = std::mem::take(&mut last_user_text);
+                                    emit(LiveEvent::UnconfirmedClaim { user_text, said: text });
+                                }
+                            }
                         }
                     }
                     Some(Ok(Message::Binary(bin))) => {
@@ -978,6 +1071,8 @@ async fn run_interactions(
                                 saw_audio = false;
                             }
                             if et == "output.interrupted" {
+                                task_version = task_version.wrapping_add(1);
+                                running_tools = 0;
                                 goal_strategies = crate::tools::MAX_GOAL_STRATEGIES + 1;
                                 pending_verify.clear();
                                 frame_gate.reset_pending();
@@ -986,7 +1081,31 @@ async fn run_interactions(
                                 emit(LiveEvent::Closed);
                                 return;
                             }
-                            handle_interaction_event(&ev, &model, &mut transcripts, &mut pending_steps, &mut emitted_calls, &emit);
+                            if duplex && et == "output.transcript.start" && ev.get("source").and_then(Value::as_str) == Some("user") {
+                                turn_tools = 0;
+                                claim_fired = false;
+                            }
+                            let done_tr = if duplex && et == "output.transcript.stop" {
+                                ev.get("transcript_id").and_then(Value::as_str).and_then(|id| transcripts.get(id).cloned())
+                            } else {
+                                None
+                            };
+                            let before_calls = emitted_calls.len();
+                            handle_interaction_event_with_ver(&ev, &model, task_version, &mut call_versions, &mut transcripts, &mut pending_steps, &mut emitted_calls, &emit);
+                            if emitted_calls.len() > before_calls {
+                                let delta = emitted_calls.len() - before_calls;
+                                turn_tools = turn_tools.saturating_add(delta as u32);
+                                running_tools = running_tools.saturating_add(delta);
+                            }
+                            if let Some((who, text)) = done_tr {
+                                if who == "me" && !text.trim().is_empty() {
+                                    last_user_text = text.trim().to_string();
+                                } else if who == "jarvis" && cfg.claim_guard && !claim_fired && is_unconfirmed_claim(&text, &last_user_text, turn_tools, running_tools, &cfg.wake_name) {
+                                    claim_fired = true;
+                                    let user_text = std::mem::take(&mut last_user_text);
+                                    emit(LiveEvent::UnconfirmedClaim { user_text, said: text });
+                                }
+                            }
                         }
                     }
                     Some(Ok(Message::Close(f))) => {
@@ -1025,6 +1144,25 @@ fn emit_ix_call(id: String, name: String, raw_args: Option<Value>, text_args: &s
         }
     };
     emit(LiveEvent::ToolCall { id: cid, name, args });
+}
+
+fn handle_interaction_event_with_ver(
+    ev: &Value,
+    model: &str,
+    task_version: u64,
+    call_versions: &mut HashMap<String, u64>,
+    transcripts: &mut HashMap<String, (String, String)>,
+    pending_steps: &mut HashMap<i64, PendingStep>,
+    emitted: &mut HashSet<String>,
+    emit: &Arc<dyn Fn(LiveEvent) + Send + Sync>,
+) {
+    let before = emitted.len();
+    handle_interaction_event(ev, model, transcripts, pending_steps, emitted, emit);
+    if emitted.len() > before {
+        for id in emitted.iter() {
+            call_versions.entry(id.clone()).or_insert(task_version);
+        }
+    }
 }
 
 fn handle_interaction_event(
@@ -1210,5 +1348,17 @@ mod tests {
         assert!(format_visual_confirm_note("phone_open_app", 1).contains("Do NOT claim visual approval"));
         assert!(crate::tools::is_visual_confirm_tool("phone_open_app"));
         assert!(!crate::tools::is_visual_confirm_tool("phone_screenshot"));
+    }
+
+    #[test]
+    fn unconfirmed_claim_guard_catches_silent_skips_and_ignores_refusals() {
+        assert!(is_unconfirmed_claim("I'm opening TL Draw right now.", "open up tldraw", 0, 0, "Jarvis"));
+        assert!(is_unconfirmed_claim("Tracking down TextEdit.", "double-click banana in TextEdit", 0, 0, "Jarvis"));
+        assert!(is_unconfirmed_claim("I'm working on it.", "set an alarm for 7am", 0, 0, "Jarvis"));
+        assert!(!is_unconfirmed_claim("I'm opening TL Draw right now.", "open up tldraw", 1, 0, "Jarvis"));
+        assert!(!is_unconfirmed_claim("I'm opening TL Draw right now.", "open up tldraw", 0, 1, "Jarvis"));
+        assert!(!is_unconfirmed_claim("I can't open that right now.", "open up tldraw", 0, 0, "Jarvis"));
+        assert!(!is_unconfirmed_claim("Would you like me to open TL Draw?", "tell me about tldraw", 0, 0, "Jarvis"));
+        assert!(!is_unconfirmed_claim("I'm working on it.", "Hey Jarvis", 0, 0, "Jarvis"));
     }
 }

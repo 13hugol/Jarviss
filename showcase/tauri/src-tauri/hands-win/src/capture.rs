@@ -1,10 +1,12 @@
 // Pictures of a window (its own pixels, even under other windows) or of part of the screen, and saving them.
-use crate::logic::{fit_rect, Rect, Win};
+use crate::logic::{draw_crosshair_rgba, fit_rect, last_click_parse, Rect, Win};
 use crate::win::{active_px, frame_px, hwnd, px_to_pt, rect_to_px, window_rect_px};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::RgbaImage;
 use std::ffi::c_void;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
@@ -121,12 +123,41 @@ pub fn pixels_of(win: Option<&Win>) -> Option<(Shot, Rect)> {
     }
 }
 
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+fn last_click_path() -> PathBuf {
+    std::env::temp_dir().join("jarvis-last-click.json")
+}
+
+/// Records only the last pointer target `(x, y)` in screen points so the next capture can draw a red crosshair.
+pub fn save_last_click(x: f64, y: f64) {
+    if x.is_finite() && y.is_finite() {
+        let body = serde_json::json!({ "x": x, "y": y, "ts": now_ms() }).to_string();
+        let _ = std::fs::write(last_click_path(), body);
+    }
+}
+
+pub fn load_last_click(ttl_ms: u64) -> Option<(f64, f64)> {
+    let raw = std::fs::read_to_string(last_click_path()).ok()?;
+    last_click_parse(&raw, now_ms(), ttl_ms)
+}
+
 /// Saves the picture shrunk to at most `max` px on its long side (never enlarged): JPEG, or PNG for a .png file.
-/// Returns its final size.
-pub fn save(s: &Shot, file: &str, max: Option<u32>, quality: u8) -> Result<[u32; 2], String> {
+/// When `crosshair_pt` (screen points) lies inside `area`, draws a crisp red calibration crosshair at that exact pixel
+/// after resizing and returns both final image size and crosshair pixel coordinates.
+pub fn save_with_crosshair(
+    s: &Shot,
+    file: &str,
+    max: Option<u32>,
+    quality: u8,
+    crosshair_pt: Option<(f64, f64)>,
+    area: Rect,
+) -> Result<([u32; 2], Option<[i32; 2]>), String> {
     let img = RgbaImage::from_raw(s.w as u32, s.h as u32, s.rgba.clone()).ok_or("bad picture")?;
     let long = s.w.max(s.h) as u32;
-    let img = match max {
+    let mut img = match max {
         Some(m) if long > m && m > 0 => {
             let k = m as f64 / long as f64;
             let (nw, nh) = (((s.w as f64 * k).round() as u32).max(1), ((s.h as f64 * k).round() as u32).max(1));
@@ -135,6 +166,15 @@ pub fn save(s: &Shot, file: &str, max: Option<u32>, quality: u8) -> Result<[u32;
         _ => img,
     };
     let size = [img.width(), img.height()];
+    let mut drawn = None;
+    if let Some((cx_pt, cy_pt)) = crosshair_pt {
+        if area.w > 0.0 && area.h > 0.0 && area.contains(cx_pt, cy_pt) {
+            let ix = (((cx_pt - area.x) / area.w) * size[0] as f64).round().clamp(0.0, size[0].saturating_sub(1) as f64) as i32;
+            let iy = (((cy_pt - area.y) / area.h) * size[1] as f64).round().clamp(0.0, size[1].saturating_sub(1) as f64) as i32;
+            draw_crosshair_rgba(img.as_mut(), size[0] as usize, size[1] as usize, ix, iy);
+            drawn = Some([ix, iy]);
+        }
+    }
     if file.to_lowercase().ends_with(".png") {
         img.save_with_format(file, image::ImageFormat::Png).map_err(|e| e.to_string())?;
     } else {
@@ -142,7 +182,13 @@ pub fn save(s: &Shot, file: &str, max: Option<u32>, quality: u8) -> Result<[u32;
         let f = std::fs::File::create(file).map_err(|e| e.to_string())?;
         JpegEncoder::new_with_quality(std::io::BufWriter::new(f), quality).encode_image(&rgb).map_err(|e| e.to_string())?;
     }
-    Ok(size)
+    Ok((size, drawn))
+}
+
+/// Saves the picture shrunk to at most `max` px on its long side (never enlarged): JPEG, or PNG for a .png file.
+/// Returns its final size.
+pub fn save(s: &Shot, file: &str, max: Option<u32>, quality: u8) -> Result<[u32; 2], String> {
+    save_with_crosshair(s, file, max, quality, None, Rect::default()).map(|(sz, _)| sz)
 }
 
 /// Boxes guessed from a screenshot (screen points) fitted to what's really drawn there; None where nothing clear is.

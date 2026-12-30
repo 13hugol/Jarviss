@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
 import { createTools } from '../tools.mjs';
-import { createLiveBrain, DUPLEX_GUIDANCE, liveDeclarations, schedulingFor, stripClassicVoiceCueGuidance } from '../livebrain.mjs';
+import { createLiveBrain, DUPLEX_GUIDANCE, isUnconfirmedClaim, liveDeclarations, schedulingFor, stripClassicVoiceCueGuidance } from '../livebrain.mjs';
 import { SLOW_TOOLS } from '../tools.mjs';
 
 const noop = async () => {};
@@ -570,6 +570,78 @@ for (const { skipAllow, answer, runs, asks } of [
   c.push({ event_type: 'function_call', call_id: 'r1', name: 'open', arguments: { target: 'Dup' } });
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(seen.filter(([, target]) => target === 'Dup').length, 0);
+  brain.stop();
+}
+
+{ // Duplex unconfirmed-claim guard: detects narrated actions with zero tool calls and forces out-of-band fallback.
+  assert.equal(isUnconfirmedClaim("I'm opening TL Draw right now.", 'open up tldraw', { turnTools: 0 }), true);
+  assert.equal(isUnconfirmedClaim('Tracking down TextEdit for you.', 'double-click banana in TextEdit', { turnTools: 0 }), true);
+  assert.equal(isUnconfirmedClaim("I'm working on it.", 'set an alarm for 7am', { turnTools: 0 }), true);
+  assert.equal(isUnconfirmedClaim("I'm opening TL Draw right now.", 'open up tldraw', { turnTools: 1 }), false, 'tool already called');
+  assert.equal(isUnconfirmedClaim("I'm opening TL Draw right now.", 'open up tldraw', { runningCount: 1 }), false, 'tool still running');
+  assert.equal(isUnconfirmedClaim("I can't open that right now.", 'open up tldraw', { turnTools: 0 }), false, 'refusal must not force fallback');
+  assert.equal(isUnconfirmedClaim('Would you like me to open TL Draw?', 'tell me about tldraw', { turnTools: 0 }), false, 'offer question must not force fallback');
+  assert.equal(isUnconfirmedClaim("I'm working on it.", 'Hey Jarvis', { turnTools: 0 }), false, 'wake-word-only utterance ignored');
+
+  const fakeApi = () => {
+    const created = [], conns = [];
+    return {
+      created, conns,
+      create: async (params) => { created.push(params); return { id: 'ix-claim-' + created.length, status: 'idle' }; },
+      connect: async (id) => {
+        const c = { id, sent: [], queue: [], waiter: null, _end: false };
+        c.send = async (ev) => { c.sent.push(ev); };
+        c.receive = async function* () { for (;;) { if (c.queue.length) { yield c.queue.shift(); continue; } if (c._end) return; await new Promise((r) => { c.waiter = r; }); } };
+        c.push = (ev) => { c.queue.push(ev); c.waiter?.(); c.waiter = null; };
+        c.complete = async () => {}; c.cancel = async () => {}; c.detach = () => { c._end = true; c.waiter?.(); c.waiter = null; };
+        conns.push(c); return c;
+      },
+    };
+  };
+  const tools = [{ name: 'open', description: 'Open.', parameters: z.object({ target: z.string() }), execute: async () => 'Opened.' }];
+  const fake = fakeApi();
+  const forced = [];
+  const events = [];
+  const t = fakeTransport();
+  const brain = createLiveBrain({
+    connect: t.connect,
+    emit: (e) => events.push(e),
+    key: 'k',
+    tools,
+    model: 'gemini-live-duplex-1',
+    api: async () => fake,
+    shouldSilence: () => false,
+    onUnconfirmedClaim: (payload) => forced.push(payload),
+  });
+  await brain.start();
+  const c = fake.conns[0];
+  // User speaks (output.transcript.start emits 'turn' BEFORE text arrives — lastUserText must survive!).
+  c.push({ event_type: 'output.transcript.start', transcript_id: 'u1', source: 'user' });
+  c.push({ event_type: 'output.transcript.delta', transcript_id: 'u1', text: 'open up tldraw' });
+  c.push({ event_type: 'output.transcript.stop', transcript_id: 'u1' });
+  // Duplex claims action without calling any tool.
+  c.push({ event_type: 'output.transcript.start', transcript_id: 'm1', source: 'model' });
+  c.push({ event_type: 'output.transcript.delta', transcript_id: 'm1', text: "I'm opening TL Draw right now." });
+  c.push({ event_type: 'output.transcript.stop', transcript_id: 'm1' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(forced, [{ userText: 'open up tldraw', said: "I'm opening TL Draw right now." }]);
+  assert.equal(events.filter((e) => e.type === 'unconfirmedClaim').length, 1);
+  // A second claim without a new user line must not re-fire.
+  c.push({ event_type: 'output.transcript.start', transcript_id: 'm2', source: 'model' });
+  c.push({ event_type: 'output.transcript.delta', transcript_id: 'm2', text: 'Almost there.' });
+  c.push({ event_type: 'output.transcript.stop', transcript_id: 'm2' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(forced.length, 1, 'must not double-fire on same user request');
+  // When Duplex actually calls a tool, guard stays quiet.
+  c.push({ event_type: 'output.transcript.start', transcript_id: 'u2', source: 'user' });
+  c.push({ event_type: 'output.transcript.delta', transcript_id: 'u2', text: 'open Notepad' });
+  c.push({ event_type: 'output.transcript.stop', transcript_id: 'u2' });
+  c.push({ event_type: 'function_call', call_id: 'ok1', name: 'open', arguments: { target: 'Notepad' } });
+  c.push({ event_type: 'output.transcript.start', transcript_id: 'm3', source: 'model' });
+  c.push({ event_type: 'output.transcript.delta', transcript_id: 'm3', text: "I'm opening Notepad right now." });
+  c.push({ event_type: 'output.transcript.stop', transcript_id: 'm3' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(forced.length, 1, 'tool call suppresses claim guard');
   brain.stop();
 }
 

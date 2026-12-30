@@ -17,8 +17,8 @@ android {
         applicationId = "com.hugol.jarvisphone"
         minSdk = 24
         targetSdk = 35
-        versionCode = ((findProperty("verCode") as? String)?.toIntOrNull()) ?: 4
-        versionName = "0.3.0"
+        versionCode = ((findProperty("verCode") as? String)?.toIntOrNull()) ?: 5
+        versionName = "0.3.1"
         ndk {
             if (allAbis) {
                 abiFilters += listOf("arm64-v8a", "armeabi-v7a")

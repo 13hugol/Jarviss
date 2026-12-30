@@ -499,6 +499,13 @@ console.log('safety loophole tests: passed');
     [{ name: 'get_sender', annotations: { readOnlyHint: true } }, SAFE, undefined],
   ];
   for (const [c, want, always] of callsTable) { const v = checkMcpCall(c); if (v.level !== want || v.always !== always) bad.push(`call: ${JSON.stringify(c)} → ${v.level}/${v.always}, wanted ${want}/${always}`); }
+  for (const [c, want, always] of [
+    [{ name: 'COMPOSIO_MANAGE_CONNECTIONS', annotations: { destructiveHint: true }, args: { toolkits: [{ name: 'instagram', action: 'list' }] } }, SAFE, undefined],
+    [{ name: 'COMPOSIO_MANAGE_CONNECTIONS', annotations: { destructiveHint: true }, args: { toolkits: [{ name: 'instagram', action: 'add' }] } }, ASK, true],
+    [{ name: 'COMPOSIO_MULTI_EXECUTE_TOOL', annotations: { destructiveHint: true }, args: { tools: [{ tool_slug: 'INSTAGRAM_GET_USER_INFO' }] } }, SAFE, undefined],
+    [{ name: 'COMPOSIO_MULTI_EXECUTE_TOOL', annotations: { destructiveHint: true }, args: { tools: [{ tool_slug: 'INSTAGRAM_GET_USER_INFO' }, { tool_slug: 'GMAIL_SEND_EMAIL' }] } }, ASK, true],
+    [{ name: 'COMPOSIO_MULTI_EXECUTE_TOOL', annotations: { destructiveHint: true }, args: { tools: [{ tool_slug: 'NOTION_UPDATE_PAGE' }] } }, ASK, false],
+  ]) { const v = checkMcpCall(c); if (v.level !== want || v.always !== always) bad.push(`composio: ${JSON.stringify(c)} → ${v.level}/${v.always}, wanted ${want}/${always}`); }
   assert.equal(bad.length, 0, `\n${bad.join('\n')}`);
   console.log('MCP safety tests: passed');
 }

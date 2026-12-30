@@ -131,21 +131,30 @@ fn windows_main(cmd: &str, args: &[String]) -> ! {
             out(json!({ "ok": true, "window": win_info(&w) }))
         }
         "capture" => {
-            let (Some(file), Some(target)) = (arg(1), arg(2)) else { fail("usage: capture <out> <target> [max] [thumb thumbMax]") };
-            let max = arg(3).and_then(|m| m.parse().ok());
-            let thumb = arg(4);
-            let thumb_max = arg(5).and_then(|m| m.parse().ok()).unwrap_or(900);
-            let (shot, mut o) = if target == "screen" {
+            let (Some(file), Some(target)) = (arg(1), arg(2)) else { fail("usage: capture <out> <target> [max] [thumb thumbMax] [--no-crosshair]") };
+            let no_xhair = args.iter().any(|a| a == "--no-crosshair") || std::env::var("JARVIS_CROSSHAIR").as_deref() == Ok("0");
+            let rest: Vec<&str> = args.iter().skip(3).map(String::as_str).filter(|a| *a != "--no-crosshair").collect();
+            let max = rest.first().and_then(|m| m.parse().ok());
+            let thumb = rest.get(1).copied();
+            let thumb_max = rest.get(2).and_then(|m| m.parse().ok()).unwrap_or(900);
+            let (shot, area, mut o) = if target == "screen" {
                 let r = win::active_px();
+                let area = win::px_to_pt(r);
                 let Some(s) = capture::grab_screen(r) else { fail("Screen capture failed.") };
-                (s, json!({ "ok": true, "file": file, "what": "screen", "bounds": win::px_to_pt(r).ints() }))
+                (s, area, json!({ "ok": true, "file": file, "what": "screen", "bounds": area.ints() }))
             } else {
                 let Some(w) = resolve(target) else { fail(&no_window(target)) };
-                let Some((s, _)) = capture::grab_window(win::hwnd(w.id)) else { fail("Window capture failed.") };
-                (s, json!({ "ok": true, "file": file, "window": win_info(&w) }))
+                let Some((s, fr)) = capture::grab_window(win::hwnd(w.id)) else { fail("Window capture failed.") };
+                (s, win::px_to_pt(fr), json!({ "ok": true, "file": file, "window": win_info(&w) }))
             };
-            match capture::save(&shot, file, max, 85) {
-                Ok(px) => o["pixels"] = json!(px),
+            let xhair = (!no_xhair).then(|| capture::load_last_click(30_000)).flatten();
+            match capture::save_with_crosshair(&shot, file, max, 85, xhair, area) {
+                Ok((px, drawn)) => {
+                    o["pixels"] = json!(px);
+                    if let Some(pt) = drawn {
+                        o["crosshair"] = json!(pt);
+                    }
+                }
                 Err(e) => fail(&format!("Couldn't save the screenshot: {e}")),
             }
             if let Some(t) = thumb {
@@ -164,7 +173,7 @@ fn windows_main(cmd: &str, args: &[String]) -> ! {
         "ui" => {
             let Some(w) = arg(1).and_then(resolve) else { fail("No matching window is open.") };
             let tree = uia::Tree::of_window(&w);
-            let items: Vec<Value> = tree.walk(w.r, 260).into_iter().map(|c| c.1).collect();
+            let items: Vec<Value> = tree.walk(w.r, 600).into_iter().map(|c| c.1).collect();
             // ui <target> controls: just the controls (to re-find ids before acting), without the page's text.
             if arg(2) == Some("controls") {
                 out(json!({ "ok": true, "window": win_info(&w), "controls": items }));
@@ -175,7 +184,7 @@ fn windows_main(cmd: &str, args: &[String]) -> ! {
         }
         "locate-control" => {
             let (Some(w), Some(id)) = (arg(1).and_then(resolve), arg(2).and_then(|s| s.parse::<usize>().ok())) else { fail("usage: locate-control <target> <id>") };
-            let items = uia::Tree::of_window(&w).walk(w.r, 260);
+            let items = uia::Tree::of_window(&w).walk(w.r, 600);
             if id < 1 || id > items.len() {
                 fail(&format!("No control {id} in {}. Read the window again.", w.app));
             }
